@@ -416,7 +416,7 @@ class Flipper {
   smmu::Slots slots;
   smmu::CursorSlots cursorSlots;
   scale::Saved scaling[4];
-  bool scaleReady = false;
+  bool scaleReady = false, scaleFault = false;
   ubwc::PlainRows plainRows[4];
   bool ubwcReady = false;
   bool cursorReady = false;
@@ -543,16 +543,10 @@ class Flipper {
     for (unsigned i = 0; i < path.count; ++i) {
       const PipeState &ps = path.pipe[i];
       const uint64_t b = kMdp + kPipes[ps.pipe].base;
-      if (scaleReady && scaleChanged) {
-        if (isScaled(t)) {
-          const unsigned row = scale::program(hw, b, scaling[i], t.sourceWidth, t.sourceHeight, kPanelWidth, kPanelHeight,
-                                              t.sourceX, t.sourceY);
-          // Read back what the scaler holds, so a log shows whether the table and filter landed.
-          if (i == 0 && row < scale::kSepLuts)
-            hw.note("QSEED %ux%u: table %u, op mode %08x, LUT ctrl %08x, LUT words 0/16/32 %08x %08x %08x", t.sourceWidth,
-                    t.sourceHeight, row, hw.rd(b + 0xa04), hw.rd(b + scale::kLutCtrl), hw.rd(b + 0xb00),
-                    hw.rd(b + 0xb40), hw.rd(b + 0xb80));
-        } else
+      if (scaleChanged && (scaleReady || (scaleFault && isScaled(programmed)))) {
+        if (isScaled(t))
+          scale::program(hw, b, scaling[i], t.sourceWidth, t.sourceHeight, kPanelWidth, kPanelHeight, t.sourceX, t.sourceY);
+        else
           scale::restore(hw, b, scaling[i]);
       }
       if (layoutChanged) {
@@ -687,6 +681,23 @@ class Flipper {
     pendingFlushMask = 0;
     if (programmedValid) current = programmed;
     if (slots.pending >= 0) {
+      // Even a bad scaled latch owns the new slot until a native frame
+      // replaces it. Never restore 1:1 geometry over the smaller mapping.
+      if (scaleReady && isScaled(current)) {
+        for (unsigned i = 0; i < path.count; ++i) {
+          const uint64_t b = kMdp + kPipes[path.pipe[i].pipe].base;
+          scale::Readback<Hw> check{hw, b};
+          scale::program(check, b, scaling[i], current.sourceWidth, current.sourceHeight,
+                         kPanelWidth, kPanelHeight, current.sourceX, current.sourceY);
+          if (check.mismatch) {
+            hw.note("QSEED pipe %u readback +%#x differs by %#x, require native scanout",
+                    path.pipe[i].pipe, check.offset, check.mismatch);
+            scaleFault = true;
+            scaleReady = false;
+            break;
+          }
+        }
+      }
       slots.shown = programmed.surface ? slots.pending : -1;
       slots.pending = -1;
     } else if (programmedValid && !programmed.surface) {
@@ -765,7 +776,7 @@ class Flipper {
       hw.note("B1b: not flippable: %s", path.why);
       return false;
     }
-    scaleReady = path.count > 0;
+    scaleReady = !scaleFault && path.count > 0;
     for (unsigned i = 0; i < path.count && scaleReady; ++i) {
       const PipeState &ps = path.pipe[i];
       scaleReady = kPipes[ps.pipe].vig && !ps.multirect && !ps.offset[0] &&
@@ -1226,9 +1237,9 @@ class Flipper {
     if (r.flagsRowBytes && !ubwcReady) return refuse(r, kSm8750DpuFlipFormat);
     const uint32_t sw = r.sourceWidth ? r.sourceWidth : width, sh = r.sourceHeight ? r.sourceHeight : height;
     if (sw != width || sh != height || r.sourceX || r.sourceY) {
-      if (!scaleReady) return refuse(r, kSm8750DpuFlipSize);
+      if (!scaleReady) return refuse(r, kSm8750DpuFlipNativeRequired);
       for (unsigned i = 0; i < path.count; ++i)
-        if (!scale::supported(scaling[i], sw, sh, kPanelWidth, kPanelHeight)) return refuse(r, kSm8750DpuFlipSize);
+        if (!scale::supported(scaling[i], sw, sh, kPanelWidth, kPanelHeight)) return refuse(r, kSm8750DpuFlipNativeRequired);
     }
     for (unsigned i = 0; i < smmu::kSlots; ++i)
       if (slots.slot[i].key == r.surface && slots.slot[i].key2 != r.memory) cleanEpochs[i] = {};
@@ -1315,6 +1326,9 @@ class Flipper {
       noteLatchTimeout(l, "a flip");
       return refuse(r, kSm8750DpuFlipLatch);
     }
+    // Treat the affected presentation as unconfirmed so the compositor
+    // retains the cursor too. Later scaled submissions fail before mapping.
+    if (scaleFault && isScaled(t)) return refuse(r, kSm8750DpuFlipNativeRequired);
     if (const uint32_t u = underruns()) noteUnderrun(u, "at a flip");
     noteDecodeErrors();
     if (curNewProgram) ++st.cursorFlips;

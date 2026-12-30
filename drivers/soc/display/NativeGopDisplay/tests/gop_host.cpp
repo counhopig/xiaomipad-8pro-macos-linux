@@ -2943,8 +2943,61 @@ static void testQueueDrop()
     }
 }
 
+static void testNativeRecovery()
+{
+  gopscale::NativeRecovery recovery;
+  gopscale::NativePublication publication;
+  unsigned boots = 0, publications = 0, submissions = 0;
+  const auto whole = panelRect(3200, 2136);
+  Pipeline pipe;
+  PanelState panel;
+  int image = 0;
+  auto produce = [&](unsigned fraction, unsigned scale) {
+    SwapLayers swap{};
+    swap.mask = 1;
+    swap.surface[0] = &image;
+    swap.geometry = {fraction == 1 && scale == 1 ? whole : panelRect(2560, 1708), whole};
+    LayerChange change;
+    return pipe.swapJob(swap, true, &change);
+  };
+  const Job scaled = produce(4, 4);
+  CHECK(gopscale::plan(panel, scaled, scaled.geometry, {}, whole, true, true, false, false).tryFlip);
+  recovery.recover(true, [&] { ++boots; return true; }, [&] { publication.pending = true; });
+  pipe.swapDone(false);
+  CHECK(recovery.required && !recovery.pending && publication.pending);
+  unsigned fraction = 4, scale = 4;
+  auto tick = [&] {
+    publication.service([&](unsigned minFraction, unsigned maxScale) {
+      if (++publications == 1) return false;
+      fraction = minFraction;
+      scale = maxScale;
+      return true;
+    }, [&] {
+      CHECK(!publication.pending);
+      const Job next = produce(fraction, scale);
+      const bool scaledAgain = !gopscale::identity(next.geometry, whole.w, whole.h, whole.w, whole.h);
+      const Plan draw = gopscale::plan(panel, next, next.geometry, {}, whole, scaledAgain, true,
+                                       recovery.pending, false, true, recovery.required);
+      CHECK(!scaledAgain && draw.tryFlip);
+      commitJob(panel, draw, draw.tryFlip, {});
+      pipe.swapDone(draw.tryFlip);
+      ++submissions;
+    });
+  };
+  tick();
+  CHECK(publication.pending && !submissions && !panel.flipped);
+  CHECK(!gopscale::plan(panel, scaled, scaled.geometry, {}, whole, true, true, false, false, true, recovery.required).tryFlip);
+  for (bool hw : {false, true}) {
+    const auto vbl = goprefresh::chooseVblSource(hw, false, true, true, 0, publication.pending, false, false, false);
+    CHECK(!vbl.idleStopped && (hw ? vbl.keepHwVsync : vbl.armSoftTimer));
+  }
+  for (unsigned i = 0; i < 120; ++i) tick();
+  CHECK(panel.flipped && !publication.pending && boots == 1 && publications == 2 && submissions == 1);
+}
+
 int main()
 {
+  testNativeRecovery();
     testQueueDrop<true>();
     testQueueDrop<false>();
     testVsyncBlankRace();

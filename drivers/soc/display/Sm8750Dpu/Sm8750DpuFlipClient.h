@@ -95,6 +95,7 @@ enum Sm8750DpuFlipResult : uint32_t {
   kSm8750DpuFlipLatch,         // the hardware did not latch in time: that frame only
   kSm8750DpuFlipVersionMismatch,
   kSm8750DpuFlipPaused,        // panel asleep or unsafe, no external display: keep the request and retry after wake
+  kSm8750DpuFlipNativeRequired, // no scaler available; the last base and cursor may have latched
   kSm8750DpuFlipResults
 };
 
@@ -154,7 +155,7 @@ inline bool sm8750DpuFlipResultFits(uint32_t bytes)
 inline const char *sm8750DpuFlipResultName(uint32_t r)
 {
   static const char *const names[kSm8750DpuFlipResults] = {"shown", "off", "format", "planes", "size", "stride", "align", "memory",
-                                                           "slots", "clean", "latch", "version", "paused"};
+                                                           "slots", "clean", "latch", "version", "paused", "native-required"};
   return r < kSm8750DpuFlipResults ? names[r] : "?";
 }
 

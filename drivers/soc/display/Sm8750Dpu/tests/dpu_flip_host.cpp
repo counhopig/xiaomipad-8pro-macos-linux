@@ -15,6 +15,7 @@
 // the rate-limited summary.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. dpu_flip_host.cpp -o /tmp/dpu_flip_host && /tmp/dpu_flip_host
 #include "flip_rig.h"
+#include "../../NativeGopDisplay/GopScale.h"
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
@@ -1152,8 +1153,61 @@ static void testTwoPipeScaling()
       restored();
     }
   }
+  // Change only after the model latches. The swap strobe disappears,
+  // unused fields vary, and the right pipe still follows the global seam.
+  auto small = req(&canvas, 10240);
+  small.width = small.sourceWidth = 2560;
+  small.height = small.sourceHeight = 1708;
+  small.flagsRowBytes = 192;
+  small.flagsBytes = 86016;
+  r.dpu.onLatch = [&] {
+    r.dpu.regs[first + scale::kLutCtrl] = 0;
+    r.dpu.regs[first + 0xa04] ^= (1u << 31) | (1u << 14);
+    r.dpu.regs[second + 0xa90] ^= 1u << 30;
+    r.dpu.regs[second + 0xa18] ^= 1;
+  };
+  CHECK(r.f.request(small) == kSm8750DpuFlipShown && r.f.scaleReady);
+  CHECK(r.dpu.rd(second + kSrcXy) == 1280);
+  r.dpu.onLatch = {};
+  auto full = req(&native);
+  CHECK(r.f.request(full) == kSm8750DpuFlipShown);
+  restored();
+
   r.letGo();
   CHECK(!r.hw.liveCookies);
+
+  // The four-mixer boot topology also has a hardware cursor.
+  Rig four(3);
+  CHECK(four.ready() && four.f.cursorReady && four.f.scaleReady);
+  four.dpu.onLatch = [&] { four.dpu.regs[second + 0xa90] ^= 1; };
+  FakeSurface pointer(0x8e0000000ull, 64ull * 256);
+  small.cursor = curReq(&pointer, 200, 300);
+  CHECK(four.f.request(small) == kSm8750DpuFlipNativeRequired && !small.latched && !four.f.scaleReady);
+  four.dpu.onLatch = {};
+  const int held = four.f.slots.shown;
+  CHECK(held >= 0 && canvas.refs && four.f.current.sourceWidth == 2560);
+  CHECK(four.f.cursorCurrent.visible() && pointer.refs);
+  gopscale::NativeRecovery recovery;
+  unsigned notices = 0;
+  auto recover = [&] {
+    recovery.recover(small.result == kSm8750DpuFlipNativeRequired, [&] {
+      auto boot = req(nullptr);
+      return four.f.request(boot) == kSm8750DpuFlipShown;
+    }, [&] { ++notices; });
+  };
+  four.dpu.latchNever = true;
+  recover();
+  CHECK(recovery.pending && notices == 1 && four.f.slots.shown == held && canvas.refs && pointer.refs);
+  four.dpu.latchNever = false;
+  four.hw.advance(9000);
+  recover();
+  CHECK(!recovery.pending && notices == 1 && four.f.slots.shown < 0 && !four.f.cursorCurrent.visible());
+  for (unsigned v = 0; v < 4; ++v)
+    for (unsigned j = 0; j < scale::kCount; ++j)
+      CHECK(four.dpu.rd(kMdp + kPipes[v].base + scale::kRegs[j]) == four.f.scaling[v].value[j]);
+  CHECK(four.f.request(small) == kSm8750DpuFlipNativeRequired);
+  four.letGo();
+  CHECK(!four.hw.liveCookies);
 
   Rig offset(1);
   offset.dpu.regs[first + 0xa00] = offset.dpu.regs[second + 0xa00] = scale::kQseed4Version;
@@ -1212,7 +1266,7 @@ static void testHiDPIValidation()
   q = req(&hidpi150, 17088);
   q.width = q.sourceWidth = 4266;
   q.height = q.sourceHeight = 2848;
-  CHECK(r.f.request(q) == kSm8750DpuFlipSize);
+  CHECK(r.f.request(q) == kSm8750DpuFlipNativeRequired);
   CHECK(r.f.toBoot(q) == kSm8750DpuFlipShown);
   r.letGo();
   CHECK(r.hw.liveCookies == 0);

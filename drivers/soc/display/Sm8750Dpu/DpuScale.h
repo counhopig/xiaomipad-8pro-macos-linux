@@ -181,6 +181,45 @@ void loadLut(Hw &hw, uint64_t b, unsigned row)
   hw.wr(b + kLutCtrl, kLutSwap);
 }
 
+// QSEED3_V1_10_LITE, RGB plane 0 only. Ignore unused chroma/alpha,
+// unreliable mode bits 31/14, coefficient RAM and the swap strobe.
+// SSPP format/decompression belongs to the independent UBWC path.
+constexpr uint32_t stableMask(uint32_t offset)
+{
+  // Each word packs the same field in its two 16-bit halves.
+  constexpr auto pair = [](uint32_t field) { return field | (field << 16); };
+  switch (offset) {
+  case 0x000: case 0x108: case 0xa40: case 0xa48: return pair(0x3fff); // sizes
+  case 0x008: return UINT32_MAX; // packed crop origin
+  case 0x038: return kPixelExtension;
+  case 0x100: case 0x104: return pair(0xff00); // fetch amounts
+  case 0xa04: return (3u << 16) | 1u; // separable filter selection and enable
+  case 0xa10: case 0xa14: return kMaxPhaseStep;
+  case 0xa20: return 0x7f7f; // horizontal and vertical RGB preload
+  case 0xa90: case 0xa94: return kUnitStep - 1;
+  default: return 0;
+  }
+}
+
+// Replay the same split geometry into a read-only sink after CTL_FLUSH
+// clears. Confirm a mismatch on the same bits before retiring scaling.
+template <class Hw>
+struct Readback {
+  Hw &hw;
+  uint64_t base;
+  uint32_t mismatch = 0, offset = 0;
+  void wr(uint64_t address, uint32_t expected)
+  {
+    const uint32_t mask = stableMask(uint32_t(address - base));
+    if (!mask || mismatch) return;
+    const uint32_t delta = (hw.rd(address) ^ expected) & mask;
+    if (delta) {
+      mismatch = delta & (hw.rd(address) ^ expected);
+      offset = uint32_t(address - base);
+    }
+  }
+};
+
 // Returns the coefficient table written, kSepLuts if nothing was.
 template <class Hw>
 unsigned program(Hw &hw, uint64_t b, const Saved &s, uint32_t sw, uint32_t sh,

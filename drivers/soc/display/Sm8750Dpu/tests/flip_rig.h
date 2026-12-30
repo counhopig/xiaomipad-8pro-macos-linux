@@ -17,6 +17,7 @@ struct DpuModel {
   uint32_t pendingFlush = 0, status = 0, en = 0, frameCount = 1000, mdssOther = 0;
   bool latchNever = false, rawLatch = true, underrunNext = false;
   unsigned flushWrites = 0;
+  std::function<void()> onLatch;
   unsigned refusedStores = 0;
   SmmuModel *smmu = nullptr;
   std::vector<uint64_t> lastFetch;          // the PAs of the last frame's fetches (first and last pixel of every rect)
@@ -94,6 +95,7 @@ struct DpuModel {
       for (unsigned i = 0; i < kPipeCount; ++i)
         if ((pendingFlush >> kPipes[i].flushBit) & 1u) latchPipe(i);
       pendingFlush = 0;
+      if (onLatch) onLatch();
     }
     if (rawLatch || (en & (1u << 27))) status |= 1u << 27;
     if (rawLatch || (en & (1u << 29))) status |= 1u << 29;

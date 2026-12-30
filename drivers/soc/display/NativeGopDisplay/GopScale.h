@@ -28,12 +28,43 @@ inline bool identity(const BaseGeometry &g, uint32_t sw, uint32_t sh, uint32_t d
   return sw >= dw && sh >= dh && g.source == gopcompose::panelRect(dw, dh) && g.destination == g.source;
 }
 
+// Copy-thread state. UBWC cannot be composed by the CPU. Once the scaler is
+// unavailable, retire the failed scanout with a native boot flip and wait for
+// new content. Only an unconfirmed boot latch needs another attempt.
+struct NativeRecovery {
+  bool required = false, pending = false;
+
+  template <class Boot, class Notify>
+  void recover(bool refused, Boot boot, Notify notify)
+  {
+    const bool first = refused && !required;
+    if (first) required = pending = true;
+    if (pending && boot()) pending = false;
+    if (first) notify();
+  }
+};
+
+// Work loop only. Publication can fail independently of the boot latch.
+// Clear pending before notifying, since a producer can submit synchronously.
+struct NativePublication {
+  bool pending = false;
+
+  template <class Publish, class Connected>
+  void service(Publish publish, Connected connected)
+  {
+    if (!pending || !publish(1u, 1u)) return;
+    pending = false;
+    connected();
+  }
+};
+
 inline Plan plan(const gopcompose::PanelState &panel, const gopcompose::Job &job,
                  const BaseGeometry &geometry, const Rect &cursor, const Rect &whole,
-                 bool scaled, bool flipEnabled, bool retryPending, bool damageOk, bool hwCursor = false)
+                 bool scaled, bool flipEnabled, bool retryPending, bool damageOk, bool hwCursor = false, bool nativeOnly = false)
 {
   if (!scaled)
     return gopcompose::planJob(panel, job, cursor, whole, damageOk, hwCursor, flipEnabled && retryPending);
+  if (nativeOnly) flipEnabled = false;
   // A refresh of an already-presented hardware-scaled surface needs no copy or cache clean.
   // A newer frame delayed by a GPU fence timeout (retryPending) still retries hardware scanout.
   if (panel.flipped && job.refresh && !retryPending)

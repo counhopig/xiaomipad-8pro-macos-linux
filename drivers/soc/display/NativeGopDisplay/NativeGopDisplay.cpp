@@ -656,6 +656,11 @@ private:
     // frame), and the VBL timer runs only while refresh copies or a stalled queue need it. The DPU has no cursor pipe yet: while a
     // cursor is on the panel every frame is composed into the boot framebuffer (and that put back), flips resume once it hides.
     bool fFlipMode;
+    gopscale::NativeRecovery fNativeRecovery;
+    bool fNotifyNative = false;
+    gopscale::NativePublication fPublication;
+    bool fNativeOnly = false;   // work loop only
+    void requestNative_gated();
     bool fHwCursor;
     // native-gop-display-builtin=1 (default 0): the panel published as a built-in display ("external" false, as a Mac's internal
     // panel), so System Settings and CGDisplayIsBuiltin call it built-in. Off by default: WindowServer treats a built-in display
@@ -1608,6 +1613,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         fVBLDue = 0;
         return kIOReturnSuccess;
     }
+    if (fPublication.pending) requestNative_gated();
     reconcileIdle_gated();
     // The refresh countdown of the frame on screen (none while a swap waits for the copy thread; the copy thread skips the ones a
     // fence-covered frame does not need, GopCompose.h refreshNeeded).
@@ -1740,7 +1746,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         fCopies = fCopyNs = fCopyMaxNs = fPrepareNs = fReadNs = fConvertNs = fWriteNs = 0;
     }
     const bool vsyncClients = vsyncClientsWanted();
-    const bool hasActivity = fFrames != frames ||
+    const bool hasActivity = fPublication.pending || fFrames != frames ||
                              at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr ||
                              !fInFlight.empty() || fPipe.refreshLeft != 0 ||
                              __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE) ||
@@ -1753,7 +1759,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
     const goprefresh::VblDecision vbl = goprefresh::chooseVblSource(
         __atomic_load_n(&fHwVsyncLive, __ATOMIC_ACQUIRE) && fVsyncEvent != nullptr, fPowerPublished && !fPowerPublishedOn,
         fFlipMode || fVblIdleStop, fVblDarkStop, fPipe.refreshLeft,
-        __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE), !fInFlight.empty(),
+        fPublication.pending || __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE), !fInFlight.empty(),
         at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr, hasActivity, vsyncClients, timedHeld);
     if (vbl.idleStopped && !fVblIdle)
         fIdleStops++;
@@ -2725,7 +2731,8 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
     if (request->result == kSm8750DpuFlipShown)
         fPointerInUse = 0;
     if (pointer && pointer->scaled && request->cursor.op == kSm8750DpuCursorShow &&
-        (request->result == kSm8750DpuFlipShown || request->result == kSm8750DpuFlipLatch)) {
+        (request->result == kSm8750DpuFlipShown || request->result == kSm8750DpuFlipLatch ||
+         request->result == kSm8750DpuFlipNativeRequired)) {
         for (unsigned i = 0; i < kPointerBuffers; ++i)
             if (fPointers[i] == pointer->scaled) fPointerInUse |= 1u << i;
     }
@@ -2748,6 +2755,7 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
     if ((surface || keepBase) && request->result != kSm8750DpuFlipShown && refusals++ < 8)
         GOPLOG("flip refused (%s): %llux%llu row %llu format %#x%s; %s\n", sm8750DpuFlipResultName(request->result),
               request->width, request->height, request->rowBytes, request->format, keepBase ? " (cursor-only)" : "",
+              request->result == kSm8750DpuFlipNativeRequired ? "requesting native output" :
               request->flagsRowBytes ? "compressed, so tried again at the next ticks" : "copied");
     return request->result == kSm8750DpuFlipShown;
 }
@@ -2766,7 +2774,9 @@ void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *, 
         if (display->fBacklightCallout)
             display->backlightCallout(true);
     }
-    if (display->completeInFlight() || wake)
+    if (__atomic_exchange_n(&display->fNotifyNative, false, __ATOMIC_ACQ_REL))
+        display->fPublication.pending = true;
+    if (display->completeInFlight() || wake || display->fPublication.pending)
         display->swap_begin_gated();
 }
 
@@ -3081,7 +3091,7 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
     gopcompose::Plan plan = gopscale::plan(fPanel, job, geometry, onPanel, whole, scaled, fFlipMode,
                                            __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE),
                                            gopcompose::damageAllowed(fDamageMode && !fDamageAuditOff, frameCovered, fullDue),
-                                           fHwCursor);
+                                           fHwCursor, fNativeRecovery.required);
     Sm8750DpuFlipRequest request{};
     bool copied = false, latched = false;
     if (plan.tryFlip) {
@@ -3093,6 +3103,7 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
                    request.latchUs);
         if (flipOk) {
             *flipped = true;
+            if (!plan.cursorOnlyFlip) fNativeRecovery.pending = false;
             latched = request.latched != 0;
             fFlips++;
             if (!plan.cursorOnlyFlip) {
@@ -3104,6 +3115,20 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
             }
         } else if (scaled && !plan.cursorOnlyFlip) {
             setProperty("hardware-scale-refusals", ++fHardwareScaleRefusals, 64);
+        }
+    }
+    if (scaled && !*flipped && (fNativeRecovery.required || request.result == kSm8750DpuFlipNativeRequired)) {
+        const bool tiled = compressed(base);
+        fNativeRecovery.recover(request.result == kSm8750DpuFlipNativeRequired, [&] {
+            Sm8750DpuFlipRequest boot{};
+            if (!dpuFlip(nullptr, &boot)) return false;
+            setFlippedSurface(nullptr, {});
+            fPanel = {};
+            return true;
+        }, [&] { __atomic_store_n(&fNotifyNative, true, __ATOMIC_RELEASE); });
+        if (tiled || fNativeRecovery.pending) {
+            __atomic_store_n(&fUnfinished, fNativeRecovery.pending, __ATOMIC_RELEASE);
+            return;
         }
     }
     if (fDamageMode && !*flipped && job.kind == Job::kFull && !job.refresh) {   // why a frame was composed whole, or that none of it was
@@ -3389,7 +3414,7 @@ void NativeGopDisplay::copyLoop()
         fDoneSerial = done;
         IOLockUnlock(fCopyLock);
         releaseJob(job);
-        if (signal && fJobDone)
+        if ((signal || __atomic_load_n(&fNotifyNative, __ATOMIC_ACQUIRE)) && fJobDone)
             fJobDone->interruptOccurred(nullptr, nullptr, 0);
         IOLockLock(fCopyLock);
     }
@@ -4339,7 +4364,7 @@ bool NativeGopDisplay::createDisplayAttributes()
         OSSafeReleaseNULL(pipeHeights);
         if (!pipeLimits)
             break;
-        const uint32_t scale = isExternal() ? 1 : 4;   // the external output's pipes do not scale
+        const uint32_t scale = isExternal() || fNativeOnly ? 1 : 4;   // the external output's pipes do not scale
         if (!(appendNumber(scalingLimits, "RGBLayer_MinScaleFraction", scale) && appendNumber(scalingLimits, "RGBLayer_MaxScale", scale)))
             break;
         // Expose Layer 1 for the hardware cursor (<= 512x512, matching DpuCursor::kMaxDim) while keeping general RGB/YUV multi-plane off.
@@ -4384,9 +4409,26 @@ bool NativeGopDisplay::createDisplayAttributes()
     }
     GOPLOG("layer policy: IOMFBNumLayers MaxNumLayers=%u (32-bit); %s; yuv=0\n",
            fHwCursor ? 2u : 1u, fHwCursor ? "base + hw cursor plane (512x512)" : "single composed plane");
-    if (fBuiltin && fFlipMode && !setProperty("hardware-scale-api", uint64_t(kSm8750DpuFlipVersion), 32))
+    if (fBuiltin && fFlipMode && !fNativeOnly && !setProperty("hardware-scale-api", uint64_t(kSm8750DpuFlipVersion), 32))
         return false;
     return true;
+}
+
+// Re-advertise the connected panel with identity-only RGB layers. Never
+// disconnect the built-in panel or change its physical timing.
+void NativeGopDisplay::requestNative_gated()
+{
+    fPublication.service([&](uint32_t minFraction, uint32_t maxScale) {
+        OSDictionary *limits = OSDictionary::withCapacity(2);
+        const bool published = limits && appendNumber(limits, "RGBLayer_MinScaleFraction", minFraction) &&
+            appendNumber(limits, "RGBLayer_MaxScale", maxScale) && setProperty("IOMFBScalingLimits", limits);
+        OSSafeReleaseNULL(limits);
+        return published;
+    }, [&] {
+        fNativeOnly = true;
+        removeProperty("hardware-scale-api");
+        hotPlug_notify(1);
+    });
 }
 
 // IOMobileFramebufferLegacy::get_timing_attributes_gated (27.3 slot 423): the family's own fills 1/60 s whatever the mode; this one
