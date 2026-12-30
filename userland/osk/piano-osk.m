@@ -224,6 +224,16 @@ static void hidInspectUsages(io_service_t service,
     CFRelease(pairs);
 }
 
+// Follow the provider chain only for a keyboard with no inherited transport.
+// An unavailable parent leaves the normal physical keyboard fallback intact.
+static bool underUserResources(io_service_t service) {
+    io_registry_entry_t parent;
+    if (IORegistryEntryGetParentEntry(service, kIOServicePlane, &parent) != KERN_SUCCESS) return false;
+    const bool found = IOObjectConformsTo(parent, "IOUserResources") || underUserResources(parent);
+    IOObjectRelease(parent);
+    return found;
+}
+
 static void inspectHidDevice(io_service_t service, ExternalKeyboard *info, bool *hasUsage, bool *isExternal) {
     memset(info, 0, sizeof(*info));
     IORegistryEntryGetRegistryEntryID(service, &info->regId);
@@ -241,6 +251,7 @@ static void inspectHidDevice(io_service_t service, ExternalKeyboard *info, bool 
     readBoolProperty(service, CFSTR(kIOHIDBuiltInKey), &builtIn);
     *isExternal = piano_osk_is_external_keyboard(builtIn,
                                                  info->transport,
+                                                 !info->transport[0] && underUserResources(service),
                                                  info->primaryUsagePage,
                                                  info->primaryUsage);
     if (!*isExternal) return;

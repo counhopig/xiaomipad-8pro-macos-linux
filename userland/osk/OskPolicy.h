@@ -172,6 +172,7 @@ static inline bool piano_osk_types_letters(const uint8_t *d, size_t length) {
 // not suppress OSK merely because they expose a secondary keyboard shortcut collection in DeviceUsagePairs.
 static inline bool piano_osk_is_external_keyboard(bool builtIn,
                                                   const char *transport,
+                                                  bool userResources,
                                                   uint32_t primaryUsagePage,
                                                   uint32_t primaryUsage) {
     if (builtIn) return false;
@@ -179,6 +180,8 @@ static inline bool piano_osk_is_external_keyboard(bool builtIn,
         primaryUsage != PIANO_OSK_HID_USAGE_GD_KEYBOARD) {
         return false;
     }
+    // A missing bus alone is inconclusive. DriverKit software devices descend from IOUserResources.
+    if (!transport || !*transport) return !userResources;
     return !piano_osk_streq(transport, "Virtual");
 }
 

@@ -8,38 +8,46 @@
 
 static void testDeviceClassification() {
     // Non-keyboard HID devices and boundary usages are ignored.
-    assert(!piano_osk_is_external_keyboard(false, "USB", 1u, 2u));
-    assert(!piano_osk_is_external_keyboard(false, "USB", 0u, 0u));
-    assert(!piano_osk_is_external_keyboard(false, "USB", 0u, 6u));
-    assert(!piano_osk_is_external_keyboard(false, "USB", 1u, 0u));
-    assert(!piano_osk_is_external_keyboard(false, "USB", 1u, 7u)); // Keypad
-    assert(!piano_osk_is_external_keyboard(false, "USB", 2u, 6u));
-    assert(!piano_osk_is_external_keyboard(false, "USB", 6u, 1u));
+    assert(!piano_osk_is_external_keyboard(false, "USB", false, 1u, 2u));
+    assert(!piano_osk_is_external_keyboard(false, "USB", false, 0u, 0u));
+    assert(!piano_osk_is_external_keyboard(false, "USB", false, 0u, 6u));
+    assert(!piano_osk_is_external_keyboard(false, "USB", false, 1u, 0u));
+    assert(!piano_osk_is_external_keyboard(false, "USB", false, 1u, 7u)); // Keypad
+    assert(!piano_osk_is_external_keyboard(false, "USB", false, 2u, 6u));
+    assert(!piano_osk_is_external_keyboard(false, "USB", false, 6u, 1u));
 
     // PianoKeyboard reports its I2C cover and trackpad as Built-In. Attachment is observed separately.
-    assert(!piano_osk_is_external_keyboard(true, "I2C", 1u, 6u));
-    assert(!piano_osk_is_external_keyboard(true, "I2C", 1u, 2u));
-    assert(!piano_osk_is_external_keyboard(true, "USB", 1u, 6u));
-    assert(!piano_osk_is_external_keyboard(true, "SPI", 1u, 6u));
-    assert(!piano_osk_is_external_keyboard(true, "Bluetooth", 1u, 6u));
-    assert(!piano_osk_is_external_keyboard(false, "Virtual", 1u, 6u));
+    assert(!piano_osk_is_external_keyboard(true, "I2C", false, 1u, 6u));
+    assert(!piano_osk_is_external_keyboard(true, "I2C", false, 1u, 2u));
+    assert(!piano_osk_is_external_keyboard(true, "USB", false, 1u, 6u));
+    assert(!piano_osk_is_external_keyboard(true, "SPI", false, 1u, 6u));
+    assert(!piano_osk_is_external_keyboard(true, "Bluetooth", false, 1u, 6u));
+    assert(!piano_osk_is_external_keyboard(false, "Virtual", false, 1u, 6u));
+
+    // Only a software provider chain plus missing transport identifies the DriverKit case.
+    assert(!piano_osk_is_external_keyboard(false, "", true, 1u, 6u));
+    assert(!piano_osk_is_external_keyboard(false, nullptr, true, 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, "", false, 1u, 6u));
+    assert(!piano_osk_is_external_keyboard(true, "", false, 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, "USB", true, 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, "Bluetooth", true, 1u, 6u));
 
     // Composite devices can offer shortcuts without being physical keyboards.
-    assert(!piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", 13u, 2u)); // Pen
-    assert(!piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", 1u, 2u));  // Mouse
-    assert(!piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", 1u, 1u));  // Pointer
-    assert(!piano_osk_is_external_keyboard(false, "Bluetooth", 1u, 5u));             // Gamepad
-    assert(!piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", 12u, 1u)); // Consumer control
-    assert(!piano_osk_is_external_keyboard(false, "USB", 13u, 2u));                  // Digitizer
+    assert(!piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", false, 13u, 2u)); // Pen
+    assert(!piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", false, 1u, 2u));  // Mouse
+    assert(!piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", false, 1u, 1u));  // Pointer
+    assert(!piano_osk_is_external_keyboard(false, "Bluetooth", false, 1u, 5u));             // Gamepad
+    assert(!piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", false, 12u, 1u)); // Consumer control
+    assert(!piano_osk_is_external_keyboard(false, "USB", false, 13u, 2u));                  // Digitizer
 
     // A physical keyboard with primary usage (1, 6) counts regardless of vendor.
-    assert(piano_osk_is_external_keyboard(false, "USB", 1u, 6u));
-    assert(piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", 1u, 6u));
-    assert(piano_osk_is_external_keyboard(false, "BluetoothLowEnergy", 1u, 6u));
-    assert(piano_osk_is_external_keyboard(false, "Bluetooth", 1u, 6u));
-    assert(piano_osk_is_external_keyboard(false, "Serial", 1u, 6u));
-    assert(piano_osk_is_external_keyboard(false, "I2C", 1u, 6u));
-    assert(piano_osk_is_external_keyboard(false, nullptr, 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, "USB", false, 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", false, 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, "BluetoothLowEnergy", false, 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, "Bluetooth", false, 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, "Serial", false, 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, "I2C", false, 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, nullptr, false, 1u, 6u));
 }
 
 static void testLetters() {
