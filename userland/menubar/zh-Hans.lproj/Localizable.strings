@@ -10,6 +10,7 @@
 "panel.hw.gfxSection" = "图形与显示";
 "panel.hw.computeSection" = "处理器与内存";
 "panel.hw.sysSection" = "系统与存储";
+"admin.refreshRate" = "刷新率";
 "admin.export" = "导出脱敏诊断信息…";
 "export.saved" = "诊断信息已保存到桌面";
 "export.failed" = "无法导出诊断信息。请检查桌面访问权限后重试。";

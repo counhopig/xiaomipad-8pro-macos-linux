@@ -10,6 +10,7 @@
 "panel.hw.gfxSection" = "Graphics & Display";
 "panel.hw.computeSection" = "Compute & Memory";
 "panel.hw.sysSection" = "System & Storage";
+"admin.refreshRate" = "Refresh Rate";
 "admin.export" = "Export Sanitized Diagnostics...";
 "export.saved" = "Diagnostics saved to Desktop";
 "export.failed" = "Could not export diagnostics. Check Desktop access and try again.";

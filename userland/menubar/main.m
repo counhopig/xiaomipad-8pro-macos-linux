@@ -8,6 +8,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import "BootSwitch.h"
 #import "DiagnosticsSanitizer.h"
+#import "DisplayRefreshPolicy.h"
 #import "MenuBarRenderer.h"
 #import "RotationPreference.h"
 #import "StatusFormat.h"
@@ -207,6 +208,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     NSMenuItem *_changelogMenuItem;
     NSMenuItem *_customizeMenuItem;
     NSMenuItem *_rotationLockMenuItem;
+    NSMenuItem *_refreshMenuItem;
     NSMenuItem *_aboutMenuItem;
 }
 
@@ -371,6 +373,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     _rotationLockMenuItem.target = self;
     [self.adminMenu addItem:_rotationLockMenuItem];
 
+    _refreshMenuItem = [self.adminMenu addItemWithTitle:L(@"admin.refreshRate") action:nil keyEquivalent:@""];
     NSMenuItem *exportItem = [self.adminMenu addItemWithTitle:L(@"admin.export")
         action:@selector(exportDiagnostics:) keyEquivalent:@""];
     exportItem.target = self;
@@ -1023,7 +1026,78 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [_updater showChangelogPanel];
 }
 
+static RefreshMode describeMode(CGDisplayModeRef mode) {
+    return (RefreshMode){CGDisplayModeGetPixelWidth(mode), CGDisplayModeGetPixelHeight(mode),
+        CGDisplayModeGetWidth(mode), CGDisplayModeGetHeight(mode), CGDisplayModeGetRefreshRate(mode),
+        CGDisplayModeIsUsableForDesktopGUI(mode), CGDisplayModeGetIOFlags(mode)};
+}
+
+- (NSMenu *)ratesForDisplay:(NSNumber *)number {
+    CGDirectDisplayID display = number.unsignedIntValue;
+    if (!display || !CGDisplayIsActive(display)) return nil;
+    CGDisplayModeRef active = CGDisplayCopyDisplayMode(display);
+    if (!active) return nil;
+    NSArray *modes = CFBridgingRelease(CGDisplayCopyAllDisplayModes(display, NULL));
+    RefreshMode *list = calloc(modes.count, sizeof(*list));
+    RefreshMode current = describeMode(active);
+    for (NSUInteger i = 0; list && i < modes.count; ++i) {
+        CGDisplayModeRef mode = (__bridge CGDisplayModeRef)modes[i];
+        list[i] = describeMode(mode);
+    }
+    CGDisplayModeRelease(active);
+    RefreshPolicy policy = refreshPolicy(current, list, list ? modes.count : 0);
+    free(list);
+    if (!policy.available) return nil;
+
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
+    menu.autoenablesItems = NO;
+    for (size_t i = 0; i < policy.count; ++i) {
+        RefreshChoice choice = policy.choices[i];
+        NSString *title = [NSString stringWithFormat:@"%d Hz", choice.hz];
+        NSMenuItem *item = [menu addItemWithTitle:title action:@selector(changeRefresh:) keyEquivalent:@""];
+        item.target = self;
+        item.state = choice.selected ? NSControlStateValueOn : NSControlStateValueOff;
+        item.enabled = !choice.selected;
+        item.representedObject = @[number, modes[choice.index]];
+    }
+    return menu;
+}
+
+- (void)changeRefresh:(NSMenuItem *)sender {
+    NSArray *selection = sender.representedObject;
+    NSNumber *number = selection.firstObject;
+    CGDisplayModeRef requested = (__bridge CGDisplayModeRef)selection.lastObject;
+    // Recheck capabilities and geometry after hotplug or a concurrent mode change.
+    for (NSMenuItem *item in [self ratesForDisplay:number].itemArray) {
+        NSArray *candidate = item.representedObject;
+        CGDisplayModeRef mode = (__bridge CGDisplayModeRef)candidate.lastObject;
+        if (!item.enabled || ![item.title isEqualToString:sender.title] ||
+            CGDisplayModeGetIODisplayModeID(mode) != CGDisplayModeGetIODisplayModeID(requested)) continue;
+        CGDisplayConfigRef config = NULL;
+        if (CGBeginDisplayConfiguration(&config) != kCGErrorSuccess) break;
+        if (CGConfigureDisplayWithDisplayMode(config, number.unsignedIntValue, mode, NULL) != kCGErrorSuccess)
+            CGCancelDisplayConfiguration(config);
+        else if (CGCompleteDisplayConfiguration(config, kCGConfigureForSession) == kCGErrorSuccess)
+            return;
+        break;
+    }
+    NSBeep();
+}
+
+- (void)updateRefreshMenu {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
+    for (NSScreen *screen in NSScreen.screens) {
+        NSMenu *rates = [self ratesForDisplay:screen.deviceDescription[@"NSScreenNumber"]];
+        if (!rates) continue;
+        NSMenuItem *item = [menu addItemWithTitle:screen.localizedName action:nil keyEquivalent:@""];
+        item.submenu = rates;
+    }
+    _refreshMenuItem.hidden = menu.numberOfItems == 0;
+    _refreshMenuItem.submenu = menu;
+}
+
 - (void)popoverRequestShowAdminMenuFromView:(NSView *)anchorView {
+    [self updateRefreshMenu];
     [self refreshUpdateState];
     BOOL locked = NO;
     BOOL known = rotationLocked(&locked, YES);

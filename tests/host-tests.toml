@@ -1215,6 +1215,11 @@ paths = ["userland/menubar/", "userland/fingerprint/"]
 run = "clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/menubar userland/menubar/tests/fingerprint_test.c -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "menubar-display-refresh"
+paths = ["userland/menubar/"]
+run = "clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/menubar userland/menubar/tests/display_refresh_test.c -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "menubar-diagnostics"
 paths = ["userland/menubar/"]
 run = "clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/menubar userland/menubar/tests/diagnostics_test.c -o $OUT/t && $OUT/t"
