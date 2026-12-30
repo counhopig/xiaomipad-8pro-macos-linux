@@ -2755,6 +2755,7 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
     if ((surface || keepBase) && request->result != kSm8750DpuFlipShown && refusals++ < 8)
         GOPLOG("flip refused (%s): %llux%llu row %llu format %#x%s; %s\n", sm8750DpuFlipResultName(request->result),
               request->width, request->height, request->rowBytes, request->format, keepBase ? " (cursor-only)" : "",
+              isExternal() ? (gopexternal::settled(surface != nullptr, request->result) ? "external frame skipped" : "retry next tick") :
               request->result == kSm8750DpuFlipNativeRequired ? "requesting native output" :
               request->flagsRowBytes ? "compressed, so tried again at the next ticks" : "copied");
     return request->result == kSm8750DpuFlipShown;
@@ -3208,7 +3209,7 @@ void NativeGopDisplay::presented(uint64_t content, bool latched, uint32_t what, 
     setProperty("frames-copied", fPresentedCopies, 64);
 }
 
-// One job of the external display: on it, or offered again at the next tick while the frame before stays.
+// Keep the previous frame on refusal. Only transient failures need another tick.
 void NativeGopDisplay::flipExternal(const Job &job, bool finished, bool covered, bool *settled)
 {
     IOSurface *base = static_cast<IOSurface *>(const_cast<void *>(job.base));

@@ -24,11 +24,18 @@ inline const Sm8750DpDisplay::Mode *findMode(const Sm8750DpDisplay &d, uint32_t 
 
 constexpr uint32_t hertz(const Sm8750DpDisplay::Mode &m) { return (m.refresh + 0x8000) >> 16; }
 
-// Whether a flip leaves nothing to do. An output that does not run is owed nothing: when it starts, the frame of the moment is brought
-// to it. Black is not offered twice either: there is no surface a retry could hold.
+// Only a free slot or a later latch can help the same frame. A sleeping panel also
+// waits for wake, while a reconnect supplies the external display with a fresh frame.
+constexpr bool retryFlip(uint32_t output, uint32_t result)
+{
+    return result == kSm8750DpuFlipSlots || result == kSm8750DpuFlipLatch ||
+           (output == kSm8750DpuPanel && result == kSm8750DpuFlipPaused);
+}
+
+// Black leaves no surface to retain for another tick.
 constexpr bool settled(bool frame, uint32_t result)
 {
-    return !frame || result == kSm8750DpuFlipShown || result == kSm8750DpuFlipPaused;
+    return !frame || !retryFlip(kSm8750DpuExternal, result);
 }
 
 // EDID's word for the vendor's three letters.

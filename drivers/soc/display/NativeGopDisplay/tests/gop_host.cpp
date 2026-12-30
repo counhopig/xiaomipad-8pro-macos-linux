@@ -2835,8 +2835,14 @@ static void testExternal()
   CHECK(hertz(d.modes[0]) == 60);
   CHECK(findMode(d, 1002) == &d.modes[2] && !findMode(d, 999) && !findMode(d, 1003));
   CHECK(largest(d).width == 3840 && largest(d).height == 1440);
-  CHECK(settled(true, kSm8750DpuFlipShown) && settled(true, kSm8750DpuFlipPaused) && settled(false, kSm8750DpuFlipLatch));
-  CHECK(!settled(true, kSm8750DpuFlipLatch) && !settled(true, kSm8750DpuFlipSize));
+  CHECK(settled(true, kSm8750DpuFlipSize) && settled(true, kSm8750DpuFlipFormat));
+  for (uint32_t result = 0; result <= kSm8750DpuFlipResults; ++result) { // include an unknown result
+    const bool transient = result == kSm8750DpuFlipSlots || result == kSm8750DpuFlipLatch;
+    CHECK(retryFlip(kSm8750DpuPanel, result) == (transient || result == kSm8750DpuFlipPaused));
+    CHECK(retryFlip(kSm8750DpuExternal, result) == transient);
+    CHECK(settled(true, result) == !transient);
+    CHECK(settled(false, result)); // black, even on a missed latch or a busy slot
+  }
   char id[37], other[37];
   uuid(d, id);
   CHECK(!strcmp(id, "10ACA11E-004C-34B1-2B07-E30002580154"));
@@ -2945,6 +2951,15 @@ static void testQueueDrop()
 
 static void testNativeRecovery()
 {
+  // NativeRequired stops replay of the scaled frame. The boot latch has its own retry.
+  CHECK(!gopexternal::retryFlip(kSm8750DpuPanel, kSm8750DpuFlipNativeRequired));
+  gopscale::NativeRecovery delayed;
+  unsigned notifications = 0;
+  delayed.recover(true, [] { return false; }, [&] { ++notifications; });
+  CHECK(delayed.required && delayed.pending && notifications == 1);
+  delayed.recover(false, [] { return true; }, [&] { ++notifications; });
+  CHECK(delayed.required && !delayed.pending && notifications == 1);
+
   gopscale::NativeRecovery recovery;
   gopscale::NativePublication publication;
   unsigned boots = 0, publications = 0, submissions = 0;
