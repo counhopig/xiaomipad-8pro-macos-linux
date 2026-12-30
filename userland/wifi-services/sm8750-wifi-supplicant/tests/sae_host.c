@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../EnterpriseState.h"
+#include "../HandshakeTimeout.h"
 #include "../SaeCrypto.h"
 
 static int gFails;
@@ -113,8 +114,72 @@ static bool hex_eq(const uint8_t *b, const char *hex, size_t n)
   return memcmp(b, ref, n) == 0;
 }
 
+static uint64_t fake_ms;
+static int poll_count, last_wait;
+static short next_events;
+static uint64_t fake_clock(void) { return fake_ms; }
+
+static int fake_poll(struct pollfd *fds, nfds_t count, int ms)
+{
+  CHECK(count == 1 && fds[0].fd == 7 && fds[0].events == POLLIN);
+  last_wait = ms;
+  poll_count++;
+  if (poll_count == 1) {
+    CHECK(ms == 10000);
+    fake_ms += 3750;
+    errno = EINTR;
+    return -1;
+  }
+  fds[0].revents = next_events;
+  return 1;
+}
+
+static void test_m1_wait(void)
+{
+  bool armed = false;
+  uint64_t start = 0;
+  bool secure = link_arms_handshake(SM8750_WIFI_8021X_STATE_ASSOCIATED, 1);
+  update_m1_timer(&armed, &start, true, secure, true, fake_ms);
+  next_events = POLLIN;
+  CHECK(wait_for_m1_or_input(7, 0, armed, start, fake_clock, fake_poll) == 1);
+  CHECK(poll_count == 2 && last_wait == 6250);
+  CHECK(supplicant_m1_wait_ms(0, true, 10, 9) == 10000);
+
+  // Continuous input and duplicate link reports cannot postpone the deadline.
+  for (fake_ms = 3751; fake_ms < 10000; fake_ms++) {
+    update_m1_timer(&armed, &start, false, secure, true, fake_ms);
+    CHECK(wait_for_m1_or_input(7, 0, armed, start, fake_clock, fake_poll) == 1);
+  }
+  int before = poll_count;
+  CHECK(last_wait == 1);
+  CHECK(wait_for_m1_or_input(7, 0, armed, start, fake_clock, fake_poll) == 0);
+  CHECK(poll_count == before);
+
+  // A generation bump replaces even an expired timer.
+  update_m1_timer(&armed, &start, true, secure, true, fake_ms);
+  CHECK(wait_for_m1_or_input(7, 0, armed, start, fake_clock, fake_poll) == 1);
+  CHECK(last_wait == 10000);
+  CHECK(wait_for_m1_or_input(7, 2, armed, start, fake_clock, fake_poll) == 1 && last_wait == -1);
+  CHECK(!link_arms_handshake(SM8750_WIFI_8021X_STATE_AUTHORIZED, 1));
+  bool open_secure = link_arms_handshake(SM8750_WIFI_8021X_STATE_ASSOCIATED, 0);
+  update_m1_timer(&armed, &start, true, open_secure, true, fake_ms);
+  update_m1_timer(&armed, &start, false, open_secure, true, fake_ms);
+  CHECK(!armed && wait_for_m1_or_input(7, 0, armed, start, fake_clock, fake_poll) == 1 && last_wait == -1);
+
+  update_m1_timer(&armed, &start, true, secure, false, fake_ms);
+  CHECK(!armed);
+  update_m1_timer(&armed, &start, false, secure, true, ++fake_ms);
+  CHECK(armed && start == fake_ms);
+  const short errors[] = { POLLHUP, POLLERR, POLLNVAL, POLLIN | POLLHUP };
+  for (size_t i = 0; i < sizeof errors / sizeof errors[0]; i++) {
+    next_events = errors[i];
+    CHECK(wait_for_m1_or_input(7, 0, armed, start, fake_clock, fake_poll) == -1);
+  }
+}
+
 int main(void)
 {
+  test_m1_wait();
   const struct sae_ops ops = { .hmac_sha256 = host_hmac_sha256, .rand_bytes = det_rand };
 
   // 1. RFC 5903 section 8.1 Group 19 (NIST P-256) ECDH test vector.
