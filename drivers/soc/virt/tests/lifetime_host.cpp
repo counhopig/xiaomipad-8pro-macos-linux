@@ -48,7 +48,8 @@ struct Line {
 };
 struct Machine {
   Machine *next;
-  uint16_t vmid;
+  uint16_t vmid, exitType;
+  void setStatus(uint8_t);
   uint8_t status;
   unsigned vcpuCount, blockCount, resumeMask;
   struct { Line *line; } vcpus[1];
@@ -62,22 +63,50 @@ struct Machine {
   bool takeDown();
 };
 struct Rm {
+  Assembler assembler;
+  uint32_t pending, error;
+  uint16_t seq;
+  bool replied, lost;
+  uint8_t reply[kMaxReceived];
+  size_t replyBytes;
+  void received();
   Line tx, rx, lines[6];
   bool asleep;
   void setAsleep(bool);
   Machine *machines;
   int state, stopResult, reclaimResult;
   unsigned calls, waits;
-  int transact(unsigned op, const void *, size_t)
+  int transact(unsigned op, const void *data, size_t bytes)
   {
     ++calls;
-    if (op == kVmStop) return stopResult;
+    if (op == kVmStop) {
+      assert(bytes == sizeof(StopRequest));
+      const auto &stop = *static_cast<const StopRequest *>(data);
+      assert(stop.flags == kStopForce && stop.reason == 3);
+      // Request reason 3 is not a guest RESET2 notification.
+      assert(machines->vmid == stop.vmid && exitReason(machines->exitType) == ExitReason::failed);
+      return stopResult;
+    }
     assert(op == kMemReclaim);
     return reclaimResult;
   }
 };
 static Rm rm;
 #include "sleep.inc"
+using event_t = uintptr_t;
+static Machine *expected;
+static uint16_t expectedType;
+static uint8_t expectedStatus = kExited;
+static unsigned wakes;
+static void IOLockWakeup(int, bool *, bool) { assert(false); }
+static void thread_wakeup(event_t event)
+{
+  assert(locked && event == (uintptr_t)&expected->status);
+  assert(expected->status == expectedStatus && expected->exitType == expectedType);
+  ++wakes;
+}
+#include "status.inc"
+#include "received.inc"
 
 static void resume()
 {
@@ -123,9 +152,94 @@ uint8_t Machine::waitWhile(uint8_t previous)
 {
   ++rm.waits;
   assert(!rm.stopResult);
-  return status = previous == kRunning ? kExited : kReset;
+  if (previous != kRunning) return status = kReset;
+  // Complete a forced stop with an unrecognized RM exit type.
+  expected = this;
+  expectedType = 0xffff;
+  rm.assembler.first = {kRpcApi, kTypeNotification, 0, kNotifyVmExited};
+  rm.assembler.bytes = 5;
+  memcpy(rm.assembler.payload, &vmid, sizeof vmid);
+  memcpy(rm.assembler.payload + sizeof vmid, &expectedType, sizeof expectedType);
+  rm.received();
+  assert(status == kExited && exitReason(exitType) == ExitReason::failed);
+  return status;
 }
 #include "teardown.inc"
+
+static void duplicateExit(uint8_t finalStatus)
+{
+  rm = {};
+  Machine m{};
+  m.vmid = 7;
+  m.status = kRunning;
+  rm.machines = expected = &m;
+  auto &a = rm.assembler;
+  a.first = {kRpcApi, kTypeNotification, 0, kNotifyVmExited};
+  a.bytes = 5;
+  a.payload[0] = 7;
+  expectedType = 0;  // A recorded unknown type is not an empty slot.
+  const unsigned before = wakes;
+  rm.received();
+  assert(wakes == before + 1);
+  if (finalStatus != kExited) {
+    a.first.message = kNotifyVmStatus;
+    a.payload[4] = expectedStatus = finalStatus;
+    rm.received();
+    assert(wakes == before + 2);
+  }
+  // Replay before the waiter reacquires rm.state.
+  const unsigned notified = wakes;
+  a.first.message = kNotifyVmExited;
+  a.payload[2] = 2;
+  rm.received();
+  assert(m.status == finalStatus && m.exitType == expectedType && wakes == notified);
+  expectedStatus = kExited;
+  rm = {};
+}
+
+static void exits()
+{
+  duplicateExit(kExited);
+  duplicateExit(kReset);
+  duplicateExit(kResetFailed);
+  rm = {};
+  wakes = 0;
+  Machine m{}, other{};
+  m.vmid = 7;
+  other.vmid = 8;
+  other.status = kRunning;
+  other.next = &m;
+  rm.machines = &other;
+  expected = &m;
+  auto &a = rm.assembler;
+  a.first = {kRpcApi, kTypeNotification, 0, kNotifyVmExited};
+  a.payload[0] = 7;
+  a.payload[2] = 1;
+  m.status = kRunning;
+  for (a.bytes = 0; a.bytes < 5; ++a.bytes) rm.received();
+  a.payload[1] = 1;  // same low byte, different VMID
+  rm.received();
+  assert(!wakes && m.status == kRunning && !m.exitType);
+  a.payload[1] = 0;
+  const struct { uint16_t type; ExitReason reason; } cases[] = {
+    {1, ExitReason::off}, {2, ExitReason::reset}, {3, ExitReason::reset},
+    {0, ExitReason::failed}, {0x101, ExitReason::failed},
+  };
+  for (auto c : cases) {
+    m.vmid = 7;
+    m.status = kRunning;
+    other.next = &m;
+    expectedType = c.type;
+    a.payload[2] = uint8_t(c.type);
+    a.payload[3] = uint8_t(c.type >> 8);
+    const unsigned before = wakes;
+    rm.received();
+    assert(wakes == before + 1 && other.status == kRunning && !other.exitType);
+    assert(exitReason(m.exitType) == c.reason);
+    assert(m.takeDown() && !m.exitType && !other.next);
+  }
+  rm = {};
+}
 
 static void failedStop(int error)
 {
@@ -175,6 +289,7 @@ int main()
 {
   using namespace gunyah;
   resume();
+  exits();
   failedStop(kIOReturnIOError);  // send failed
   failedStop(kIOReturnIPCError); // no usable reply
   retainedMapping(false);

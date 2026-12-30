@@ -30,7 +30,7 @@ enum VcpuState : uint64_t {
   kMmioRead = 4,
   kMmioWrite = 5,
   kExpectsWakeupOrTimeout = 8,  // gunyah.h, enum gunyah_vcpu_state
-  kSystemOff = 0x100,
+  kSystemReset = 0x100,
 };
 
 // rsc_mgr.h groups RPC identifiers by service in the high halfword.
@@ -63,6 +63,21 @@ enum VmStatus : uint8_t {
   kReset = 11,
   kResetFailed = 12,
 };
+
+// VM_EXITED carries a 16-bit type after the VMID. VCPU_RUN alone cannot
+// distinguish shutdown from reset. VM_STOP request reasons are unrelated.
+enum ExitType : uint16_t { kExitPlatformOff = 1, kExitPlatformReset = 2, kExitSystemReset2 = 3 };
+enum class ExitReason { off, reset, failed };
+
+constexpr ExitReason exitReason(uint16_t type)
+{
+  switch (type) {
+    case kExitPlatformOff: return ExitReason::off;
+    case kExitPlatformReset:
+    case kExitSystemReset2: return ExitReason::reset;
+    default: return ExitReason::failed;
+  }
+}
 
 enum ResourceType : uint8_t { kBellTx = 0, kVcpu = 4 };
 constexpr uint32_t kAclX = 1, kAclW = 2, kAclR = 4;

@@ -213,7 +213,7 @@ IOReturn Sm8750GunyahClient::run(uint64_t index, uint64_t value, uint64_t *out)
       uint64_t interval;
       nanoseconds_to_absolutetime(left / hz * NSEC_PER_SEC + left % hz * NSEC_PER_SEC / hz, &interval);
       clock_absolutetime_interval_to_deadline(interval, &deadline);
-    } else if (r.x[1] != kExpectsWakeup && r.x[1] != kPoweredOff && r.x[1] != kSystemOff) {
+    } else if (r.x[1] != kExpectsWakeup && r.x[1] != kPoweredOff && r.x[1] != kSystemReset) {
       IOLog("Sm8750Gunyah: vCPU %llu: state %llu\n", index, r.x[1]);
       rc = kIOReturnUnsupported;
       break;

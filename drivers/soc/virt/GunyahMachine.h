@@ -38,6 +38,7 @@ struct Machine {
   Machine *next;
   volatile uint8_t status;
   uint16_t vmid;
+  uint16_t exitType;   // VM_EXITED, guarded by rm.state and cleared by takeDown
   struct vm_page **blocks;
   uint32_t blockCount;
   IOMemoryDescriptor *guest;   // all of them, in the guest's order

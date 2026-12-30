@@ -82,7 +82,12 @@ void Rm::received()
     memcpy(&vmid, p, sizeof vmid);
     for (Machine *m = machines; m; m = m->next) {
       if (m->vmid != vmid) continue;
-      if (assembler.first.message == kNotifyVmExited) m->setStatus(kExited);
+      if (assembler.first.message == kNotifyVmExited) {
+        // Keep the first exit reason and any reset completion a waiter has yet to observe.
+        if (m->status == kExited || m->status == kReset || m->status == kResetFailed) continue;
+        memcpy(&m->exitType, p + sizeof vmid, sizeof m->exitType);
+        m->setStatus(kExited);
+      }
       // Everything else only repeats what a call has answered (gunyah_vm_rm_notification_status), perhaps too late to be true.
       else if (assembler.first.message == kNotifyVmStatus && (p[4] == kReset || p[4] == kResetFailed)) m->setStatus(p[4]);
     }
