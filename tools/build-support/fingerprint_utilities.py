@@ -13,6 +13,7 @@ SOURCE = PROJECT / 'userland/fingerprint'
 DEST = 'opt/piano/fingerprint'
 BINARIES = ('piano_fpd', 'piano-fp-cli', 'piano_lock_agent', 'pam_piano_fp.so')
 INSTALLER = ('install.sh', 'uninstall.sh', 'package.sh', 'jobs.sh', 'agent-package.sh',
+             'validate-assets.pl', 'assemble-mdt.py',
              'org.unixnu.piano-fingerprint.plist', 'org.unixnu.piano-fingerprint.lock-agent.plist')
 
 
@@ -64,7 +65,7 @@ def artifacts(output, inputs, build):
         hashes[target] = cdhash(binary)
         entries.append((binary, target, 0o755))
     for name in INSTALLER:
-        entries.append((SOURCE / name, f'{DEST}/{name}', 0o755 if name.endswith('.sh') else 0o644))
+        entries.append((SOURCE / name, f'{DEST}/{name}', 0o644 if name.endswith('.plist') else 0o755))
     stamp.write_text(signature())
     return dict(entries=entries, hashes=hashes)
 

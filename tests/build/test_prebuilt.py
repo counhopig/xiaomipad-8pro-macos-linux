@@ -49,6 +49,8 @@ class Temporary(unittest.TestCase):
 
 
 class FingerprintHelpers(Temporary):
+    ASSET_TOOLS = ('validate-assets.pl', 'assemble-mdt.py')
+
     def setUp(self):
         super().setUp()
         self.fp = runpy.run_path(str(SUPPORT / 'fingerprint_utilities.py'))
@@ -60,6 +62,7 @@ class FingerprintHelpers(Temporary):
             with patch.dict(os.environ, PIANO_PUBLIC_PREBUILT=public):
                 layout = P['_layout']('userland', {}, {}, None)
                 self.assertTrue(set(self.fp['BINARIES']).isdisjoint(Path(p).name for p in layout))
+                self.assertTrue(set(self.ASSET_TOOLS).isdisjoint(Path(p).name for p in layout))
                 self.assertFalse(any('/fingerprint/' in p for p in layout))
                 target = 'prebuilt' if public == '0' else 'desktop'
                 argv = ['tools/build', target, '--output', str(self.output), '--inputs', str(self.inputs),
@@ -107,6 +110,7 @@ class FingerprintHelpers(Temporary):
         for rel in ('userland/fingerprint/piano_fpd.c', 'userland/fingerprint/piano_fp_cli.c',
                     'userland/fingerprint/piano_lock_agent.c', 'userland/fingerprint/pam_piano_fp.c',
                     'userland/fingerprint/install.sh', 'userland/fingerprint/PianoFingerprintAbi.h',
+                    *(f'userland/fingerprint/{name}' for name in self.ASSET_TOOLS),
                     'drivers/board/piano/fingerprint/PianoFingerprintWire.h',
                     'drivers/board/piano/fingerprint/PianoFingerprintAbi.h'):
             with patch.object(Path, 'read_bytes', lambda p: read(p) + (b'changed' if p == ROOT / rel else b'')):
@@ -137,6 +141,9 @@ class FingerprintHelpers(Temporary):
         helpers = self.fp['artifacts'](self.output, self.inputs, build)
         self.assertEqual(self.fp['artifacts'](self.output, self.inputs, {}), helpers)
         self.assertEqual(len(helpers['hashes']), 4)
+        for name in self.ASSET_TOOLS:
+            self.assertIn((ROOT / 'userland/fingerprint' / name, f'opt/piano/fingerprint/{name}', 0o755),
+                          helpers['entries'])
         for source, path, mode in helpers['entries']:
             self.assertTrue(source.is_file())
             self.assertTrue(path.startswith('opt/piano/fingerprint/'))
