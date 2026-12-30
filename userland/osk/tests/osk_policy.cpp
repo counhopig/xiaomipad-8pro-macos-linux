@@ -499,6 +499,14 @@ static void testLateFocus() {
 }
 
 int main() {
+    assert(piano_osk_at_top(false, PIANO_OSK_ALWAYS, false, false));
+    assert(!piano_osk_at_top(true, PIANO_OSK_ALWAYS, false, false));
+    assert(!piano_osk_at_top(true, PIANO_OSK_AUTO, false, false));
+    assert(piano_osk_at_top(true, PIANO_OSK_AUTO, false, true));
+    assert(piano_osk_at_top(true, PIANO_OSK_ALWAYS, false, true));
+    assert(!piano_osk_at_top(true, PIANO_OSK_ALWAYS, true, true));
+    assert(!piano_osk_at_top(false, PIANO_OSK_ALWAYS, true, false));
+
     testLateDismissal();
     testVisibility();
     testReplacement();

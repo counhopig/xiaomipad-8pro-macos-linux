@@ -720,9 +720,9 @@ static bool sendPad(void *context, PadReport report) {
         const CGFloat across = place.size.width, tall = place.size.height;
         const BOOL halves = !pointer && split && across > tall;
         place.size.height = touch_height((float)(halves ? tall : across), (float)tall);
-        // Not over the password, which is in the lower half. A caret may have no width, and then intersects nothing.
-        atTop = !pointer && (rise.mode == PIANO_OSK_ALWAYS ||
-                (!NSEqualRects(caret, NSZeroRect) && NSIntersectsRect(NSInsetRect(caret, -1, -1), place)));
+        // A zero-width insertion point still has a line height.
+        const BOOL coversCaret = NSHeight(caret) > 0 && NSIntersectsRect(NSInsetRect(caret, -1, -1), place);
+        atTop = piano_osk_at_top(getuid() != 0, rise.mode, pointer, coversCaret);
         if (atTop) place.origin.y = NSMaxY(screen.visibleFrame) - place.size.height;
         views[0].part = halves ? kTouchLeftHalf : kTouchWhole;
         views[1].part = kTouchRightHalf;

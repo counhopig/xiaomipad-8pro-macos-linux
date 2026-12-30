@@ -13,6 +13,11 @@ extern "C" {
 enum PianoOskMode { PIANO_OSK_MANUAL, PIANO_OSK_AUTO, PIANO_OSK_ALWAYS, PIANO_OSK_PINNED };
 enum { PIANO_OSK_MODE_BITS = 3, PIANO_OSK_HIDDEN = 4 };
 
+// The login password field sits in the lower half. On the desktop ALWAYS can also mean a manual request.
+static inline bool piano_osk_at_top(bool desktop, enum PianoOskMode mode, bool pointer, bool coversCaret) {
+    return !pointer && ((!desktop && mode == PIANO_OSK_ALWAYS) || coversCaret);
+}
+
 // The two notifications between piano-osk and PianoTouchKeyboard, of one login session. The state of the first is the mode in the
 // low bits of the time it was set at. PianoTouchKeyboard makes the same number the state of the second once its window shows in
 // that mode.
