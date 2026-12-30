@@ -5,6 +5,40 @@
 
 > `counhopig/xiaomipad-8pro-macos-linux` uses independent versioning starting at **`1.0.0`** for Xiaomi Pad 8 Pro (`piano`); section `0.11.0` and earlier are preserved verbatim from upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro.
 
+## 2.4.0
+
+2026-12-30 · **Stable release** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)
+
+### Wi-Fi, Bluetooth and PCIe runtime power management
+
+- **WCN7860 PCIe and MHI**. Cache PCIe power capabilities and track MHI transition deltas. Add optional shadow doorbells (off by default) and bound each ER0 drain. Negotiate 16 MSI vectors with a single-vector fallback.
+- **Link loss and idle power**. Mask PARF events with `0x7f800002` and clear pending events before attaching global SPI 140. Block outbound SM8750 PCIe access on link loss. Enable ASPM L1 (`aspm`), MHI M2 (`mhipm`) and WMI IMPS (`imps`) independently. All three default to `0`.
+- **Traffic and scanning**. Copy `en0` packets directly into TX DMA buffers in one pass. Encode AWDL peer legacy rates and preserve MPDU metadata across A-MSDU subframes. Give each Apple80211 reader thread its own scan cursor and count only successful hidden scans.
+- **Association and Bluetooth**. Honor explicit peer refusals, clear stale RSN data on complete open beacons and back off polling on quiet authorized links. Use a monotonic supplicant deadline, publish IEEE 802.11 auto in the AirLink media dictionary and filter routine errno logs. Require controller confirmation for LE random addressing, restrict CVSD routing and pace SCO writes to incoming audio.
+
+### Display, graphics, video and camera
+
+- **Night Shift and refresh rates**. Apply Night Shift in linear light through the SM8750 DPU UCSC. Switch between compatible refresh rates for the current session from the menu bar. Experimental DisplayPort acknowledges the selected timing after publication and waits outside the IOWorkLoop.
+- **Adreno 830 and media**. Account for GPU residency before recovery and power transitions. Release the ring lock while waiting for WPTR. Honor the tighter frame-count or duration limit for keyframes and complete pending frames before encoder teardown replies to `einv`. Use ARM64 NEON to denoise 420v camera output.
+
+### Input, on-screen keyboard, menu bar and sensors
+
+- **PianoTouchKeyboard**. Add trackpad mode. Keep the manually opened desktop keyboard at the bottom unless it covers the caret. Ignore virtual DriverKit keyboards under `IOUserResources` with no transport.
+- **Session and status**. Use effective UID to distinguish Aqua from LoginWindow in `piano-osk` and refresh lock state live, fixing “Unavailable” in `PianoStatus`. Group fingerprint availability in the Hardware card and export sanitized offline diagnostics with size limits. Drive `sm8750-rotated` from IOKit and session notifications.
+- **Buttons and stylus**. Press Power and Volume Down together and release to take a screenshot on the unlocked console. Debounce buttons independently and skip keyboard boosts on empty HID reports. Combine Focus Pen BLE pressure and buttons with panel coordinates on the mouse event stream and pre-wake the GPU for pen strokes.
+
+### Thermal management, power, virtualization and installation
+
+- **CPU and ADSP**. Cap turbo at the efficiency knee for the first 45 seconds. Apply bounded soft throttling above 90°C on CPU sensors while retaining the 118°C hardware passive trip and 125°C critical halt. Keep default-priority (`NONUI`) handoffs off the interactive frequency floor. Release firmware images on ADSP MDT parse errors.
+- **Experimental Gunyah (stages 1–4)**. Wake live, non-stranded vCPUs after sleep and save RM exit reasons before waking waiters. Add an XNU patch for wired contiguous named memory. The named RAM and boot image backend remains inactive and the type 0 ABI is unchanged.
+- **Image and installer**. Move `project-links` and `persist` logs off the console and rotate them safely around symlinks. Bound RAM scratch space, reverify same-OS downloads before reuse, guard Wi-Fi navigation, save proxies only after connecting and serialize worker handoffs.
+
+### Validation scope
+
+- **BOE tablet**. Candidate `2edd2ff1c499` booted macOS using persistent seed `73de0598`. The run recorded no panics, SMMU faults, DPU underruns or GPU recoveries. Wi-Fi reached mission mode on the first pass in 479 ms (`PARF 7f800002`, zero SPI 140 strays or trips). The DPU completed 1832/1832 compressed 10-bit flips at 119.893 Hz with Night Shift UCSC active. `piano-osk` reported `session=aqua`. Bluetooth, audio, camera and rotation worked.
+- **Temperature**. The thermal driver attached at 809 ms. Temperatures settled at 60–66°C. Prime turbo briefly reached 103.9°C after the 45-second cap expired. Further tuning is planned.
+- **Host checks only**. Device validation remains pending for the optional Wi-Fi power modes (`aspm`, `mhipm`, `imps`), external DP monitors, the inactive Gunyah stage 4 backend and end-to-end erase installs and upgrades using the final public assets.
+
 ## 2.3.0
 
 2026-12-30 · **Stable release** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)
