@@ -675,6 +675,62 @@ static void testInterruptedActivation() {
     assert(newer != k.focusGeneration && !k.text && !k.up);
 }
 
+static void testLivePlacement() {
+    assert(piano_osk_insertion(116, 0, 180) == 116);
+    assert(piano_osk_insertion(116, 64, 180) == 180);
+    assert(piano_osk_insertion(0, 0, 0) == 0);
+    assert(piano_osk_insertion(SIZE_MAX, 0, 180) == SIZE_MAX);
+    assert(piano_osk_insertion(116, SIZE_MAX, 180) == SIZE_MAX);
+    assert(piano_osk_insertion(181, 0, 180) == SIZE_MAX);
+
+    // Desktop visibleFrame excludes bottom and side strips. The document
+    // scrolls at a fixed insertion index, then the selection moves again.
+    const PianoOskRect usable = {60, 70, 1080, 700};
+    PianoOskPlacement placement = {};
+    const auto place = [&](double x, double y, bool held) {
+        return piano_osk_place(&placement, usable, {x, y, 0, 20}, 220, 360, 380, true, PIANO_OSK_AUTO, false, held);
+    };
+    assert(place(600, 100, false)); // center gap
+    assert(placement.left.x == 60 && placement.left.y == 70);
+    assert(placement.left.width == 360 && placement.left.height == 220);
+    assert(placement.right.x == 760 && placement.right.y == 70);
+    assert(placement.right.x + placement.right.width == 1140);
+    assert(!place(800, 100, true));
+    assert(!placement.top && placement.left.y == 70 && placement.right.y == 70);
+    assert(place(800, 100, false));
+    assert(placement.top && placement.left.y == 550 && placement.right.y == 550);
+    assert(!place(600, 500, true));
+    assert(!placement.clearing && placement.top);
+    assert(piano_osk_place(&placement, {0, 30, 680, 1100}, {400, 90, 0, 20}, 200, 680, 0,
+                           true, PIANO_OSK_PINNED, true, false));
+    assert(!placement.top && placement.left.y == 30 && placement.left.width == 680);
+    bool top = false, clearing = false;
+    auto sample = [&](double x, double y, double width = 0) {
+        top = piano_osk_collision({x, y, width, 20}, usable, 220, 360, 380, top, &clearing);
+        return top;
+    };
+    assert(!sample(200, 500));
+    assert(sample(200, 325)); // within 44 points of the bottom panel
+    assert(sample(200, 340)); // inside hysteresis band
+    assert(sample(200, 500)); // one clear sample
+    assert(sample(200, 200)); // transient clearance
+    assert(sample(200, 500));
+    assert(!sample(200, 500));
+    assert(!sample(59, 140));
+    assert(!sample(1140, 140));
+    assert(!sample(100, 49));
+    assert(!sample(420, 140));
+    assert(!sample(600, 140));
+    assert(!sample(759, 140, 1));
+    assert(!sample(1201, 140));
+    assert(!sample(NAN, 140));
+    assert(!sample(200, 140, INFINITY));
+    assert(sample(759, 140, 2));
+    assert(sample(760, 140));
+    assert(sample(60, 140));
+    assert(piano_osk_collision({600, 280, 0, 20}, usable, 220, 1080, 0, false, &clearing));
+}
+
 int main() {
     testInterruptedActivation();
     testFieldTransfer();
@@ -702,6 +758,7 @@ int main() {
     testMenuAndLock();
     testNeverStopSwitchControl();
     testProcessState();
+    testLivePlacement();
     testDeviceClassification();
     testLetters();
     testStartupAndCoverTransitions();

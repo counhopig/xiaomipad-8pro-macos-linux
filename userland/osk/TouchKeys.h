@@ -139,6 +139,12 @@ typedef struct {
     uint8_t taken;    // 1 + the key the latched modifiers went down with
 } TouchState;
 
+static inline bool touch_held(const TouchState *state) {
+    for (unsigned i = 0; i < kTouchKeyCount; ++i)
+        if (state->fingers[i]) return true;
+    return false;
+}
+
 // The reports of one touch, in order: a modifier and a key never change in the same one.
 typedef struct {
     TouchReport report[4];
@@ -218,6 +224,12 @@ static inline TouchReports touch_down(TouchState *s, unsigned key) {
     if (s->latched && usage != kTouchGlobe && usage != kTouchCapsLock) s->taken = (uint8_t)(key + 1);
     touch_set_key(s, key, true, &out);
     return out;
+}
+
+// Feedback is only a fill bit for the existing cap, including at login.
+static inline bool touch_cap_on(const TouchState *s, unsigned key, bool highlight, bool capsLock) {
+    return highlight || s->fingers[key] || (s->now.modifiers & touch_modifier(key)) ||
+           (capsLock && kTouchKeys[key].usage == kTouchCapsLock);
 }
 
 // TAPPED: the finger was on the key for a tap, not to hold it.

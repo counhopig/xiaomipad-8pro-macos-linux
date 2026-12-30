@@ -20,6 +20,26 @@ static CFDataRef TISGetInputSourceProperty(TISInputSourceRef ref, int) {
 }
 static void CFRetain(CFDataRef ref) { assert(ref == &data); ++retained; }
 static void CFRelease(const int *ref) { assert(ref == &source); ++released; }
+using UniChar = uint16_t;
+using UniCharCount = unsigned;
+using UInt32 = uint32_t;
+using OSStatus = int;
+using UCKeyboardLayout = int;
+enum { shiftKey = 512, alphaLock = 1024, kUCKeyActionDown = 0, kUCKeyTranslateNoDeadKeysMask = 1 };
+static unsigned bytes = 1, output = 1, translations;
+static int status;
+static int CFDataGetLength(CFDataRef ref) { assert(ref == &data); return bytes; }
+static const int *CFDataGetBytePtr(CFDataRef ref) { return ref; }
+static int LMGetKbdType() { return 40; }
+static int UCKeyTranslate(const int *layout, unsigned, int action, unsigned, int type, int options,
+                          UInt32 *dead, unsigned capacity, unsigned *length, UniChar *text) {
+    assert(layout == &data && action == kUCKeyActionDown && type == 40);
+    assert(options == kUCKeyTranslateNoDeadKeysMask && !*dead && capacity == 4);
+    ++translations;
+    text[0] = u'é';
+    *length = output;
+    return status;
+}
 #include "../TouchLayout.h"
 
 static void testLayoutSource() {
@@ -37,6 +57,77 @@ static unsigned keyOf(unsigned usage) {
         if (kTouchKeys[key].usage == usage) return key;
     assert(!"no such key");
     return 0;
+}
+
+static void testLegends() {
+    // Physical positions, in row order. No typed text or preview is needed.
+    const char plain[] = "`1234567890-=qwertyuiop[]\\asdfghjkl;'zxcvbnm,./";
+    const char shifted[] = "~!@#$%^&*()_+QWERTYUIOP{}|ASDFGHJKL:\"ZXCVBNM<>?";
+    for (unsigned mods : {0u, unsigned(shiftKey), unsigned(alphaLock), unsigned(shiftKey | alphaLock)}) {
+        size_t i = 0;
+        for (const auto &key : kTouchKeys) {
+            if (key.name) continue;
+            bool reference = false;
+            UniChar text[4] = {};
+            assert(touch_legend(nullptr, key, mods, text, &reference) == 2);
+            const bool upper = bool(mods & shiftKey) != (bool(mods & alphaLock) && key.usage <= 0x1d);
+            const char *chars = plain;
+            if (upper) chars = shifted;
+            const char expected = chars[i++];
+            assert(reference && text[0] == expected && text[1] == '*');
+        }
+        assert(i == sizeof(plain) - 1);
+    }
+    const TouchKey a = kTouchKeys[keyOf(kA)];
+    auto fallback = [&] {
+        bool reference = false;
+        UniChar text[4] = {};
+        assert(touch_legend(touch_copy_layout(), a, 0, text, &reference) == 2);
+        assert(reference && text[0] == 'a' && text[1] == '*');
+    };
+    haveSource = false;
+    fallback();
+    haveSource = true;
+    haveData = false;
+    fallback();
+    haveData = true;
+    bytes = 0;
+    fallback();
+    assert(!translations);
+    bytes = 1;
+    status = -1;
+    fallback(); // ignore partial output
+    status = 0;
+    output = 0;
+    fallback();
+    output = 5;
+    fallback();
+    output = 1;
+    UniChar text[4] = {};
+    bool reference = false;
+    assert(touch_legend(touch_copy_layout(), a, 0, text, &reference) == 1);
+    assert(!reference && text[0] == u'é');
+
+    TouchState state = {};
+    assert(!touch_held(&state));
+    // A fast password tap produces both HID edges immediately. Its only
+    // feedback is the existing cap fill, independent of the legend.
+    for (unsigned key = 0; key < kTouchKeyCount; ++key) {
+        if (kTouchKeys[key].name) continue;
+        assert(touch_down(&state, key).count == 1);
+        assert(touch_cap_on(&state, key, false, false));
+        assert(touch_up(&state, key, true).count == 1);
+        assert(!touch_held(&state));
+        assert(touch_cap_on(&state, key, true, false));
+        assert(!touch_cap_on(&state, key, false, false));
+    }
+    touch_down(&state, keyOf(kA));
+    touch_down(&state, keyOf(kShift));
+    assert(touch_held(&state));
+    touch_up(&state, keyOf(kA), false);
+    assert(touch_held(&state));
+    touch_up(&state, keyOf(kShift), false);
+    assert(!touch_held(&state));
 }
 
 static void testLayout() {
@@ -403,6 +494,7 @@ int main() {
     testPad();
     testInputBoundaries();
     testLayoutSource();
+    testLegends();
     testLayout();
     testHalves();
     testDescriptor();

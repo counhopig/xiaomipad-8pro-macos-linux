@@ -26,7 +26,7 @@ typedef enum { kPadBegan, kPadMoved, kPadEnded } PadPhase;
 
 typedef struct {
     uint64_t owner[kPadCount];
-    double x, y, otherX, otherY, scroll, began;
+    double x, y, otherX, otherY, scroll, began, startX, startY;
     uint8_t buttons;
     bool tap;
 } TouchPad;
@@ -83,8 +83,8 @@ static inline PadRole pad_touch(TouchPad *s, uint64_t finger, PadPhase phase, Pa
         s->owner[hit] = finger;
         s->tap = hit == kPadMove && !s->buttons;
         if (hit == kPadMove) {
-            s->x = x;
-            s->y = y;
+            s->startX = s->x = x;
+            s->startY = s->y = y;
             s->began = time;
         }
         if (hit == kPadOther) { s->otherX = x; s->otherY = y; }
@@ -102,9 +102,11 @@ static inline PadRole pad_touch(TouchPad *s, uint64_t finger, PadPhase phase, Pa
                 s->owner[kPadOther] = 0;
             }
         } else {
-            // Retain sub-count motion. Any emitted movement disarms tap-to-click.
-            double dx = x - s->x, dy = y - s->y;
+            // Accumulate from touchdown until motion wins. Keep the latest position
+            // for a second finger so a drag or scroll never inherits tap jitter.
+            double dx = x - (s->tap ? s->startX : s->x), dy = y - (s->tap ? s->startY : s->y);
             if (!pad_valid_delta(dx) || !pad_valid_delta(dy)) return kPadError;
+            if (s->tap && time - s->began < interval && dx * dx + dy * dy <= 25) dx = dy = 0;
             while (pad_axis(dx) || pad_axis(dy)) {
                 const PadReport move = {s->buttons, pad_axis(dx), pad_axis(dy), 0};
                 if (!send(context, move)) return kPadError;

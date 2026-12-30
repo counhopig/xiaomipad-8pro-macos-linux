@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include <stdbool.h>
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -27,9 +28,46 @@ static inline bool piano_osk_covers_caret(bool text, PianoOskRect caret, PianoOs
            y < screen.height && y < keyboardHeight && y + caret.height > 0;
 }
 
+static inline size_t piano_osk_insertion(size_t start, size_t count, size_t limit) {
+    return start <= limit && count <= limit - start ? start + count : SIZE_MAX;
+}
+
+// Global AppKit coordinates. Reserve a candidate row below the caret and
+// require another half row of clearance before returning to the bottom.
+static inline bool piano_osk_collision(PianoOskRect caret, PianoOskRect usable, double height,
+                                       double left, double right, bool wasTop, bool *clearing) {
+    const double edge = usable.x + usable.width - right;
+    const bool hit = isfinite(caret.width) && isfinite(caret.height) &&
+        piano_osk_covers_caret(true, caret, usable, height + (wasTop ? 66 : 44)) &&
+        (caret.x < usable.x + left || (right > 0 && (caret.x >= edge || caret.x + caret.width > edge)));
+    // Require two clear samples so one missing rectangle cannot bounce the panels.
+    *clearing = wasTop && !hit && !*clearing;
+    return hit || *clearing;
+}
+
 // The login password field sits in the lower half. On the desktop ALWAYS can also mean a manual request.
 static inline bool piano_osk_at_top(bool desktop, enum PianoOskMode mode, bool pointer, bool coversCaret) {
     return !pointer && ((!desktop && mode == PIANO_OSK_ALWAYS) || coversCaret);
+}
+
+// Keep both panels and the edge decision unchanged throughout a chord.
+typedef struct {
+    PianoOskRect left, right;
+    bool top, clearing;
+} PianoOskPlacement;
+
+static inline bool piano_osk_place(PianoOskPlacement *p, PianoOskRect usable, PianoOskRect line, double height,
+                                   double left, double right, bool desktop, enum PianoOskMode mode,
+                                   bool pointer, bool touching) {
+    if (touching) return false;
+    const bool hit = piano_osk_collision(line, usable, height, left, right, p->top, &p->clearing);
+    p->top = piano_osk_at_top(desktop, mode, pointer, hit);
+    const double y = usable.y + (p->top ? usable.height - height : 0);
+    const PianoOskRect first = {usable.x, y, left, height};
+    const PianoOskRect second = {usable.x + usable.width - right, y, right, height};
+    p->left = first;
+    p->right = second;
+    return true;
 }
 
 // The two notifications between piano-osk and PianoTouchKeyboard, of one login session. The state of the first is the mode in the

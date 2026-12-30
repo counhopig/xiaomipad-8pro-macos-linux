@@ -64,14 +64,14 @@ static OSStatus selectAsInputMethod(void) {
 static NSArray<NSString *> *legendsWith(UInt32 modifiers) {
     CFDataRef layout = touch_copy_layout();
     NSMutableArray *legends = [NSMutableArray new];
+    bool reference = false;
     for (unsigned key = 0; key < kTouchKeyCount; ++key) {
+        const TouchKey k = kTouchKeys[key];
         UniChar text[4];
-        UniCharCount length = 0;
-        UInt32 dead = 0;
-        if (layout && kTouchKeys[key].mac != kTouchNoCode)
-            UCKeyTranslate((const UCKeyboardLayout *)CFDataGetBytePtr(layout), kTouchKeys[key].mac, kUCKeyActionDown, modifiers >> 8,
-                           LMGetKbdType(), kUCKeyTranslateNoDeadKeysMask, &dead, 4, &length, text);
-        [legends addObject:kTouchKeys[key].name ? @(kTouchKeys[key].name) : [NSString stringWithCharacters:text length:length]];
+        const UniCharCount length = k.name ? 0 : touch_legend(layout, k, modifiers, text, &reference);
+        if (k.usage == kTouchSpace && reference) [legends addObject:@"* ANSI reference"];
+        else if (k.name) [legends addObject:@(k.name)];
+        else [legends addObject:[NSString stringWithCharacters:text length:length]];
     }
     if (layout) CFRelease(layout);
     return legends;
@@ -298,7 +298,7 @@ static Keyboard *keyboard;
         const BOOL on = pad ? (keyboard.padButtons & (1u << (key - kPadPrimary))) != 0 : [keyboard isOn:key];
         [on ? NSColor.controlAccentColor : NSColor.controlColor setFill];
         [[NSBezierPath bezierPathWithRoundedRect:cap xRadius:unit * 0.12 yRadius:unit * 0.12] fill];
-        if (!pad && kTouchKeys[key].usage == kTouchSpace) continue;
+        if (!pad && kTouchKeys[key].usage == kTouchSpace && [label isEqual:@"space"]) continue;
 
         NSColor *ink = on ? NSColor.alternateSelectedControlTextColor : NSColor.controlTextColor;
         if (!pad && kTouchKeys[key].usage == kTouchPad && !keyboard.padEligible) ink = NSColor.disabledControlTextColor;
@@ -313,7 +313,12 @@ static Keyboard *keyboard;
                      fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
         } else {
             NSDictionary *look = @{NSFontAttributeName: [NSFont systemFontOfSize:size], NSForegroundColorAttributeName: ink};
-            const NSSize extent = [label sizeWithAttributes:look];
+            NSSize extent = [label sizeWithAttributes:look];
+            if (extent.width > cap.size.width) {
+                look = @{NSFontAttributeName: [NSFont systemFontOfSize:size * cap.size.width / extent.width],
+                         NSForegroundColorAttributeName: ink};
+                extent = [label sizeWithAttributes:look];
+            }
             [label drawAtPoint:NSMakePoint(NSMidX(cap) - extent.width / 2, NSMidY(cap) - extent.height / 2)
                                 withAttributes:look];
         }
@@ -344,7 +349,10 @@ static Keyboard *keyboard;
     NSArray<NSPanel *> *panels;
     NSArray<KeyView *> *views;
     BOOL split;  // wanted; in portrait it is whole all the same
-    BOOL shown, atTop;
+    BOOL shown, screenPending;
+    PianoOskPlacement placement;
+    NSTimer *tracking;
+    NSTimeInterval highlight[kTouchKeyCount];
     BOOL mousePad;
 
     PianoOskRise rise;
@@ -391,6 +399,9 @@ static Keyboard *keyboard;
     // AppKit holds these back from an application that is not active, and this one never is.
     [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(relabel)
                                                           name:(__bridge NSString *)kTISNotifySelectedKeyboardInputSourceChanged object:nil
+                                            suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+    [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(relabel)
+                                                          name:(__bridge NSString *)kTISNotifyEnabledKeyboardInputSourcesChanged object:nil
                                             suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
     [self relabel];
     fingers = [NSEvent addBackgroundTouchMonitorWithHandler:^{ [self touchedElsewhere]; }];
@@ -606,6 +617,13 @@ static bool sendPad(void *context, PadReport report) {
     since[key] = time;
     const uint8_t before = state.now.modifiers;
     [self send:touch_down(&state, key)];
+    // Extend only the cap fill. HID release and modifier state stay synchronous.
+    highlight[key] = time;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 70 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (self->highlight[key] != time) return;
+        self->highlight[key] = 0;
+        [self redraw:key from:self->state.now.modifiers];
+    });
     [self redraw:key from:before];
 }
 
@@ -643,6 +661,7 @@ static bool sendPad(void *context, PadReport report) {
 - (void)letGo:(InputBoundary)boundary {
     mousePad = NO;
     ++interaction;
+    memset(highlight, 0, sizeof(highlight));
     [self send:pad_disconnect(boundary, &rise, &blocked, &pointer, &pad, &state, sendPad)];
     for (KeyView *view in views) [view forgetFingers];
     [self relabel];
@@ -667,7 +686,7 @@ static bool sendPad(void *context, PadReport report) {
 }
 
 - (BOOL)isOn:(unsigned)key {
-    return state.fingers[key] || state.now.modifiers & touch_modifier(key) || (capsLock && kTouchKeys[key].usage == kTouchCapsLock);
+    return touch_cap_on(&state, key, highlight[key] != 0, capsLock);
 }
 
 - (NSString *)legend:(unsigned)key {
@@ -695,6 +714,7 @@ static bool sendPad(void *context, PadReport report) {
     if (rise.up != shown) [self settle];
     if (rise.mode != PIANO_OSK_AUTO) return;
     IMKInputController *controller = focus;
+    const uint64_t token = rise.focusGeneration;
     const BOOL asks = !rise.up && rise.text;
     const NSRange before = asks ? controller.client.selectedRange : NSMakeRange(NSNotFound, 0);
     for (NSNumber *after in @[@0.25, @(NSEvent.doubleClickInterval + 0.1)]) {
@@ -706,7 +726,7 @@ static bool sendPad(void *context, PadReport report) {
                         targetDescriptor:[NSAppleEventDescriptor descriptorWithProcessIdentifier:front]
                                 returnID:kAutoGenerateReturnID transactionID:kAnyTransactionID];
             [nothing sendEventWithOptions:NSAppleEventSendNoReply | NSAppleEventSendNeverInteract timeout:0 error:nil];
-            if (asks && !self->rise.up && self->focus == controller) {
+            if (asks && token == self->rise.focusGeneration && !self->rise.up && self->focus == controller) {
                 const NSRange now = controller.client.selectedRange;
                 piano_osk_looked(&self->rise, now.length, !NSEqualRanges(now, before), !controller.client.length);
                 if (self->rise.up) [self settle];
@@ -725,6 +745,35 @@ static bool sendPad(void *context, PadReport report) {
     dispatch_async(dispatch_get_main_queue(), ^{ [self verifyFocus:token]; });
 }
 
+- (NSRect)insertion:(id<IMKTextInput>)client {
+    if (!getuid() || blocked || pointer || !client) return NSZeroRect;
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    if (!desktop_session_allowed((__bridge CFDictionaryRef)session, (__bridge CFNumberRef)@(getuid()), blocked)) return NSZeroRect;
+    const NSRange selection = client.selectedRange;
+    // The range is document-relative. IMK warns that polling document length can be expensive.
+    const NSUInteger index = piano_osk_insertion(selection.location, selection.length, NSNotFound - 1);
+    if (index == SIZE_MAX) return NSZeroRect;
+    NSRect line = [client firstRectForCharacterRange:NSMakeRange(index, 0) actualRange:NULL];
+    // IMKInputSession.h: attributes takes an inline-relative index, zero for current selection.
+    if (line.size.height <= 0) [client attributesForCharacterIndex:0 lineHeightRectangle:&line];
+    return CGRectStandardize(line);
+}
+
+// Scrolling need not change selectedRange or activate a new controller.
+- (void)trackInsertion {
+    if (screenPending) return [self screenChanged];
+    if (!getuid() || blocked || checking || verifying || pointer || !shown || rise.pending || touch_held(&state)) return;
+    const uint64_t token = rise.focusGeneration;
+    IMKInputController *controller = focus;
+    checking = YES;
+    NSRect line = rise.text ? [self insertion:controller.client] : NSZeroRect;
+    checking = NO;
+    if (verifying) return [self verifyFocus:rise.focusGeneration];
+    if (token != rise.focusGeneration || controller != focus || !shown || pointer) return;
+    caret = line;
+    [self settle];
+}
+
 - (void)verifyFocus:(uint64_t)token {
     if (checking || !verifying || token != rise.focusGeneration) return;
     id<IMKTextInput> client = verifying;
@@ -733,9 +782,12 @@ static bool sendPad(void *context, PadReport report) {
     // Finder icons accept type-to-select but have no insertion point.
     const BOOL text = focus && client.length != INT_MAX &&
                       ![client.validAttributesForMarkedText containsObject:@"__NSUsesFloatingInputWindow"];
-    if (text) [client attributesForCharacterIndex:0 lineHeightRectangle:&line];
+    if (text) line = [self insertion:client];
     checking = NO;
-    if (token != rise.focusGeneration) return;
+    if (token != rise.focusGeneration) {
+        if (verifying) [self verifyFocus:rise.focusGeneration];
+        return;
+    }
     verifying = nil;
     caret = line;
     piano_osk_focused(&rise, text);
@@ -743,6 +795,7 @@ static bool sendPad(void *context, PadReport report) {
 }
 
 - (void)invalidateFocus {
+    caret = NSZeroRect;
     const uint64_t token = piano_osk_boundary(&rise);
     if (verifying) dispatch_async(dispatch_get_main_queue(), ^{ [self verifyFocus:token]; });
 }
@@ -793,8 +846,11 @@ static bool sendPad(void *context, PadReport report) {
 }
 
 - (void)screenChanged {
+    screenPending = shown && touch_held(&state);
+    if (screenPending) return;
     [self invalidateFocus];
     [self letGo:kInputSwitch];
+    if (shown && getuid() && !blocked && !verifying && !checking && !rise.pending) return [self trackInsertion];
     [self settle];
 }
 
@@ -805,27 +861,41 @@ static bool sendPad(void *context, PadReport report) {
     const BOOL raise = screen && (pointer || rise.up);
     if (!raise && shown) [self letGo:kInputCancel];
     if (raise) {
-        NSRect place = screen.frame;
-        const CGFloat across = place.size.width, tall = place.size.height;
+        if (!shown) {
+            placement = (PianoOskPlacement){0};
+            [self relabel];
+        }
+        const BOOL desktop = getuid() != 0;
+        const NSRect usable = desktop ? screen.visibleFrame : screen.frame;
+        const CGFloat across = usable.size.width, tall = usable.size.height;
         const BOOL halves = !pointer && split && across > tall;
-        place.size.height = touch_height((float)(halves ? tall : across), (float)tall);
-        const PianoOskRect frame = {place.origin.x, place.origin.y, across, tall};
+        // Preserve LoginWindow sizing and its previous top edge.
+        const PianoOskRect frame = {usable.origin.x, usable.origin.y, across, NSMaxY(screen.visibleFrame) - usable.origin.y};
         const PianoOskRect line = {caret.origin.x, caret.origin.y, caret.size.width, caret.size.height};
-        const BOOL coversCaret = piano_osk_covers_caret(rise.text, line, frame, place.size.height);
-        atTop = piano_osk_at_top(getuid() != 0, rise.mode, pointer, coversCaret);
-        if (atTop) place.origin.y = NSMaxY(screen.visibleFrame) - place.size.height;
+        const CGFloat height = touch_height((float)(halves ? tall : across), (float)tall);
+        const CGFloat left = halves ? tall * kTouchPartQuarters[kTouchLeftHalf] / kTouchRowQuarters : across;
+        const CGFloat right = halves ? tall * kTouchPartQuarters[kTouchRightHalf] / kTouchRowQuarters : 0;
+        if (!piano_osk_place(&placement, frame, rise.text ? line : (PianoOskRect){0}, height, left, right,
+                             desktop, rise.mode, pointer, shown && touch_held(&state))) return;
+        const PianoOskRect a = placement.left, b = placement.right;
+        const NSRect place = NSMakeRect(a.x, a.y, a.width, a.height);
+        const NSRect second = NSMakeRect(b.x, b.y, b.width, b.height);
+        if (shown && views[0].part == (halves ? kTouchLeftHalf : kTouchWhole) &&
+            NSEqualRects(panels[0].frame, place) && (!halves || NSEqualRects(panels[1].frame, second))) return;
         views[0].part = halves ? kTouchLeftHalf : kTouchWhole;
         views[1].part = kTouchRightHalf;
-        if (halves) place.size.width = tall * kTouchPartQuarters[kTouchLeftHalf] / kTouchRowQuarters;
         [panels[0] setFrame:place display:YES];
-        place.size.width = tall * kTouchPartQuarters[kTouchRightHalf] / kTouchRowQuarters;
-        place.origin.x = NSMaxX(screen.frame) - place.size.width;
-        [panels[1] setFrame:place display:YES];
+        if (halves) [panels[1] setFrame:second display:YES];
         if (shown && !halves) [panels[1] orderOut:nil];
         else if (shown) [panels[1] orderFrontRegardless];
     }
     if (raise == shown) return;
     shown = raise;
+    [tracking invalidate];
+    tracking = nil;
+    if (shown) tracking = [NSTimer scheduledTimerWithTimeInterval:0.2 repeats:YES block:^(NSTimer *timer) {
+        if (timer == self->tracking) [self trackInsertion];
+    }];
 
     // Immediate placement keeps every displayed key at its hit target, including with Reduce Motion.
     if (!shown) {

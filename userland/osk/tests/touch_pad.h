@@ -150,6 +150,31 @@ static void testPad() {
         scroll.touch(last, kPadEnded, kPadMove, last * 30, 60);
         assert(scroll.pointer.sent.size() == 2);
     }
+    Surface jitter;
+    jitter.touch(1, kPadBegan, kPadMove);
+    jitter.touch(1, kPadMoved, kPadMove, 3, -4, 0.05);
+    assert(jitter.pointer.sent.empty());
+    jitter.touch(1, kPadEnded, kPadMove, -2, 3, 0.12);
+    assert(jitter.pointer.sent.size() == 2);
+    jitter.expect(0, 1);
+    jitter.expect(1, 0);
+
+    Surface move;
+    move.touch(1, kPadBegan, kPadMove);
+    move.touch(1, kPadMoved, kPadMove, 4.8);
+    move.touch(1, kPadMoved, kPadMove, 5.6);
+    move.touch(1, kPadMoved, kPadMove, 6.1);
+    move.touch(1, kPadEnded, kPadMove, 6.1);
+    assert(move.pointer.sent.size() == 2);
+    move.expect(0, 0, 5);
+    move.expect(1, 0, 1);
+    Surface button;
+    button.touch(1, kPadBegan, kPadMove);
+    button.touch(1, kPadMoved, kPadMove, 4, 0);
+    button.touch(2, kPadBegan, kPadPrimary);
+    button.touch(1, kPadMoved, kPadMove, 5, 0);
+    button.expect(0, 1);
+    button.expect(1, 1, 1);
     Surface failed;
     failed.touch(1, kPadBegan, kPadPrimary);
     failed.touch(2, kPadBegan, kPadMove);
