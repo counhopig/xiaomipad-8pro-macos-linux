@@ -30,6 +30,15 @@ Basic Apple Account sign-in works (App Store downloads and iCloud sync remain un
 
 You can install apps by downloading their arm64 versions from the developers' websites, including apps with only an ad-hoc signature. x86 apps do not run.
 
+## Can I connect the tablet directly to my Mac and use my Mac's keyboard and trackpad?
+
+Yes. Install the same open-source app, **Deskflow** or **Input Leap**, on both devices (use arm64 on the tablet). Grant Accessibility and Input Monitoring permissions when prompted. Set the Mac as the server. Add the tablet by its client name to the correct side of the Mac in the screen layout. Set the tablet as the client and connect to the Mac's IP address. Move the pointer across that edge to switch keyboard and pointer control to the tablet.
+
+- **LAN** — Connect both devices to the same Wi-Fi or wired network with peer access and enter the Mac's LAN address.
+- **Direct USB-C** — Connect a data cable. The desktop build already enables USB Ethernet (NCM) with `sm8750-usb-net=1`, so you can avoid Wi-Fi interference for lower latency. You can assign IPv4 addresses manually on both USB network interfaces using an unused subnet. For example, use `192.168.77.1` on the Mac and `192.168.77.2` on the tablet with subnet mask `255.255.255.0` on both. In this example, enter `192.168.77.1` on the client.
+
+Apple Universal Control does not work out of the box on `piano`. [Apple requires](https://support.apple.com/en-us/102459) supported models on both ends. Sign in to the same Apple Account with two-factor authentication on both devices and turn on Bluetooth, Wi-Fi and Handoff.
+
 ## How do I check for and install updates
 
 Apple Software Update is unsupported. Opening the PianoStatus panel normally triggers at most one automatic check every 86,400 seconds. If the last check’s timestamp is in the future, the panel can retry sooner. Manual checks are available. In either locale it fetches raw `CHANGELOG.md` and then `CHANGELOG.en.md` from main and rejects redirects. The highest eligible version wins, followed by coverage of the installed version, entry count and language preference. One available file can give partial notes. The build sets `CFBundleShortVersionString` in `PianoStatus.app` to `2.2.0` from the root `VERSION` file. About displays this version and update checks compare it with the latest release. PianoStatus can offer a restart to update when the update boot target is available. The Releases button opens a web page. When `2.2.0` tops both eligible lists, `2.1.0`, `2.1.1` and `2.2.0-rc1` see an update. `2.2.0` is current.
