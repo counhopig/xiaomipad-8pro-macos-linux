@@ -725,8 +725,45 @@ static void acDemandSleep()
   CHECK(run(conflict, in).empty());
 }
 
+static void sleepEntry()
+{
+  CHECK(!cancelSleep(0, 10, Lid::open, kWakePowerKey));
+  CHECK(!cancelSleep(10, 0, Lid::open, kWakePowerKey));
+  CHECK(!cancelSleep(UINT64_MAX - 1, 1, Lid::open, kWakePowerKey));
+  CHECK(cancelSleep(UINT64_MAX - 1, UINT64_MAX, Lid::unknown, kWakePowerKey));
+  CHECK(!cancelSleep(11, 10, Lid::open, kWakePowerKey));
+  CHECK(!cancelSleep(11, 11, Lid::open, kWakePowerKey));
+  CHECK(cancelSleep(11, 12, Lid::open, kWakePowerKey));
+  CHECK(cancelSleep(11, 45010, Lid::open, kWakeLid));
+  CHECK(!cancelSleep(11, 45011, Lid::open, kWakeLid));
+  CHECK(!cancelSleep(11, 12, Lid::closed, kWakePowerKey));
+  CHECK(!cancelSleep(11, 12, Lid::unknown, kWakeLid));
+  CHECK(!cancelSleep(11, 12, Lid::open, kWakeKeyboard));
+  CHECK(!cancelSleep(11, 12, Lid::open, 0));
+  Engine engine(actLid());
+  Inputs in = base();
+  const char *why = nullptr;
+  for (uint64_t t = 100; t <= 10000; t += 100) {
+    Actions press, stale, held;
+    CHECK(engine.powerKey(in, 40, press, &why, t, t + 1) == Key::wakeDisplay);
+    CHECK(press.n == 1 && press.a[0].value == kWakePowerKey);
+    CHECK(engine.powerKey(in, 40, stale, &why, t, t - 99) == Key::sleep);
+    CHECK(engine.powerKey(in, kLongPressMs, held, &why, t, t + 2) == Key::passThrough);
+    in.lid = Lid::closed;
+    engine.step(in, t);
+    in.lid = Lid::open;
+    const Actions opened = engine.step(in, t + 1);
+    bool wake = false;
+    for (unsigned i = 0; i < opened.n; ++i)
+      if (opened.a[i].kind == Kind::userActive) wake = cancelSleep(t, t + 1, in.lid, opened.a[i].value);
+    CHECK(wake);
+    CHECK(!cancelSleep(0, t + 2, in.lid, kWakePowerKey));
+  }
+}
+
 int main()
 {
+  sleepEntry();
   table();
   acDemandSleep();
   coverOnBattery();

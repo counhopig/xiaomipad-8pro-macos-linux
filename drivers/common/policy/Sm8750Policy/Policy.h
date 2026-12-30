@@ -137,10 +137,19 @@ inline View view(const Config &c, const Inputs &in, bool seenOpen)
   return v;
 }
 
+// The root domain timestamps actual sleep entry in uptime milliseconds.
+// Require a later tick (same-ms ordering is ambiguous). Bound delayed input
+// by the 45 s wake horizon in Snapdragon8Elite-Hackintosh b4729f49.
+inline bool cancelSleep(uint64_t enter, uint64_t event, Lid lid, uint32_t source)
+{
+  return enter && event > enter && event - enter < 45000 && lid != Lid::closed &&
+         (source == kWakePowerKey || (source == kWakeLid && lid == Lid::open));
+}
+
 enum class Kind : uint8_t { root, userActive, thermalProfile, gpuCeiling };
 struct Action {
   Kind kind;
-  uint32_t value;      // root: the message; thermalProfile: the mode; gpuCeiling: kHz (0 clears); userActive: unused
+  uint32_t value;      // root: the message; thermalProfile: the mode; gpuCeiling: kHz (0 clears); userActive: explicit wake source or zero
   const char *why;
   uint32_t client;     // gpuCeiling: Sm8750Gpu's slot (kGpuClientShared: param2 null, kGpuClientPolicy: its own)
 };
@@ -190,7 +199,7 @@ class Engine {
       // Report a reopening before anything can re-evaluate the previously closed clamshell.
       if (lid_ == 1 && in.lid == Lid::open) {
         out.add(Kind::root, kClamshellOpened, "cover open");
-        out.add(Kind::userActive, 0, "cover open");
+        out.add(Kind::userActive, kWakeLid, "cover open");
         lid_ = 0;
       }
       // Disable before reporting AC connected, and report AC disconnected before enabling sleep.
@@ -255,15 +264,15 @@ class Engine {
 
   // The power key's short press (PianoButtons's "sm8750-policy-power-key"): sleep now with the display on (or not known), a display
   // wake with it off; without system sleep, or at level 1, or for a long press, macOS's own power key (PianoButtons's HID usage).
-  Key powerKey(const Inputs &in, uint32_t heldMs, Actions &out, const char **why) const
+  Key powerKey(const Inputs &in, uint32_t heldMs, Actions &out, const char **why, uint64_t enter = 0, uint64_t event = 0) const
   {
     if (!c_.act) return *why = "sm8750-policy=1: decisions only", Key::passThrough;
     if (!c_.powerKey) return *why = "sm8750-policy-powerkey=0", Key::passThrough;
     if (heldMs >= kLongPressMs) return *why = "a long press is macOS's", Key::passThrough;
     if (!in.sleepOn) return *why = "no system sleep: macOS's own power key", Key::passThrough;
-    if (in.screen == Screen::off) {
-      out.add(Kind::userActive, 0, "power key");
-      return *why = "the display is off: wake it", Key::wakeDisplay;
+    if (in.screen == Screen::off || cancelSleep(enter, event, in.lid, kWakePowerKey)) {
+      out.add(Kind::userActive, kWakePowerKey, "power key");
+      return *why = "wake the display or cancel sleep entry", Key::wakeDisplay;
     }
     out.add(Kind::root, kSleepNow, "power key");
     return *why = in.screen == Screen::on ? "the display is on: sleep now" : "display state unknown: sleep now", Key::sleep;

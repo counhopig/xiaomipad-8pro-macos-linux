@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: counhopig <counhopig@163.com>
+Date: Wed, 30 Dec 2026 11:38:00 +0800
+Subject: [PATCH] iokit: queue deliberate wake on the PM work loop
+
+The s2idle driver veto opens only when power children are notified.
+Publish actual entry to policy and serialize earlier wake requests with
+power transitions. Retain the existing veto for the child handoff.
+Balance priority notifications and retire the outstanding reply timer.
+
+Reference: mccding/Snapdragon8Elite-Hackintosh b4729f49 (MIT).
+Use the local power event queue instead of waiting for a gate in the
+input callback. The existing driver cancellation interface is unchanged.
+
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 5b10f06..c091027 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -194,7 +194,8 @@ enum {
+ 	kPowerEventSetDisplayPowerOn,              // 14
+ 	kPowerEventPublishWakeType,                // 15
+ 	kPowerEventAOTEvaluate,                    // 16
+-	kPowerEventRunModeRequest                  // 17
++	kPowerEventRunModeRequest,                 // 17
++	kPowerEventSm8750UserWake
+ };
+ 
+ // For evaluatePolicy()
+@@ -533,6 +534,11 @@ static IOPMrootDomain * gRootDomain;
+ #if defined(XNU_VM_GUEST) && defined(__arm64__)
+ /* piano (k27 0062): suspend-to-idle (osfmk/arm64/sm8750_pm.c, UniXNU-piano docs/power.md) */
+ extern "C" bool sm8750_sleep_enabled(void);
++// PM gate only, except for the handoff to willNotifyPowerChildren.
++static uint64_t sm8750SleepEnterMs;
++static bool sm8750PriorityNotified;
++static bool sm8750WakePending;
++static constexpr UInt32 kSm8750SleepEntry = iokit_vendor_specific_msg(0x875);
+ extern "C" int sm8750_s2idle_last_reason(void);
+ extern "C" const char *sm8750_s2idle_reason_name(int reason);
+ extern "C" void sm8750_sleep_system_up(void (*request_sleep)(void));
+@@ -4033,8 +4039,12 @@ IOPMrootDomain::tellChangeUp( unsigned long stateNum )
+ 			NULL, NULL, NULL);
+ 
+ 		if (getPowerState() == ON_STATE) {
+-			// Sleep was cancelled by idle cancel or revert
+-			if (!CAP_CURRENT(kIOPMSystemCapabilityGraphics)) {
++			// A late cancel must balance a priority WillSleep already sent.
++			if (!CAP_CURRENT(kIOPMSystemCapabilityGraphics)
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++			    && !sm8750PriorityNotified
++#endif
++			    ) {
+ 				// rdar://problem/50363791
+ 				// If system is in dark wake and sleep is cancelled, do not
+ 				// send SystemWillPowerOn/HasPoweredOn messages to kernel
+@@ -4054,6 +4064,9 @@ IOPMrootDomain::tellChangeUp( unsigned long stateNum )
+ 
+ 		tracePoint( kIOPMTracePointWakeApplications );
+ 		tellClients( kIOMessageSystemHasPoweredOn );
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++		sm8750PriorityNotified = false;
++#endif
+ 	} else if (stateNum == AOT_STATE) {
+ 		if (getPowerState() == AOT_STATE) {
+ 			// Sleep was cancelled by idle cancel or revert
+@@ -4556,6 +4569,9 @@ IOPMrootDomain::willNotifyPowerChildren( IOPMPowerStateIndex newPowerState )
+ #if defined(XNU_VM_GUEST) && defined(__arm64__)
+ 		/* piano (k27 0064): the drivers go down next; from here until the freeze one of them may cancel this suspend */
+ 		sm8750_s2idle_cancel_window(true, lastSleepReason == kIOPMSleepReasonClamshell);
++		if (__atomic_load_n(&sm8750WakePending, __ATOMIC_ACQUIRE)) {
++			(void)sm8750_s2idle_cancel("Sm8750Policy", "user wake before child notification");
++		}
+ 		if (!clamshellClosed) {
+ 			sm8750_s2idle_lid_opened();
+ 		}
+@@ -6845,6 +6861,27 @@ IOPMrootDomain::handleOurPowerChangeStart(
+ 
+ 	if ((kSystemTransitionNone != _systemTransitionType) &&
+ 	    (kSystemTransitionNewCapClient != _systemTransitionType)) {
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++		// A request can be vetoed before any transition. Start the clock
++		// only at the actual graphics drop or direct sleep transition.
++		if (_systemTransitionType == kSystemTransitionSleep) {
++			sm8750PriorityNotified = false;
++			if (systemShutdown || gWillShutdown || !checkSystemCanSustainFullWake() ||
++			    (lastSleepReason != kIOPMSleepReasonSoftware && lastSleepReason != kIOPMSleepReasonIdle &&
++			    lastSleepReason != kIOPMSleepReasonClamshell && lastSleepReason != 0)) {
++				__atomic_store_n(&sm8750WakePending, false, __ATOMIC_RELEASE);
++			}
++		}
++		// A wake queued during graphics loss still belongs to this sleep.
++		if (sm8750_sleep_enabled() && !sm8750SleepEnterMs &&
++		    (_systemTransitionType == kSystemTransitionSleep ||
++		    (_systemTransitionType == kSystemTransitionCapability && CAP_LOSS(kIOPMSystemCapabilityGraphics)))) {
++			uint64_t ns;
++			absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++			sm8750SleepEnterMs = ns / NSEC_PER_MSEC;
++			messageClients(kSm8750SleepEntry, (void *)(uintptr_t)sm8750SleepEnterMs);
++		}
++#endif
+ 		_systemStateGeneration++;
+ 		systemDarkWake = false;
+ 
+@@ -7060,6 +7097,15 @@ IOPMrootDomain::handleOurPowerChangeDone(
+ 			darkWakeCnt++;
+ 		}
+ 
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++		if (sm8750SleepEnterMs && ((changeFlags & kIOPMNotDone) ||
++		    (_pendingCapability & kIOPMSystemCapabilityGraphics) ||
++		    _systemTransitionType == kSystemTransitionSleep)) {
++			sm8750SleepEnterMs = 0;
++			__atomic_store_n(&sm8750WakePending, false, __ATOMIC_RELEASE);
++			messageClients(kSm8750SleepEntry, NULL);
++		}
++#endif
+ 		// Update current system capability.
+ 		if (_currentCapability != _pendingCapability) {
+ 			_currentCapability = _pendingCapability;
+@@ -7646,6 +7692,11 @@ IOPMrootDomain::systemMessageFilter(
+ 			}
+ 		} else if ((context->notifyType == kNotifyPriority) &&
+ 		    (_systemMessageClientMask & kSystemMessageClientKernel)) {
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++			if (context->messageType == kIOMessageSystemWillSleep) {
++				sm8750PriorityNotified = true;
++			}
++#endif
+ 			allow = true;
+ 		}
+ 
+@@ -8585,6 +8636,33 @@ IOPMrootDomain::dispatchPowerEvent(
+ 		messageClients(kIOPMMessageFeatureChange, this);
+ 		break;
+ 
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++	case kPowerEventSm8750UserWake:
++		// Revalidate after queueing. Never veto shutdown, thermal or low power sleep.
++		if (!arg1 || arg1 != sm8750SleepEnterMs || clamshellClosed || systemShutdown || gWillShutdown ||
++		    !checkSystemCanSustainFullWake() ||
++		    (lastSleepReason != kIOPMSleepReasonSoftware && lastSleepReason != kIOPMSleepReasonIdle &&
++		    lastSleepReason != kIOPMSleepReasonClamshell && lastSleepReason != 0)) {
++			break;
++		}
++		if (__atomic_exchange_n(&sm8750WakePending, true, __ATOMIC_ACQ_REL)) {
++			break;
++		}
++		// If children already started, use the existing suspend veto. If
++		// the window opens later, the child notifier observes our flag.
++		if (_systemTransitionType == kSystemTransitionSleep) {
++			(void)sm8750_s2idle_cancel("Sm8750Policy", "user wake");
++		}
++		darkWakeExit = true;
++		if (CAP_CURRENT(kIOPMSystemCapabilityGraphics)) {
++			cancelIdlePowerDown(this);
++		} else {
++			// requestFullWake queues its own cancel before synchronizing the tree.
++			requestFullWake(kFullWakeReasonLocalUser);
++		}
++		changePowerStateWithOverrideTo(getRUN_STATE(), kCPSReasonSustainFullWake);
++		break;
++#endif
+ 	case kPowerEventReceivedPowerNotification:
+ 		DMSG("power event %u args %p 0x%llx\n", event, OBFUSCATE(arg0), arg1);
+ 		handlePowerNotification((UInt32)(uintptr_t) arg0 );
+@@ -10051,6 +10129,11 @@ IOPMrootDomain::callPlatformFunction(
+ 		return kIOReturnSuccess;
+ 	}
+ #if defined(XNU_VM_GUEST) && defined(__arm64__)
++	else if (functionName && functionName->isEqualTo("sm8750-user-wake")) {
++		// Only enqueue a scalar. Never wait for the PM gate from an input callback.
++		return param1 && pmPowerStateQueue && pmPowerStateQueue->submitPowerEvent(
++			kPowerEventSm8750UserWake, NULL, (uintptr_t)param1) ? kIOReturnSuccess : kIOReturnNotReady;
++	}
+ 	/*
+ 	 * piano (k27 0064): a driver's cancel of the suspend in progress, without linking the kernel's sm8750_s2idle_cancel:
+ 	 * param1 = its name, param2 = the reason (C strings). Success: this suspend will not happen; Unsupported: refused
+diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
+index 3660f16..157e412 100644
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -7384,6 +7384,14 @@ IOService::handleCancelIdlePowerDown( void )
+ 		PM_LOG2("%s: cancel from machine state %d\n",
+ 		    getName(), fMachineState);
+ 		fDoNotPowerDown = true;
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++		// Retire the matching timer before discarding pending responses.
++		if (this == getPMRootDomain() && fResponseArray) {
++			stop_ack_timer();
++			cleanClientResponses(false);
++			return true;
++		}
++#endif
+ 		// Stop waiting for app replys.
+ 		if ((fMachineState == kIOPM_OurChangeTellPriorityClientsPowerDown) ||
+ 		    (fMachineState == kIOPM_OurChangeTellUserPMPolicyPowerDown) ||

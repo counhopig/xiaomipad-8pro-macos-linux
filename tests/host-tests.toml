@@ -159,9 +159,13 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 
 [[test]]
 name = "sm8750-policy"
-paths = ["drivers/common/policy/", "drivers/board/piano/keyboard/"]
+paths = ["drivers/common/policy/", "drivers/board/piano/keyboard/", "kernel/patches/xnu-12377.121.6/local/iokit-queue-sm8750-sleep-entry-wake.patch"]
 run = '''
 python3 drivers/common/policy/Sm8750Policy/tests/keyboard_service.py
+python3 drivers/common/policy/Sm8750Policy/tests/sleep_entry.py kernel/patches/xnu-12377.121.6/local/iokit-queue-sm8750-sleep-entry-wake.patch > "$OUT/entry.cpp"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -Idrivers/common/policy/Sm8750Policy "$OUT/entry.cpp" -o "$OUT/entry"
+"$OUT/entry"
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -Idrivers/common/policy/Sm8750Policy drivers/common/policy/Sm8750Policy/tests/policy_host.cpp -o "$OUT/t"
 "$OUT/t"

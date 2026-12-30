@@ -248,7 +248,7 @@ class Sm8750Policy : public IOService {
   void adoptDisplay(IOService *service);
   IOService *copyDisplay(bool *marked);
   Inputs gather(bool readProfiles);
-  void perform(const Actions &a, const Inputs &in, bool fromThread);
+  void perform(const Actions &a, const Inputs &in, bool fromThread, uint64_t eventMs);
   Result call(const char *service, const char *function, uint32_t value);
   Result gpuCall(uint32_t khz, uint32_t *client);
   void describe(const Inputs &in, const View &v);
@@ -269,6 +269,8 @@ class Sm8750Policy : public IOService {
   bool fDisplayPollLogged = false;
   volatile uint32_t fStatusRises = 0, fRootClamshell = 0, fRootClamshellSeen = 0;
   uint32_t fStatusRisesSeen = 0;
+  // PM general interest publishes the actual entry time, zero on abort/resume.
+  uint64_t fSleepEnterMs = 0;
   bool fSleepOn = false;
   uint32_t fWakeMask = 0;
   // Counters.
@@ -449,6 +451,10 @@ IOReturn Sm8750Policy::interest(void *target, void *ref, UInt32 type, IOService 
 IOReturn Sm8750Policy::rootInterest(void *target, void *, UInt32 type, IOService *, void *arg, vm_size_t)
 {
   Sm8750Policy *self = static_cast<Sm8750Policy *>(target);
+  if (type == iokit_vendor_specific_msg(0x875)) {
+    __atomic_store_n(&self->fSleepEnterMs, uint64_t(uintptr_t(arg)), __ATOMIC_RELEASE);
+    return kIOReturnSuccess;
+  }
   if (type == kIOPMMessageClamshellStateChange) {
     __atomic_store_n(&self->fRootClamshell, uint32_t(uintptr_t(arg)) & (kClamshellStateBit | kClamshellSleepBit), __ATOMIC_RELEASE);
     __atomic_add_fetch(&self->fRootClamshellSeen, 1u, __ATOMIC_ACQ_REL);
@@ -571,7 +577,7 @@ Result Sm8750Policy::gpuCall(uint32_t khz, uint32_t *client)
   return r == kIOReturnSuccess ? Result::taken : Result::unsupported;
 }
 
-void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
+void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread, uint64_t eventMs)
 {
   IOPMrootDomain *root = getPMRootDomain();
   const char *would = fConfig.act ? "" : "would send ";
@@ -585,7 +591,13 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
         break;
       case Kind::userActive:
         __atomic_add_fetch(&fUserActive, 1u, __ATOMIC_RELAXED);
-        if (fConfig.act && root) root->requestUserActive(this, x.why);
+        if (fConfig.act && root) {
+          const uint64_t enter = __atomic_load_n(&fSleepEnterMs, __ATOMIC_ACQUIRE);
+          if (in.sleepOn && cancelSleep(enter, eventMs, in.lid, x.value))
+            static_cast<IOService *>(root)->callPlatformFunction("sm8750-user-wake", false,
+                reinterpret_cast<void *>(uintptr_t(enter)), nullptr, nullptr, nullptr);
+          root->requestUserActive(this, x.why);
+        }
         note("root domain: %s (%s): the display wakes", fConfig.act ? "user active requested" : "would request user active", x.why);
         break;
       case Kind::thermalProfile: {
@@ -719,7 +731,7 @@ void Sm8750Policy::run()
              "Sm8750Thermal's passive one (breadcrumb read, a 5 s tick while ours is in, put back after a race)");
     }
     const Actions a = fEngine.step(in, now);
-    perform(a, in, true);
+    perform(a, in, true, now);
     // gpio95 rising since the last turn: a display wake if the rules allow it.
     const uint32_t rises = __atomic_load_n(&fStatusRises, __ATOMIC_ACQUIRE);
     if (rises != fStatusRisesSeen) {
@@ -729,7 +741,7 @@ void Sm8750Policy::run()
       const bool wake = fEngine.keyboardRise(in, now, out, &why);
       if (wake) ++fKbdWakes;
       if (wake || logged(rises)) note("keyboard: gpio95 rising (%u): %s", rises, why);
-      perform(out, in, true);
+      perform(out, in, true, now);
     }
     const uint32_t seen = __atomic_load_n(&fRootClamshellSeen, __ATOMIC_ACQUIRE);
     if (seen != clamshellSeen) {
@@ -765,16 +777,17 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
                                            void *param3, void *param4)
 {
   if (functionName && functionName->isEqualTo("sm8750-policy-power-key")) {
+    const uint64_t event = nowMs();
     const Inputs in = gather(false);
     Actions out;
     const char *why = "";
     const uint32_t held = uint32_t(uintptr_t(param1));
-    const Key k = fEngine.powerKey(in, held, out, &why);
+    const Key k = fEngine.powerKey(in, held, out, &why, __atomic_load_n(&fSleepEnterMs, __ATOMIC_ACQUIRE), event);
     const uint32_t n = __atomic_add_fetch(&fKeys, 1u, __ATOMIC_ACQ_REL);
     if (logged(n))
       note("power key: short press (%u ms), display %s: %s%s", held, screenName(in.screen), why,
            k == Key::passThrough ? " (macOS's HID Power usage)" : "");
-    perform(out, in, false);
+    perform(out, in, false, event);
     return k == Key::passThrough ? kIOReturnUnsupported : kIOReturnSuccess;
   }
   if (functionName && functionName->isEqualTo("sm8750-policy-keyboard-wake")) {
