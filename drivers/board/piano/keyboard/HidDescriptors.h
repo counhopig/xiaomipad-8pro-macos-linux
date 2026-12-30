@@ -25,6 +25,21 @@ constexpr uint32_t kVendorId = 0x1af4, kProductId = 0x504b;
 
 enum class Kind : uint8_t { keyboard, pointer, touchpad };
 
+// Adapted from yzddmr6/onepluspad-2pro-macos PR #1088 (1415044935, BSD-2-Clause-Patent).
+// Empty reports can release held keys or buttons. Always send them, even without a boost.
+template<class Send>
+inline auto deliverReport(Kind kind, const uint8_t *bytes, unsigned length, Send send)
+{
+  // Pointer reports have no ID. Keyboard report 5 reserves byte 2, consumer report 6 uses it.
+  bool active = false;
+  for (unsigned i = kind == Kind::keyboard ? 1 : 0; i < length; ++i) {
+    if (kind == Kind::keyboard && bytes[0] == 5 && i == 2) continue;
+    if (bytes[i]) active = true;
+  }
+  return send(bytes, length, active);
+}
+
+
 constexpr uint8_t kKeyboardDescriptor[] = {
   0x05, 0x01,         // Usage Page (Generic Desktop)
   0x09, 0x06,         // Usage (Keyboard)

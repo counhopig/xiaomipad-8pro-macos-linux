@@ -2266,8 +2266,37 @@ static void testWorkerTeardown()
   }
 }
 
+static void testInputBoost()
+{
+  unsigned delivered = 0, boosts = 0;
+  auto report = [&](Kind kind, std::vector<uint8_t> data, bool active) {
+    const unsigned before = delivered;
+    CHECK(deliverReport(kind, data.data(), data.size(), [&](const uint8_t *bytes, unsigned n, bool boost) {
+      CHECK(n == data.size() && !std::memcmp(bytes, data.data(), n));
+      CHECK(boost == active);
+      ++delivered;
+      boosts += boost;
+      return 42;
+    }) == 42);
+    CHECK(delivered == before + 1);
+  };
+  report(Kind::keyboard, {5,0,0,0,0,0,0,0,0}, false);
+  report(Kind::keyboard, {5,0,0,0,0,0,0,0,4}, true);
+  report(Kind::keyboard, {5,2,0,0,0,0,0,0,0}, true);
+  report(Kind::keyboard, {5,0,0,0,0,0,0,0,0}, false); // release
+  report(Kind::keyboard, {5,0,1,0,0,0,0,0,0}, false); // reserved
+  report(Kind::keyboard, {6,0,1}, true);
+  report(Kind::keyboard, {6,0,0}, false);
+  report(Kind::touchpad, {1,0,0,0,0,0,0}, true);
+  report(Kind::touchpad, {0,0,0,0,0,0,0}, false);
+  report(Kind::touchpad, {0,0,0,1,0,0,0}, true);
+  report(Kind::touchpad, {0,0,0,0,0,0,1}, true);
+  CHECK(boosts == 6);
+}
+
 int main(int argc, char **argv)
 {
+  testInputBoost();
   if (argc == 2 && !std::strcmp(argv[1], "--osk-trace")) {
     testPogoVerdicts(true);
     return failures != 0;

@@ -494,6 +494,8 @@ struct CoverMtFrame {
   uint8_t button = 0;   // the header's left-press bit (mtFrame carries bit 0 only)
   uint32_t dtMs = 0;    // after the frame that triggered it (the end sequence's later frames)
 
+  bool boostsInput() const { return button || activeTips(); }
+
   unsigned activeTips() const
   {
     unsigned active = 0;

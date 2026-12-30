@@ -102,7 +102,7 @@
 #include <libkern/c++/OSData.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
-#include <PianoGpuBoost.h>   // boost342: each report handed to macOS asks PianoA830 for its input boost (50 ms apart)
+#include <PianoGpuBoost.h>   // boost342: each active report handed to macOS asks PianoA830 for its input boost (50 ms apart)
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/hid/IOHIDDevice.h>
@@ -1499,15 +1499,17 @@ IOReturn PianoKeyboard::send(Kind kind, const uint8_t *bytes, unsigned length)
 {
   PianoKeyboardHID *hid = fHid[kind == Kind::keyboard ? 0 : 1];
   if (!hid) return kIOReturnNotReady;
-  gPerfInput.notify(kind == Kind::keyboard ? pianoperf::kKeyboard : pianoperf::kPointer);
-  IOBufferMemoryDescriptor *report = IOBufferMemoryDescriptor::withBytes(bytes, length, kIODirectionNone);
-  const IOReturn rc = report ? hid->handleReport(report) : kIOReturnNoMemory;
-  OSSafeReleaseNULL(report);
-  ++fSent;
-  if (rc == kIOReturnSuccess) gGpuBoost.note();
-  if (rc != kIOReturnSuccess && (++fSendErrors <= 5 || fSendErrors % 1000 == 0))
-    note("%s: handleReport %#x (%u failures)", deviceInfo(kind).product, rc, fSendErrors);
-  return rc;
+  return deliverReport(kind, bytes, length, [&](const uint8_t *data, unsigned n, bool active) {
+    if (active) gPerfInput.notify(kind == Kind::keyboard ? pianoperf::kKeyboard : pianoperf::kPointer);
+    IOBufferMemoryDescriptor *report = IOBufferMemoryDescriptor::withBytes(data, n, kIODirectionNone);
+    const IOReturn rc = report ? hid->handleReport(report) : kIOReturnNoMemory;
+    OSSafeReleaseNULL(report);
+    ++fSent;
+    if (active && rc == kIOReturnSuccess) gGpuBoost.note();
+    if (rc != kIOReturnSuccess && (++fSendErrors <= 5 || fSendErrors % 1000 == 0))
+      note("%s: handleReport %#x (%u failures)", deviceInfo(kind).product, rc, fSendErrors);
+    return rc;
+  });
 }
 
 // One multitouch frame to macOS (MtHid.h's report 0x02), its timestamp in ms since the device's publish epoch (24-bit,
@@ -1518,7 +1520,7 @@ void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now)
   fMtLastMs = wn8030::mtNextMs(fMtLastMs, now + frame.dtMs);
   uint8_t b[wn8030::kMtMaxReport];
   const unsigned len = wn8030::mtFrame(frame.f, frame.n, frame.button, uint32_t(fMtLastMs - fMtEpochMs), b);
-  gPerfInput.notify(pianoperf::kPointer);
+  if (frame.boostsInput()) gPerfInput.notify(pianoperf::kPointer);
   IOBufferMemoryDescriptor *report = IOBufferMemoryDescriptor::withBytes(b, len, kIODirectionNone);
   const IOReturn rc = report ? fMtHid->handleReport(report) : kIOReturnNoMemory;
   OSSafeReleaseNULL(report);

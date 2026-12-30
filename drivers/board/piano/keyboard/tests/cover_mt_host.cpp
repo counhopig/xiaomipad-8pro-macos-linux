@@ -33,6 +33,7 @@ static void expectEndSequence(const CoverMtOut &o, bool claimed = true)
   }
   const CoverMtFrame &empty = o.frames[2];
   CHECK(empty.dtMs == 20 && empty.n == 0 && !empty.button);
+  CHECK(!lift.boostsInput() && !gone.boostsInput() && !empty.boostsInput());
 }
 
 // piano-keyboard-mt=0: byte-identical legacy - two fingers scroll into one AC Pan count after the axis lock, a
@@ -110,6 +111,7 @@ static void testMtScrollCoordinatesYFlip()
   CHECK(cover.i2cRead(packet({contacts(0, 2, {{1, 1600, 1067}, {2, 1600, 0}})}), 250));
   const CoverMtFrame &touching = cover.mt.back().frames[0];
   CHECK(touching.n == 2 && finger(touching, 0).state == wn8030::kMtStateTouching);
+  CHECK(touching.boostsInput());
   CHECK(finger(touching, 1).state == wn8030::kMtStateTouching);
 
   // Finger 2 down the pad (y 1700 -> -1543; the pad's bottom fifth is the resting thumb's, so not the clamped edge):
