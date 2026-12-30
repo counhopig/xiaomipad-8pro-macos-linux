@@ -8,6 +8,82 @@
 extern "C" {
 #endif
 
+// What raises PianoTouchKeyboard: PianoStatus alone, a finger in a text too, or nothing has to, where there is no focus to
+// follow. Two bits.
+enum PianoOskMode { PIANO_OSK_MANUAL, PIANO_OSK_AUTO, PIANO_OSK_ALWAYS, PIANO_OSK_PINNED };
+enum { PIANO_OSK_MODE_BITS = 3, PIANO_OSK_HIDDEN = 4 };
+
+// The two notifications between piano-osk and PianoTouchKeyboard, of one login session. The state of the first is the mode in the
+// low bits of the time it was set at. PianoTouchKeyboard makes the same number the state of the second once its window shows in
+// that mode.
+#define PIANO_OSK_MODE_FORMAT "user.uid.%u.org.piano.osk.mode"
+#define PIANO_OSK_SEEN_FORMAT "user.uid.%u.org.piano.osk.seen"
+
+// An occluded or missing panel cannot acknowledge a request. Only a
+// deliberate dismissal (or idle AUTO) counts as a ready hidden keyboard.
+static inline uint64_t piano_osk_reply(uint64_t generation, bool up, bool shown, bool inFront) {
+    if (!shown) return up ? 0 : generation | PIANO_OSK_HIDDEN;
+    return inFront ? generation : 0;
+}
+
+typedef struct {
+    uint64_t device, mode, seen;
+    bool waiting;
+} PianoOskSession;
+
+static inline bool piano_osk_bind(PianoOskSession *session, uint64_t device) {
+    if (!device || device == session->device) return false;
+    memset(session, 0, sizeof(*session));
+    session->device = device;
+    return true;
+}
+
+static inline bool piano_osk_unbind(PianoOskSession *session, uint64_t device) {
+    if (!device || device != session->device) return false;
+    memset(session, 0, sizeof(*session));
+    return true;
+}
+
+// When PianoTouchKeyboard is up: a finger raises it, the focus only says where the text goes.
+typedef struct {
+    enum PianoOskMode mode;
+    bool up;
+    bool text;     // the focus is where text can go
+    unsigned looks; // pending focus checks for recent touches
+    bool tap;      // unconsumed finger or pen press during the focus checks
+} PianoOskRise;
+
+static inline void piano_osk_set_mode(PianoOskRise *k, enum PianoOskMode mode) {
+    if (mode == k->mode) return;
+    k->tap = false;
+    k->up = mode == PIANO_OSK_ALWAYS || mode == PIANO_OSK_PINNED;
+    k->mode = mode;
+}
+
+static inline void piano_osk_pressed(PianoOskRise *k, bool pointer) {
+    k->tap = !pointer && k->mode == PIANO_OSK_AUTO;
+    if (!pointer && k->mode == PIANO_OSK_ALWAYS) k->up = true;
+}
+
+static inline void piano_osk_finish_look(PianoOskRise *k) {
+    if (!--k->looks) k->tap = false;
+}
+
+static inline void piano_osk_focused(PianoOskRise *k, bool text) {
+    k->text = text;
+    if (k->mode == PIANO_OSK_AUTO) k->up = text && (k->up || k->tap);
+    if (text) k->tap = false;
+}
+
+// The focus is where it was before a finger came down: a tap in the text puts the caret somewhere or finds an empty field, a
+// scroll does neither, and a selection is made to be copied.
+static inline void piano_osk_looked(PianoOskRise *k, bool selection, bool moved, bool blank) {
+    if (k->tap && k->text && !selection && (moved || blank)) {
+        k->up = true;
+        k->tap = false;
+    }
+}
+
 // Policy for menu requests and automatic macOS Accessibility Keyboard transitions.
 enum PianoOskAction {
     PIANO_OSK_NONE = 0,

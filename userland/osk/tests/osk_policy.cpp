@@ -307,7 +307,69 @@ static void testDeferredCoverHide() {
             }
 }
 
+static void testRise() {
+    PianoOskRise k = {};
+    // By the icon alone beside a real keyboard: neither the focus nor a finger does anything.
+    piano_osk_focused(&k, true);
+    piano_osk_pressed(&k, false);
+    piano_osk_looked(&k, false, true, true);
+    assert(!k.up);
+    k.up = true;
+    piano_osk_focused(&k, false);
+    assert(k.up);
+    // The cover comes off with the focus out of a text, and in one.
+    piano_osk_set_mode(&k, PIANO_OSK_AUTO);
+    assert(!k.up);
+    piano_osk_set_mode(&k, PIANO_OSK_MANUAL);
+    piano_osk_focused(&k, true);
+    piano_osk_set_mode(&k, PIANO_OSK_AUTO);
+    assert(!k.up);  // A touch in manual mode cannot arm a later focus.
+    piano_osk_pressed(&k, false);
+    piano_osk_focused(&k, true);
+    assert(k.up);
+    // From field to field, by a mouse as well once it is up (#945), but a mouse alone does not raise it.
+    piano_osk_pressed(&k, true);
+    piano_osk_focused(&k, true);
+    assert(k.up);
+    piano_osk_focused(&k, false);
+    assert(!k.up);
+    piano_osk_focused(&k, true);
+    assert(!k.up);
+    piano_osk_pressed(&k, false);
+    piano_osk_focused(&k, true);
+    assert(k.up);
+    // Hidden, then in the same text (#958): a scroll, a selection, a tap elsewhere in it, a tap in an empty field.
+    k.up = false;
+    piano_osk_pressed(&k, false);
+    piano_osk_looked(&k, false, false, false);
+    piano_osk_looked(&k, true, true, false);
+    assert(!k.up);
+    piano_osk_looked(&k, false, true, false);
+    assert(k.up);
+    k.up = false;
+    piano_osk_pressed(&k, false);
+    piano_osk_looked(&k, false, false, true);
+    assert(k.up);
+    // A look that comes after the focus has gone.
+    piano_osk_focused(&k, false);
+    piano_osk_looked(&k, false, true, true);
+    assert(!k.up);
+    // Locked: up whatever the focus, until hidden; then a finger brings it back, a mouse does not.
+    piano_osk_set_mode(&k, PIANO_OSK_ALWAYS);
+    piano_osk_focused(&k, false);
+    assert(k.up);
+    k.up = false;
+    piano_osk_set_mode(&k, PIANO_OSK_ALWAYS);
+    piano_osk_pressed(&k, true);
+    assert(!k.up);
+    piano_osk_pressed(&k, false);
+    assert(k.up);
+    piano_osk_set_mode(&k, PIANO_OSK_AUTO);
+    assert(!k.up);
+}
+
 int main() {
+    testRise();
     testLockedRestart();
     testDeferredCoverHide();
     testMenuAndLock();
