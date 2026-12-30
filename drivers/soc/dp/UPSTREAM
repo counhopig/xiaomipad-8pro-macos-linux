@@ -1,4 +1,8 @@
 SPDX-License-Identifier: BSD-2-Clause-Patent
+
+Link training and tests (BSD-2-Clause-Patent):
+  yzddmr6/onepluspad-2pro-macos da957aeec1397d4844e959feb2d99f478fa55beb
+
 Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro
 Commit: 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 License: BSD-2-Clause-Patent; Wcd9390.h: GPL-2.0-only.
