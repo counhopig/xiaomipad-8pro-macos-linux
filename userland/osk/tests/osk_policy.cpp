@@ -731,7 +731,30 @@ static void testLivePlacement() {
     assert(piano_osk_collision({600, 280, 0, 20}, usable, 220, 1080, 0, false, &clearing));
 }
 
+static void testPaletteFailure() {
+    PianoOskRise panel{};
+    const uint64_t automatic = 8 | PIANO_OSK_AUTO;
+    piano_osk_set_mode(&panel, piano_osk_panel_mode(automatic, false));
+    piano_osk_pressed(&panel, false);
+    piano_osk_focused(&panel, true);
+    assert(!panel.tap && !panel.up);
+    assert(!piano_osk_panel_reply(automatic, &panel, false, false));
+    assert(piano_osk_fallback(PIANO_OSK_AUTO, PIANO_OSK_NONE, false, false, false, false, false, true)
+           == PIANO_OSK_SHOW);
+
+    // Manual Show can still take ownership back from the system fallback.
+    const uint64_t show = 16 | PIANO_OSK_PINNED;
+    piano_osk_set_mode(&panel, piano_osk_panel_mode(show, false));
+    assert(panel.up && piano_osk_panel_reply(show, &panel, true, true) == show);
+    assert(piano_osk_fallback(panel.mode, PIANO_OSK_NONE, true, false, true, true, false, true)
+           == PIANO_OSK_HIDE);
+    assert(piano_osk_panel_mode(PIANO_OSK_ALWAYS, false) == PIANO_OSK_ALWAYS);
+    piano_osk_set_mode(&panel, piano_osk_panel_mode(automatic, true));
+    assert(piano_osk_panel_reply(automatic, &panel, false, false) == (automatic | PIANO_OSK_HIDDEN));
+}
+
 int main() {
+    testPaletteFailure();
     testInterruptedActivation();
     testFieldTransfer();
     testDocking(PIANO_OSK_MANUAL);

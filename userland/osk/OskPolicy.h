@@ -112,6 +112,17 @@ typedef struct {
     bool pending;  // AUTO panel retained while its text target is unknown
 } PianoOskRise;
 
+// A missing palette disables tap tracking only. Manual Show uses PINNED.
+static inline enum PianoOskMode piano_osk_panel_mode(uint64_t asked, bool palette) {
+    enum PianoOskMode mode = (enum PianoOskMode)(asked & PIANO_OSK_MODE_BITS);
+    return mode == PIANO_OSK_AUTO && !palette ? PIANO_OSK_MANUAL : mode;
+}
+
+static inline uint64_t piano_osk_panel_reply(uint64_t asked, const PianoOskRise *panel, bool shown, bool inFront) {
+    if ((asked & PIANO_OSK_MODE_BITS) != panel->mode) return 0;
+    return piano_osk_reply(asked, panel->up, shown, inFront);
+}
+
 enum { kOskTransferMs = 300 };  // TouchKeyboard.m, commit 822d192b (kNextField), IMK gaps up to 260 ms
 
 static inline bool piano_osk_accepts_input(const PianoOskRise *k, bool shown, bool pointer) {

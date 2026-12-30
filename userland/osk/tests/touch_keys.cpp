@@ -41,6 +41,7 @@ static int UCKeyTranslate(const int *layout, unsigned, int action, unsigned, int
     return status;
 }
 #include "../TouchLayout.h"
+#include "touch_source.h"
 
 static void testLayoutSource() {
     assert(!touch_copy_layout() && !released && !retained);
@@ -480,6 +481,7 @@ static void testLocalControls() {
 }
 
 int main() {
+    source_tests::testSources();
     testFirstKey();
     testSimultaneous();
     testLocalControls();

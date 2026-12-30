@@ -30,6 +30,7 @@ static const NSTimeInterval kCapsLockHold = 0.1;
 // Exported by HIToolbox. TISEnableInputSource asks the user for an input method that is not the system's; option 2 enables it
 // directly (macOS 27.3, TSMEnableInputSourceWithOptions).
 extern OSStatus TISEnableInputSourceWithOptions(TISInputSourceRef source, uint32_t options);
+#include "TouchSource.h"
 
 // SkyLight's.
 extern int SLSMainConnectionID(void);
@@ -49,19 +50,27 @@ static void putAboveLockScreen(NSArray<NSWindow *> *windows) {
 }
 
 static OSStatus selectAsInputMethod(void) {
-    CFDictionaryRef ours = (__bridge CFDictionaryRef)@{(__bridge id)kTISPropertyBundleID: @TOUCH_KEYBOARD_ID};
-    NSArray *sources = CFBridgingRelease(TISCreateInputSourceList(ours, true));
+    NSDictionary *ours = @{(__bridge id)kTISPropertyBundleID: @TOUCH_KEYBOARD_ID,
+        (__bridge id)kTISPropertyInputSourceCategory: (__bridge id)kTISCategoryPaletteInputSource};
+    NSArray *sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)ours, true));
     if (!sources.count) {
-        TISRegisterInputSource((__bridge CFURLRef)[NSURL fileURLWithPath:@TOUCH_KEYBOARD_APP]);
-        sources = CFBridgingRelease(TISCreateInputSourceList(ours, true));
+        OSStatus error = TISRegisterInputSource((__bridge CFURLRef)[NSURL fileURLWithPath:@TOUCH_KEYBOARD_APP]);
+        if (error) return error;
+        sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)ours, true));
     }
-    TISInputSourceRef source = (__bridge TISInputSourceRef)sources.firstObject;
-    const OSStatus error = source ? TISEnableInputSourceWithOptions(source, 2) : paramErr;
-    return error ? error : TISSelectInputSource(source);
+    return touch_select_palette((__bridge TISInputSourceRef)sources.firstObject);
+}
+
+static NSString *sourceLabel(void) {
+    NSString *name = CFBridgingRelease(touch_copy_source_name(getuid() != 0));
+    if (!name) return @"";
+    NSUInteger end = touch_source_prefix((__bridge CFStringRef)name);
+    if (!end) return @"";
+    return end == name.length ? name : [[name substringToIndex:end] stringByAppendingString:@"…"];
 }
 
 // What each key says on the current keyboard layout, with these modifiers of HIToolbox down.
-static NSArray<NSString *> *legendsWith(UInt32 modifiers) {
+static NSArray<NSString *> *legendsWith(UInt32 modifiers, NSString *source) {
     CFDataRef layout = touch_copy_layout();
     NSMutableArray *legends = [NSMutableArray new];
     bool reference = false;
@@ -69,7 +78,10 @@ static NSArray<NSString *> *legendsWith(UInt32 modifiers) {
         const TouchKey k = kTouchKeys[key];
         UniChar text[4];
         const UniCharCount length = k.name ? 0 : touch_legend(layout, k, modifiers, text, &reference);
-        if (k.usage == kTouchSpace && reference) [legends addObject:@"* ANSI reference"];
+        if (k.usage == kTouchSpace && source.length)
+            [legends addObject:reference ? [source stringByAppendingString:@"  * ANSI"] : source];
+        else if (k.usage == kTouchSpace && reference) [legends addObject:@"* ANSI reference"];
+        else if (k.usage == kTouchSpace && source) [legends addObject:@""];
         else if (k.name) [legends addObject:@(k.name)];
         else [legends addObject:[NSString stringWithCharacters:text length:length]];
     }
@@ -298,7 +310,7 @@ static Keyboard *keyboard;
         const BOOL on = pad ? (keyboard.padButtons & (1u << (key - kPadPrimary))) != 0 : [keyboard isOn:key];
         [on ? NSColor.controlAccentColor : NSColor.controlColor setFill];
         [[NSBezierPath bezierPathWithRoundedRect:cap xRadius:unit * 0.12 yRadius:unit * 0.12] fill];
-        if (!pad && kTouchKeys[key].usage == kTouchSpace && [label isEqual:@"space"]) continue;
+        if (!label.length) continue;
 
         NSColor *ink = on ? NSColor.alternateSelectedControlTextColor : NSColor.controlTextColor;
         if (!pad && kTouchKeys[key].usage == kTouchPad && !keyboard.padEligible) ink = NSColor.disabledControlTextColor;
@@ -365,16 +377,18 @@ static Keyboard *keyboard;
 - (instancetype)init {
     self = [super init];
     const BOOL desktop = getuid() != 0;  // launchd runs the login window's as root
+    [self publish];
     if (desktop) {
         server = [[IMKServer alloc] initWithName:@TOUCH_KEYBOARD_ID "_Connection" bundleIdentifier:@TOUCH_KEYBOARD_ID];
-        const OSStatus error = selectAsInputMethod();
-        if (error) {
-            // Without a device piano-osk takes the system's keyboard, and launchd tries again.
-            NSLog(@"not an input method: %d", (int)error);
-            exit(1);
+        if (!server) NSLog(@"AUTO unavailable: IMK server initialization failed");
+        else {
+            OSStatus error = selectAsInputMethod();
+            if (error) {
+                server = nil;
+                NSLog(@"AUTO unavailable: palette error %d", (int)error);
+            }
         }
     }
-    [self publish];
     panels = @[[self newPanel], [self newPanel]];
     views = @[panels[0].contentView.subviews[0], panels[1].contentView.subviews[0]];
     putAboveLockScreen(panels);
@@ -397,10 +411,10 @@ static Keyboard *keyboard;
     if (desktop && arrivals) [self watchButtons];
     [workspace addObserver:self selector:@selector(tellSeen) name:NSWorkspaceScreensDidWakeNotification object:nil];
     // AppKit holds these back from an application that is not active, and this one never is.
-    [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(relabel)
+    [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(sourceChanged:)
                                                           name:(__bridge NSString *)kTISNotifySelectedKeyboardInputSourceChanged object:nil
                                             suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
-    [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(relabel)
+    [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(sourceChanged:)
                                                           name:(__bridge NSString *)kTISNotifyEnabledKeyboardInputSourcesChanged object:nil
                                             suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
     [self relabel];
@@ -678,10 +692,15 @@ static bool sendPad(void *context, PadReport report) {
     }
 }
 
+- (void)sourceChanged:(NSNotification *)notification {
+    (void)notification;
+    [self relabel];
+}
+
 - (void)relabel {
     const uint8_t down = state.now.modifiers;
     // Bits 1 and 5, 2 and 6: the left and right shift and option.
-    legends = legendsWith((down & 0x22 ? shiftKey : 0) | (down & 0x44 ? optionKey : 0) | (capsLock ? alphaLock : 0));
+    legends = legendsWith((down & 0x22 ? shiftKey : 0) | (down & 0x44 ? optionKey : 0) | (capsLock ? alphaLock : 0), sourceLabel());
     for (KeyView *view in views) view.needsDisplay = YES;
 }
 
@@ -820,7 +839,7 @@ static bool sendPad(void *context, PadReport report) {
     if (!asked || asked == generation) return;
     generation = asked;
     [self invalidateFocus];
-    piano_osk_set_mode(&rise, (enum PianoOskMode)(asked & PIANO_OSK_MODE_BITS));
+    piano_osk_set_mode(&rise, piano_osk_panel_mode(asked, server != nil));
     [self letGo:kInputMode];
     [self settle];
     // Recheck after the lock screen appears.
@@ -841,7 +860,9 @@ static bool sendPad(void *context, PadReport report) {
             break;
         }
     }
-    notify_set_state(seenToken, piano_osk_reply(generation, rise.up, shown, inFront));
+    // A degraded AUTO request must reach the existing system fallback.
+    uint64_t reply = piano_osk_panel_reply(generation, &rise, shown, inFront);
+    notify_set_state(seenToken, reply);
     notify_post([NSString stringWithFormat:@PIANO_OSK_SEEN_FORMAT, getuid()].UTF8String);
 }
 
@@ -920,7 +941,7 @@ static int printLayout(void) {
         printf("display %g %g %g %g rotation %g\n", r.origin.x, r.origin.y, r.size.width, r.size.height,
                CGDisplayRotation(displays[i]));
     }
-    NSArray *plain = legendsWith(0), *shifted = legendsWith(shiftKey);
+    NSArray *plain = legendsWith(0, nil), *shifted = legendsWith(shiftKey, nil);
     unsigned found = 0;
     CGRect at[2] = {CGRectZero, CGRectZero};
     for (NSDictionary *window in CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID))) {
