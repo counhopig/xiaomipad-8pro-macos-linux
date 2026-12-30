@@ -1734,7 +1734,7 @@ static IOReturn waitFrame(GpuFrame *frame, GpuFrameWake *wake)
   }
   frame->fence = run.seq;
   frame->done = run.done;
-  if (status == kIOReturnSuccess && frame->wanted && run.done)
+  if (status == kIOReturnSuccess && run.done)
     adreno830_dcvs_frame(GpuAbsToNs(run.since), GpuAbsToNs(run.done), GpuAbsToNs(frame->wanted), GpuAbsToNs(frame->period));
   return status == kIOReturnAborted ? kIOReturnNotResponding : status;
 }

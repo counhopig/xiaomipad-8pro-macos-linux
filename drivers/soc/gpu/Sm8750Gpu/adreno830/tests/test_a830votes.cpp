@@ -535,6 +535,6 @@ int main()
     testLevelSelection();
     testFailures();
     testHelpers();
-    std::printf("PASS: A830 vote tables, DDR levels, options, speed bins and malformed resources\n");
+    std::printf("PASS: A830 vote tables, DDR levels, options, speed bins and malformed resources (%u checks)\n",checks);
     return 0;
 }

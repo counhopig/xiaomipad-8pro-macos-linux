@@ -48,3 +48,9 @@ Data (facts, not code):
 Specification only (never copied): Linux drm/msm, KGSL, clk/qcom, soc/qcom llcc-qcom (GPL-2.0; llcc-qcom for the LLCC v6 slice
 layout and ISLAND1's entry behind board/Sm8750LlccIsland.h). Adreno830's A830Regs.h
 and the generated A830HwInit.h are register facts as upstream ships them; nothing was added from GPL sources.
+
+Video cadence, display activity and CPU-waited work in DCVS and host tests
+adapt yzddmr6/onepluspad-2pro-macos v1.1.0, commits
+3b47a26e7951103e2ed6e8d33bb5f15270974c6d and c457af4a146a926ff89837d91d87a1f9b753f421.
+A830Dcvs and A830Governor are MIT. Board code and tests are BSD-2-Clause-Patent.
+Piano retains its clock tables and trace points and publishes the latest frame atomically.

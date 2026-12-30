@@ -1,4 +1,4 @@
-PianoPolicy is new code for UniXNU-piano (BSD-2-Clause-Patent, LICENSE). Nothing is copied from anywhere. What it is based on:
+PianoPolicy is new code for UniXNU-piano (BSD-2-Clause-Patent, LICENSE). Original references follow.
 
 UniXNU-piano (this repository), BSD-2-Clause-Patent:
   package/PianoKeyboard: its published properties (piano-keyboard-hall, -attached, -status, kIOMessageServicePropertyChange) and
@@ -28,3 +28,7 @@ Facts, read as references only (no code taken):
   The Ubuntu project for piano (behaviour only): docs/ubuntu-history/device.md 2.2-2.3 (5 min idle suspend on battery, power key,
     HandleLidSwitchExternalPower=lock), kernel.md 2.3 and 2.9 (gpio95 rising only while blanked with the lid open, never gpio97,
     the lid wakes on opening only); docs/drivers/thermal.md 2, its Profiles row (Power Saver / Balanced caps, GPU 342 MHz).
+
+The 607 MHz Low Power Mode ceiling and policy test expectations adapt
+yzddmr6/onepluspad-2pro-macos 67ddc545f1500a0e416f9f02e0585a38b0fc5bba
+(BSD-2-Clause-Patent). The 342 MHz Ubuntu reference above is historical.

@@ -58,9 +58,9 @@ inline bool displayEvents(bool marked, uint32_t messagesSeen) { return marked ||
 // Thresholds of the power key (PianoButtons measures the press).
 constexpr uint32_t kLongPressMs = 1500;
 
-// Power Saver's GPU ceiling: the same tablet's Ubuntu power-saver profile caps the GPU devfreq at 342 MHz (piano-power-saver
-// tuned.conf). Sm8750Gpu applies the lowest of its ceiling slots.
-constexpr uint32_t kPowerSaverGpuKhz = 342000;
+// Power Saver's GPU ceiling: upstream's 120 Hz desktop target, present in every piano speed bin.
+// Sm8750Gpu applies the lowest of its ceiling slots.
+constexpr uint32_t kPowerSaverGpuKhz = 607000;
 
 struct Config {
   bool act = false;              // sm8750-policy=2 (1: decisions logged, nothing sent)
