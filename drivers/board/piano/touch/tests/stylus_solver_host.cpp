@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Synthetic type-29 fixtures. No captured data or device calibration.
-#include "StylusSolver.h"
-#include <array>
+#include "StylusPacket.h"
 #include <cassert>
 #include <cstdio>
 
@@ -9,48 +8,9 @@ using namespace pianotouch;
 using namespace pianotouch::stylus;
 using namespace nt36532e::stylus;
 
-static std::array<uint8_t, 5160> packet;
+using namespace fixture;
 static SolverScratch scratch;
 static StylusSolution result;
-
-static void put(size_t offset, uint32_t value, unsigned bytes = 2)
-{
-  for (unsigned i = 0; i < bytes; ++i) packet[offset + i] = uint8_t(value >> (8 * i));
-}
-
-static void checksum(size_t header, size_t end)
-{
-  uint32_t sum = 0;
-  for (size_t i = 20; i < end; i += 2) sum += le16(packet.data() + i);
-  const uint32_t words = (end - 20) / 4;
-  put(header + 4, 0u - sum);
-  put(header + 8, words, 4);
-  put(header + 12, ~(0u - sum));
-  put(header + 16, ~words, 4);
-}
-
-static void reset(int32_t baseline = 0)
-{
-  packet.fill(0);
-  packet[0] = 0xa5;
-  packet[48] = 60;
-  packet[49] = 40;
-  packet[56] = 29;
-  packet[71] = 12;
-  packet[72] = 40;
-  packet[73] = 60;
-  packet[74] = 8;
-  packet[75] = 1;
-  put(76, 1200);
-  for (size_t i = 100; i < 3940; i += 2) put(i, baseline);
-}
-
-static void peak(bool ring, unsigned x, unsigned y, int32_t amplitude = 1016)
-{
-  assert(x < 60 && y < 40);
-  put((ring ? 2020 : 100) + 2 * (y * 12 + 11), amplitude);
-  put((ring ? 2980 : 1060) + 2 * (7 * 60 + x), amplitude);
-}
 
 static bool solve(SolverConfig cfg = {})
 {
@@ -106,6 +66,12 @@ static void grid()
 
 static void tilt()
 {
+  // Default type-29 orientation used even when GPIO100 is unmapped.
+  reset();
+  peak(false, 10, 5);
+  peak(true, 11, 6);
+  assert(solve() && result.hasRing);
+  assert(result.pen.point.y == 1861 && result.pen.tiltY == -41);
   for (int dx : {-1, 1}) {
     for (int dy : {-1, 1}) {
       reset();

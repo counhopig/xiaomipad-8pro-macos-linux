@@ -251,12 +251,111 @@ static void palmAndTimeout()
   assert(s.forwardTouches(gate, 1));
 }
 
+#ifdef PIANO_TEST_PEN_METHODS
+#include "StylusPacket.h"
+#include "TouchPace.h"
+
+// Kernel-facing dependencies of the three methods built by the host manifest.
+struct PianoTouch {
+  Stroke fPen;
+  Mailbox gPenBle;
+  TouchPower fPower;
+  struct { bool closed() const { return false; } } fCover;
+  struct { bool rotate = false; } gArgs;
+  PatRotation fRotation{};
+  int fPanel = kPanelUnknown;
+  bool fStopping = false;
+  nt36532e::stylus::SolverScratch fPenScratch{};
+  PianoTouch *fPenSvc = this;
+  Dispatcher dispatcher;
+  uint64_t now = 0;
+  int count = 0, types[8]{};
+  unsigned pressure = 0;
+
+  PianoTouch() { gPenBle.enable(); }
+  bool inputQuiescing() { return false; }
+  uint64_t nowMs() { return now; }
+  void lost(uint64_t) {}
+  void setProperty(const char *, uint64_t, int) {}
+  void releasePen();
+  void pollPen(uint64_t);
+  FrameResult penFrame(const uint8_t *, uint32_t);
+  bool emitPen(const Event &e)
+  {
+    dispatcher.send(e, now, [&](int type, NXEventData &data) {
+      assert(count < 8);
+      types[count++] = type;
+      if (type == NX_LMOUSEDRAGGED) pressure = data.mouseMove.tablet.point.pressure;
+    });
+    return true;
+  }
+  void frame(int x)
+  {
+    using namespace fixture;
+    reset();
+    if (x < 0) packet[80] = 1;
+    else {
+      peak(false, x, 5);
+      peak(true, x + 1, 6);
+    }
+    checksum(3940, 3940);
+    checksum(0, packet.size());
+    assert(penFrame(packet.data(), packet.size()) == FrameResult::usable);
+  }
+};
+#include "PenMethods.inc"
+
+static void bleBetweenFrames()
+{
+  PianoTouch p;
+  p.frame(5);
+  assert(p.fPen.last.x == 135 && p.types[1] == NX_LMOUSEDOWN);
+  p.now = 10;
+  p.frame(-1);
+  assert(p.types[2] == NX_LMOUSEUP);
+  p.now = 30;
+  p.frame(40);
+  assert(p.fPen.last.x == 1084 && p.types[3] == NX_LMOUSEDOWN);
+  Ble b;
+  assert(parseBle("100 0 1", 7, b) && p.gPenBle.write(b, 31));
+  p.pollPen(p.now = 32);
+  assert(p.count == 4 && p.fPen.lastPoint == 30);
+  p.now = 33;
+  p.frame(40);
+  assert(p.count == 5 && p.types[4] == NX_LMOUSEDRAGGED && p.pressure == 400);
+  p.pollPen(p.now = 112);
+  assert(p.count == 5);
+  p.pollPen(p.now = 113);
+  assert(p.count == 7 && p.types[5] == NX_LMOUSEUP && p.types[6] == NX_TABLETPROXIMITY && !p.fPen.last.inRange);
+}
+
+static void unknownPanel()
+{
+  for (unsigned angle : {0u, 90u, 180u, 270u}) {
+    PianoTouch unknown, csot;
+    csot.fPanel = kPanelCsot;
+    unknown.fRotation.shown = csot.fRotation.shown = angle;
+    unknown.frame(10);
+    csot.frame(10);
+    const auto &a = unknown.fPen.last, &b = csot.fPen.last;
+    if (!angle) assert(a.y == 930 && a.tiltY == -14927);
+    assert(a.x == b.x && a.y == b.y && a.subx == b.subx && a.suby == b.suby);
+    assert(a.tiltX == b.tiltX && a.tiltY == b.tiltY);
+  }
+}
+#endif
+
 int main()
 {
   mailbox();
   tablet();
   dispatch();
   quickReland();
+#ifdef PIANO_TEST_PEN_METHODS
+  bleBetweenFrames();
+  unknownPanel();
+  puts("pen driver: BLE between SPI frames and unknown panel in four rotations passed");
+#endif
   palmAndTimeout();
   puts("direct stylus: 16384 levels, four rotations, NX events, multi-click, palm, timeout, BLE passed");
 }

@@ -11,7 +11,9 @@ struct Ble {
   bool connected = false;
 };
 
-// Exactly three unsigned decimal fields. One optional sysctl string terminator.
+// machdep.piano_stylus_ble is unversioned text: "pressure buttons connected"
+// or "d=width height", decimal with an optional trailing NUL. Only a valid
+// SPI point samples the cached pressure and buttons.
 inline bool parseBle(const char *p, size_t n, Ble &out)
 {
   if (!p || !n || n > 10) return false;

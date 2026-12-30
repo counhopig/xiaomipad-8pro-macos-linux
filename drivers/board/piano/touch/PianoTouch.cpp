@@ -2682,21 +2682,14 @@ void PianoTouch::free()
 void PianoTouch::pollPen(uint64_t now)
 {
   if (!fPen.last.inRange) return;
-  if (fPen.expired(now) || !fPower.reporting() || fCover.closed() || inputQuiescing()) {
+  if (fPen.expired(now) || !fPower.reporting() || fCover.closed() || inputQuiescing())
     releasePen();
-    return;
-  }
-  // Respond to a disconnect or a button edge even between SPI reports.
-  auto e = fPen.last;
-  touchpen::attributes(e, gPenBle.read(now));
-  if ((e.buttons != fPen.last.buttons || e.pressure != fPen.last.pressure) && fPenSvc->emitPen(e))
-    fPen.last = e;  // never refresh lastPoint from BLE
 }
 
 FrameResult PianoTouch::penFrame(const uint8_t *packet, uint32_t payload)
 {
-  nt36532e::stylus::SolverConfig cfg{};
-  cfg.flipY = fPanel == kPanelBoe || fPanel == kPanelCsot;
+  // BOE and CSOT (also the fallback for unmapped GPIO100) both use the default Y flip.
+  const nt36532e::stylus::SolverConfig cfg{};
   nt36532e::stylus::StylusSolution sol{};
   if (!nt36532e::stylus::solveStylus({packet, payload}, cfg, fPenScratch, sol)) {
     if (fPenSvc)
