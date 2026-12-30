@@ -44,7 +44,7 @@ enum StaStep : int {
 enum StaError : int {
   kStaErrNone = 0, kStaErrNoProfile = -1, kStaErrNotFound = -2, kStaErrSecurity = -3, kStaErrTimeout = -4,
   kStaErrStartRefused = -5, kStaErrAuthRefused = -6, kStaErrAssocRefused = -7, kStaErrNoAnswer = -8, kStaErrBuild = -9,
-  kStaErrDisconnected = -10, kStaErrStopped = -11, kStaErrMemory = -12,
+  kStaErrDisconnected = -10, kStaErrStopped = -11, kStaErrMemory = -12, kStaErrPeerAssocRefused = -13,
 };
 
 // sm8750-wifi-l7 (a bitmask; a decimal value is always safe to write)
@@ -166,6 +166,7 @@ inline const char *staErrorName(int error)
   case kStaErrStartRefused: return "the firmware refused to start the device";
   case kStaErrAuthRefused: return "the access point refused the authentication";
   case kStaErrAssocRefused: return "the access point refused the association";
+  case kStaErrPeerAssocRefused: return "the firmware refused the peer's association";
   case kStaErrNoAnswer: return "the access point did not answer";
   case kStaErrBuild: return "a message could not be built";
   case kStaErrDisconnected: return "the access point ended the association";
@@ -1501,7 +1502,11 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
   case kWmiEvtPeerAssocConf: {
     PeerAssocConf c;
     if (!assocParsePeerAssocConf(c, payload, length) || c.vdevId != s.options.vdevId) return false;
-    if (s.step == kStaPeerAssoc && !s.peerAssocConf) {
+    if (s.step == kStaPeerAssoc && !s.peerAssocConf && s.peerAssocSent && !s.outLength && sameMac(c.peer, s.bssid)) {
+      if (c.status != 0) {
+        failCandidate(s, kStaErrPeerAssocRefused, nowMs);
+        return true;
+      }
       s.peerAssocConf = true;
       say(s, kStaRepPeerAssocConf, 1, uint32_t(nowMs - s.sentAt));
     }
