@@ -6,7 +6,8 @@
 // request, the scan list's address parse and the rebuilt elements, the log's one-line-per-kind table, and which callers may
 // open the client and set.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. apple80211_host.cpp -o /tmp/apple80211_host && /tmp/apple80211_host
-#include "WifiApple80211.h"
+#define SM8750_WIFI_POLL_HOST
+#include "Sm8750Wifi80211.h"
 #include "WifiHtVht.h"
 #include "Sm8750WifiUcTransport.h"
 #include "WifiUserControl.h"
@@ -210,8 +211,74 @@ static void testLinkQuality()
   CHECK(linkQuality(true, -83) == kLqmMinimallyViable && linkQuality(true, -100) == kLqmMinimallyViable);
 }
 
+static void testAssociationPoll()
+{
+  State state{};
+  state.power = state.association.associated = state.association.authorized = true;
+  ScanEnds scans{};
+  scans.listKnown = true;
+  AssociationPoll poll;
+  auto tick = [&] { return poll.next(state, scans, true, true); };
+  auto quiet = [&] {
+    for (unsigned i = 0; i < 4; ++i) CHECK(tick() == 250);
+    CHECK(tick() == 2000 && tick() == 2000);
+    poll.deadline = 3000;
+  };
+  const Association stable = state.association;
+  CHECK(!AssociationPoll::changed(stable, stable));
+  auto transition = [&](Association next) {
+    quiet();
+    CHECK(AssociationPoll::changed(stable, next));
+    CHECK(poll.activity(1250));   // pull the pending slow call forward
+    CHECK(!poll.activity(1400));  // no postponement by a second event
+  };
+  Association next = stable;
+  next.authorized = false;
+  transition(next);
+  next = stable;
+  next.associated = false;
+  transition(next);
+  next = stable;
+  ++next.bssid[5];
+  transition(next);
+  next = stable;
+  ++next.generation;
+  transition(next);
+  next = stable;
+  ++next.channel;
+  transition(next);
+  quiet();
+  CHECK(!poll.activity(3001));   // already due, still reset the next interval
+  quiet();
+  CHECK(poll.activity(1250));    // traffic or power callback
+  for (unsigned i = 0; i < 8; ++i) {
+    CHECK(tick() == 250);
+    CHECK(!poll.activity(1250));
+  }
+  quiet();
+  state.power = false;
+  CHECK(tick() == 250);
+  state.power = true;
+  state.association.authorized = false;
+  for (unsigned i = 0; i < 8; ++i) CHECK(tick() == 250);
+  state.association = stable;
+  quiet();
+  ++scans.radioAsked;
+  CHECK(tick() == 250);
+  ++scans.radioDone;
+  quiet();
+  state.scanReaders[0].cursor = 1;
+  CHECK(tick() == 250);
+  state.scanReaders[0].cursor = 0;
+  quiet();
+  CHECK(poll.next(state, scans, false, true) == 250);
+  quiet();
+  CHECK(poll.next(state, scans, true, false) == 250);
+}
+
 int main()
 {
+  testAssociationPoll();
   testCallers();
   testLinkQuality();
   // Replay validated SET19 -> production boot guard -> owner -> coherent GET
