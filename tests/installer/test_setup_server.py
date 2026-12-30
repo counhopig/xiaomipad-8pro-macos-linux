@@ -115,6 +115,15 @@ class Server(unittest.TestCase):
         self.assertNotIn(key, self.server.log.text() + str(self.sent))
         self.assertEqual(self.sent[-1]['error'], 'timeout')
 
+    def test_confirm_before_missing_touch_cache_hits_allocated_cow(self):
+        self.server.make = Mock(return_value=self.probe)
+        self.server.touch = None
+        self.probe.read_esp.return_value = {}
+        self.probe.bootstrap.side_effect = ValueError('Unfinished LP snapshot')
+        self.server.start()
+        self.assertEqual([c[0] for c in self.probe.method_calls[-2:]], ['confirm_environment', 'bootstrap'])
+        self.assertEqual(self.sent[-1]['screen'], 'read_only')
+
     def test_wrong_board_read_only_and_network_never_started(self):
         self.server.make = Mock(return_value=self.probe)
         self.probe.connect.side_effect = ValueError('wrong board')

@@ -87,7 +87,8 @@ ln -s "$g/functions/acm.GS0" "$g/configs/c.1/acm.GS0"
 set -- /sys/class/udc/*
 echo "${1##*/}" >"$g/UDC"
 # Keep module probes and the RTC wait off the ACM path.
-if [ -x /bin/installer-setup ] && [ -f /run/firmware-tmpfs ] && [ -f /run/disk-protected ]; then
+# Host-only boots must decide before the first ACM frame, even on a slow host.
+if ! grep -Eq '(^| )piano[.]host=1( |$)' /proc/cmdline && [ -x /bin/installer-setup ] && [ -f /run/firmware-tmpfs ] && [ -f /run/disk-protected ]; then
     (
         # Fastboot reboot-mode and rtc@6100 share the same pinned SDAM supplier.
         for mod in nvmem_qcom-spmi-sdam autoload/02-nvmem-reboot-mode rtc-pm8xxx; do

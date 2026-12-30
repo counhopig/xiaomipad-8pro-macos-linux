@@ -584,11 +584,32 @@ class Tablet(unittest.TestCase):
             self.assertTrue((esp / tablet.PENDING).is_file())
             self.assertFalse(self.app.apply)
             run.reset_mock(side_effect=True)
-            self.app.confirm_environment()
-            run.assert_called_once_with([helper, esp, '--manifest-sha256', pin, '--confirm'], check=True, timeout=180)
+            # Exercise both live boot reads and the write gate with an unchanged boot triplet.
+            del self.app.ready_to_write, self.app.boot_inputs
+            serial = host.FakeSerial(host.original_table(), host.sealed_boot(b'android'))
+            self.app.table = serial.table
+            self.app.fb = host.FakeFastboot(serial)
+            self.app.power = Mock(return_value=(65, True))
+            self.shell.run = serial.run
+            def fail_cleanup(command, **kwargs):
+                if command[-1] == '--confirm':
+                    self.assertFalse((esp / tablet.PENDING).exists())
+                    self.assertEqual(json.loads((esp / tablet.CLEANUP).read_bytes())['pin'], pin)
+                    raise subprocess.CalledProcessError(1, 'second unlink')
+
+            run.side_effect = fail_cleanup
+            with patch.object(tablet.stock_device, 'source', side_effect=lambda name, disk: self.shell.path(tablet.LIVE + name)):
+                self.app.confirm_environment()
+                self.assertEqual(serial.commands, ['installer-device boot-info', 'installer-device inspect',
+                                                   'installer-device boot-info'])
+                self.assertTrue((esp / tablet.CLEANUP).exists())
+                run.side_effect = None
+                self.app.confirm_environment()
+            self.assertEqual([c.args[0][-1] for c in run.call_args_list], ['--check-running', '--confirm', '--confirm'])
             self.assertFalse((esp / tablet.PENDING).exists())
+            self.assertFalse((esp / tablet.CLEANUP).exists())
             self.app.confirm_environment()
-            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_count, 3)
 
     def test_installer_mode_requires_the_external_helper(self):
         with patch.object(tablet, 'SELF_IMAGE', self.root / 'not-present'), patch('subprocess.run') as command:

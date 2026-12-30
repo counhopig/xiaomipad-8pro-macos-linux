@@ -29,7 +29,8 @@ class Hardware(unittest.TestCase):
     def display_harness(self, root, initial):
         init = (REPO / 'boot/installer/init').read_text()
         setup = init.split('>"$g/UDC"\n', 1)[1].split('# The host installer', 1)[0]
-        setup = (setup.replace('/bin/installer-setup', './installer-setup').replace('/run/', './')
+        (root / 'cmdline').write_text('rdinit=/init piano.installer=1')
+        setup = (setup.replace('/proc/cmdline', 'cmdline').replace('/bin/installer-setup', './installer-setup').replace('/run/', './')
                  .replace('/sys/class/rtc/rtc0/since_epoch', 'since_epoch')
                  .replace('/sys/class/graphics/fb0/name', 'name').replace('/dev/fb0', 'fb0'))
         # Block the first insmod until PID 1 can serve ACM. Simulate fb0 disappearing during takeover.
@@ -87,6 +88,16 @@ sleep() {
                 self.assertEqual(calls[:len(expected) + 1], expected + ['/lib/modules/qcom-vadc-common.ko'])
                 self.assertEqual((root / 'waits').read_text().splitlines(), ['0.1'] * (20 if wait else 0))
                 self.assertIn('installer-setup', (root / 'installer-setup.log').read_text())
+
+    def test_host_only_skips_setup_before_any_acm_command(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        harness = self.display_harness(root, 'msmdrmfb').replace('/lib/modules/autoload/', 'autoload/')
+        (root / 'autoload').mkdir()
+        (root / 'autoload/maintenance.ko').touch()
+        (root / 'cmdline').write_text('rdinit=/init piano.installer=1 piano.host=1 androidboot.serialno=fixture')
+        subprocess.run(['sh', '-c', harness], cwd=root, timeout=5, check=True)
+        self.assertFalse((root / 'installer-setup.log').exists())
+        self.assertNotIn('qcom-vadc-common', (root / 'modules').read_text())
 
     def test_recovery_keeps_fastboot_without_setup_log(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

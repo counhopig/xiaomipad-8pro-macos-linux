@@ -37,7 +37,9 @@ UPDATE_FILES = dict(payload='BOOT.BIN', version='VERSION', uni_xnu_efi='UniXNU.e
                     stage0='stage0.bin', uefi_esp='uefi-esp.img')
 UPDATE_TARGET = STAGED + '/target.json'
 SELF_IMAGE = Path('/bin/installer-self-image')
+SELF_IMAGE_TIMEOUT = 180  # Commit 3500c371 bounds each publish or confirmation helper invocation.
 PENDING = DIR + '/pending-installer.json'
+CLEANUP = DIR + '/confirmed-installer.json'
 RELEASE_MANIFEST = 'installer-manifest.json'
 ENVIRONMENT_FILES = {'installer.img', 'Image', 'initramfs.img', 'piano.dtb', 'cmdline'}
 ASSETS = 'https://github.com/counhopig/xiaomipad-8pro-macos-linux/releases/download'
@@ -115,7 +117,7 @@ def release_files(raw, pin, version):
     return files
 
 
-def latest_release(releases_url=RELEASES_API, *, version=None):
+def latest_release(releases_url=RELEASES_API, *, version=None, manifest=None):
     """Pin both assets to GitHub's HTTPS release metadata, independently of the downloaded manifest."""
     if version is not None:
         need(parse_version(version), 'Invalid installer version')
@@ -151,7 +153,7 @@ def latest_release(releases_url=RELEASES_API, *, version=None):
     if best is None:
         return None
     release = best[1]
-    release['manifest'] = release_bytes(release['manifest_url'], MIB)
+    release['manifest'] = manifest if manifest is not None else release_bytes(release['manifest_url'], MIB)
     files = release_files(release['manifest'], release['manifest_sha256'], release['version'])
     need(files['installer.img']['sha256'] == release['sha256'], 'Release image and manifest disagree')
     return release
@@ -942,7 +944,7 @@ class TabletInstaller(main.Installer):
         pending = dict(version=version, pin=pin, serial=self.args.serial)
         put(root, PENDING, json.dumps(pending, sort_keys=True).encode())
         subprocess.run([SELF_IMAGE, root, '--from', image, '--manifest', manifest, '--manifest-sha256', pin],
-                       check=True, timeout=180)
+                       check=True, timeout=SELF_IMAGE_TIMEOUT)
 
     def update_installer(self):
         require_helper()
@@ -955,6 +957,8 @@ class TabletInstaller(main.Installer):
     def running_generation(self, root):
         """Compare the authenticated pending release, active menu and this EFI boot before enabling writes."""
         pending = root / PENDING
+        if not pending.exists():
+            pending = root / CLEANUP
         if not pending.is_file() or (root / UPDATE_TXN).exists() or (root / STATE).exists():
             return None
         need(pending.stat().st_size <= 4096, 'Invalid pending generation')
@@ -993,9 +997,19 @@ class TabletInstaller(main.Installer):
             self.ready_to_write()
             with self.esp(True) as root:
                 need(self.running_generation(root) == pin, 'Installer changed before confirmation')
-                subprocess.run([SELF_IMAGE, root, '--manifest-sha256', pin, '--confirm'], check=True, timeout=180)
-                (root / PENDING).unlink()
+                helper = [SELF_IMAGE, root, '--manifest-sha256', pin]
+                if (root / PENDING).exists():
+                    subprocess.run([*helper, '--check-running'], check=True, timeout=SELF_IMAGE_TIMEOUT)
+                    # Commit before deleting any rollback bytes. A subsequent EFI
+                    # boot can revalidate this same record and resume cleanup.
+                    os.replace(root / PENDING, root / CLEANUP)
                 os.sync()
+                try:
+                    subprocess.run([*helper, '--confirm'], check=True, timeout=SELF_IMAGE_TIMEOUT)
+                    (root / CLEANUP).unlink()
+                    os.sync()
+                except (OSError, subprocess.SubprocessError):
+                    print('Installer confirmed. Cleanup deferred to the next matching EFI boot.')
         finally:
             self.apply = False
 

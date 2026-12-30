@@ -42,6 +42,15 @@ Existing system → eligible same-build update on tablet → use host for cross-
 
 The [build guide](docs/BUILD.en.md) distinguishes the six-file public directory, separate installer image and manifest, and private products. Public assets omit Apple material, proprietary firmware and keys. Private bundles must match live disk geometry. For existing systems read [Upgrade](docs/INSTALL.en.md#upgrade), review System/Preboot, boot and ESP decisions independently and authorize host execution separately. PianoStatus reads `CHANGELOG.md` and `CHANGELOG.en.md` directly from main for notifications only. The tablet installer resolves release assets separately. Apple Software Update remains unsupported.
 
+**Add or refresh the EFI entry from a computer.** For an installed macOS layout with healthy slot A and no interrupted install or update, enter bootloader Fastboot. Use a release with host-only startup and EFI confirmation before touch setup. The host checks both local files against the same tag’s GitHub metadata online before booting a temporary USB-only copy. EFI receives the original verified image components. No bundle is needed.
+
+```sh
+python3 tools/install update-installer --serial "$SERIAL" \
+  --installer-image installer.img --installer-manifest installer-manifest.json
+```
+
+The default preview returns to Fastboot. Review the generation and available space, then repeat with `--execute` to publish only on `macos_esp`. The command leaves GPT, `boot_a`, `super` and `disk.img` unchanged. Reboot and choose “安装与更新” (Install and update) in UniXNU. EFI confirmation runs before touch setup. Missing calibration can still block touch if Android snapshots are unfinished. Keep rollback files and resolve the OTA in Android.
+
 ## Hardware verification for v2.0.0
 
 On 2026-12-28 the owner tested a Xiaomi Pad 8 Pro (`piano`, BOE `p81 35-02-0b`, HyperOS `OS4.0.6.0.XPYCN`). Both runs preserved Android and macOS user data.

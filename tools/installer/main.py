@@ -27,10 +27,12 @@ import zlib
 
 from layout import (
     CFG,
+    ESP_NAME,
     GIB,
     LAYOUT_SYSTEMS,
     LAYOUTS,
     MACOS_NAME,
+    MIB,
     SECTOR,
     TYPES,
     Partition,
@@ -190,6 +192,8 @@ class Installer:
         image = self.args.installer_image or self.file('installer')
         if self.channel is None:
             preflight()
+        if self.args.action == 'update-installer':
+            image = self.host_image
         self.fb.run('boot', image)
         self.wait_ram_session(timeout=timeout)
 
@@ -1047,6 +1051,88 @@ class Installer:
         image = self.file('disk') if 'disk' in self.manifest['files'] else None
         return system_disk.SystemUpdate(self.read_macos, self.manifest['disk_bytes'] // system_disk.PAGE, image)
 
+    def verify_installer(self, directory):
+        """Authenticate both local assets before Fastboot can execute the RAM image."""
+        import lzma
+        import tablet
+
+        helper = runpy.run_path(str(REPO / 'boot/installer/installer-self-image'))
+        raw = helper['source'](self.args.installer_manifest.resolve(), MIB)
+        doc = json.loads(raw)
+        need(isinstance(doc, dict) and tablet.parse_version(doc.get('version')), 'Invalid installer version')
+        release = tablet.latest_release(version=doc['version'], manifest=raw)
+        need(release, 'No authenticated installer release')
+        pin = release['manifest_sha256']
+        generation, files = helper['manifest'](raw, pin)
+        image = helper['source'](self.args.installer_image.resolve(), files['installer.img']['size'])
+        parts = helper['segments'](image, files)
+        # Boot and upload exactly the verified bytes even if the download paths change.
+        self.args.installer_image = directory / 'installer.img'
+        self.args.installer_manifest = directory / tablet.RELEASE_MANIFEST
+        self.args.installer_image.write_bytes(image)
+        self.args.installer_manifest.write_bytes(raw)
+        # The published image stays byte-identical. Only the private Fastboot copy
+        # selects the recovery branch in /init, before ACM can race touch setup.
+        decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=128 * MIB)
+        archive = decoder.decompress(parts['initramfs.img'], max_length=256 * MIB)
+        need(decoder.eof and b"\nif ! grep -Eq '(^| )piano[.]host=1( |$)' /proc/cmdline" in archive,
+             'This installer lacks host-only startup support')
+        del archive
+        hook = runpy.run_path(str(HOOK_TOOL))
+        footer = hook['parse_avb_footer'](image)
+        need(footer, 'Expected sealed installer image')
+        payload = bytearray(image[:footer['original_size']])
+        cmdline = parts['cmdline'].rstrip(b'\n') + b' piano.host=1'
+        need(len(cmdline) < 512, 'Installer command line too long')
+        payload[64:576] = cmdline.ljust(512, b'\0')
+        self.host_image = directory / 'host.img'
+        hook['seal_boot_image'](payload, len(image), None, AVBTOOL, self.host_image)
+        self.generation = generation
+        self.pending = dict(serial=self.args.serial, version=release['version'], pin=pin)
+        self.installer_space = sum(map(len, parts.values())) + 4 * MIB
+        self.image_sha = release['sha256']
+
+    def update_installer(self):
+        """Publish only the EFI installer. The next matching EFI boot owns confirmation."""
+        import tablet
+
+        need(self.existing in ('macos', 'linux-macos'), 'Expected an installed macOS layout')
+        esp = self._esp(CFG['disk'] + str(self.table.part(ESP_NAME).number))
+        directory = 'EFI/installer/' + self.generation
+        self.channel.run(f'test -x {tablet.SELF_IMAGE}')
+
+        def check_esp():
+            for path in (UPDATE_TXN, tablet.STATE):
+                need(not esp.exists(path), f'Interrupted operation on ESP: {path}')
+            blocks, size = self.channel.run("stat -f -c '%a %S' /run/esp").split()
+            free = int(blocks) * int(size)
+            need(free >= 128 * MIB and free > self.installer_space, 'Insufficient free ESP space')
+            return free
+
+        with esp.mount_ro(), tempfile.TemporaryDirectory() as tmp:
+            free = check_esp()
+            menu = esp.fetch(MENU, Path(tmp) / 'unixnu.toml')
+            menu_config.set_installer(menu.read_text(), directory)
+        print(f'macos_esp ({free // MIB} MiB free): publish {directory} and update {MENU}.')
+        print('Leave boot_a, super, GPT and disk.img unchanged.')
+        if not self.apply:
+            print('Add --execute to publish the installer and record pending EFI confirmation.')
+            return
+
+        pin = self.pending['pin']
+        image, manifest = '/run/installer.img', '/run/installer-manifest.json'
+        for local, remote, expected in ((self.args.installer_image, image, self.image_sha),
+                                        (self.args.installer_manifest, manifest, pin)):
+            self.channel.upload(local, remote)
+            need(esp._checksum(remote) == expected, f'{remote} transfer mismatch')
+        with esp.mount_rw():
+            check_esp()
+            esp.write_bytes(tablet.PENDING, json.dumps(self.pending, sort_keys=True).encode(), mount=False)
+            self.channel.run(f'{tablet.SELF_IMAGE} /run/esp --from {image} --manifest {manifest} '
+                             f'--manifest-sha256 {pin}', timeout=240)
+        self.channel.reboot_bootloader()
+        print('Reboot and choose “安装与更新” (Install and update) in the EFI menu to confirm the installer.')
+
     def update(self):
         """Upgrade ESP components in place, replace the System and Preboot volumes when the bundle's system is another
         (the Data volume stays), and re-hook Stage 0 / UEFI in boot_a after trial boot if needed."""
@@ -1593,7 +1679,7 @@ class Installer:
 
 def cli(argv=None):
     p = argparse.ArgumentParser(description='Xiaomi Pad 8 Pro (piano) installer. Default: read-only plan.')
-    p.add_argument('action', nargs='?', choices=('inspect', 'install', 'resume', 'update', 'restore-android'), default='install')
+    p.add_argument('action', nargs='?', choices=('inspect', 'install', 'resume', 'update', 'update-installer', 'restore-android'), default='install')
     p.add_argument('--serial', required=True)
     p.add_argument('--bundle', type=Path, help='Local bundle produced by tools/installer-pack')
     p.add_argument('--layout', choices=LAYOUTS, default='macos')
@@ -1609,15 +1695,21 @@ def cli(argv=None):
     p.add_argument('--backup', type=Path, help='Saved backup directory for restore-android')
     p.add_argument('--android-backup', type=Path, help='Original full boot_a.img/init_boot_a.img/vendor_boot_a.img')
     p.add_argument('--installer-image', type=Path, help='RAM image, required for restore without a bundle')
+    p.add_argument('--installer-manifest', type=Path, help='update-installer: matching release installer-manifest.json')
     p.add_argument('--port', help='Override the USB ACM path selected by the tablet serial number')
     p.add_argument('--fastboot', default='fastboot', help='Fastboot executable')
     p.add_argument('--erase-android', action='store_true', help='Allow destructive restore-android or resume a previously transferred system disk')
     p.add_argument('--execute', action='store_true',
-                   help='Apply an update or resume a previously transferred installation that keeps Android and Linux')
+                   help='Apply an OS or EFI installer update or resume a previously transferred installation that keeps Android and Linux')
     p.add_argument('--reinstall-system', action='store_true',
                    help='update: replace the System and Preboot volumes with the bundle\'s even when they are the same system, '
                         'keeping the Data volume (repair)')
     args = p.parse_args(argv)
+    if args.action == 'update-installer':
+        if args.bundle or args.erase_android or not (args.installer_image and args.installer_manifest):
+            p.error('update-installer requires --installer-image and --installer-manifest without --bundle or --erase-android')
+    elif args.installer_manifest:
+        p.error('--installer-manifest applies only to update-installer')
     if args.action in ('install', 'resume', 'update') and not args.bundle:
         p.error('--bundle is required')
     if args.action == 'inspect' and not (args.bundle or args.installer_image):
@@ -1630,8 +1722,8 @@ def cli(argv=None):
         p.error('update erases nothing and executes with --execute')
     if args.action == 'install' and (args.execute or args.erase_android):
         p.error(SYSTEM_DISK_LIMIT)
-    if args.execute and args.action not in ('update', 'resume'):
-        p.error('--execute applies to update or a resume that keeps Android and Linux')
+    if args.execute and args.action not in ('update', 'update-installer', 'resume'):
+        p.error('--execute applies to update, update-installer or a resume that keeps Android and Linux')
     if args.action == 'restore-android' and (not args.backup or not (args.bundle or args.installer_image)):
         p.error('restore-android needs --backup and --bundle or --installer-image')
     if args.reinstall_system and args.action != 'update':
@@ -1648,7 +1740,16 @@ def cli(argv=None):
     if not re.fullmatch(r'[A-Za-z0-9_-]+', args.serial):
         p.error('Invalid serial')
     os.umask(0o077)
+    if args.action == 'update-installer':
+        with tempfile.TemporaryDirectory() as tmp:
+            return run_host(args, Path(tmp))
+    return run_host(args)
+
+
+def run_host(args, directory=None):
     app = Installer(args)
+    if args.action == 'update-installer':
+        app.verify_installer(directory)
     if app.apply and app.manifest and args.action in ('install', 'resume', 'update'):
         # Hash the bundle (the system disk store alone is tens of GB) before the RAM installer's session timer starts.
         app.verify_files([role for role in ('disk', 'esp', 'payload', 'version', 'stage0', 'uefi_esp',
@@ -1658,8 +1759,9 @@ def cli(argv=None):
         app.connect()
         try:
             getattr(app, args.action.replace('-', '_'))()
-        except ValueError as refusal:
-            if not app.apply and args.action == 'update':
+        except Exception as refusal:
+            if not app.apply and (args.action == 'update-installer' or
+                                  (args.action == 'update' and isinstance(refusal, ValueError))):
                 try:
                     app.finish_preview()
                 except Exception as exit_error:

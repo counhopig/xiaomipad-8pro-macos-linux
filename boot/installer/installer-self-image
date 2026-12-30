@@ -3,7 +3,7 @@
 """Publish or verify an installer generation on a mounted piano ESP.
 
   installer-self-image ESP --manifest-sha256 PIN --from installer.img --manifest FILE
-  installer-self-image ESP --manifest-sha256 PIN [--confirm]
+  installer-self-image ESP --manifest-sha256 PIN [--check-running | --confirm]
 
 PIN must come from independently authenticated release metadata. FILE uses the
 format 1 release manifest with board "piano", version and files mapping each of
@@ -334,14 +334,36 @@ def remove_obsolete(root, active, menu, protected):
             try:
                 folder = stack.enter_context(directory(name, root))
                 info = os.fstat(folder)
-                if (info.st_dev, info.st_ino) in protected or set(os.listdir(folder)) != {*NAMES, MARKER}:
+                if (info.st_dev, info.st_ino) in protected:
                     continue
-                readback(folder, name, pin)
+                entries = set(os.listdir(folder))
+                if name.startswith(".prune-"):
+                    # Only resume our own retired generation. Authenticate every
+                    # remaining file before unlinking any of them, marker last.
+                    if not entries <= {*NAMES, MARKER}:
+                        continue
+                    if entries:
+                        generation, files = manifest(read_file(folder, MARKER), pin)
+                        require(name == ".prune-" + generation, "wrong retired generation")
+                        for part in entries - {MARKER}:
+                            verify(part, read_file(folder, part, files[part]["size"]), files)
+                else:
+                    if entries != {*NAMES, MARKER}:
+                        continue
+                    readback(folder, name, pin)
             except (OSError, ValueError):
                 # Unowned, modified or incomplete generations must survive cleanup.
                 continue
+            if not name.startswith(".prune-"):
+                retired = ".prune-" + name
+                if retired in os.listdir(root):
+                    continue
+                os.rename(name, retired, src_dir_fd=root, dst_dir_fd=root)
+                os.fsync(root)
+                name = retired
             for part in (*NAMES, MARKER):
-                os.unlink(part, dir_fd=folder)
+                if part in entries:
+                    os.unlink(part, dir_fd=folder)
             os.fsync(folder)
         os.rmdir(name, dir_fd=root)
     os.fsync(root)
@@ -352,6 +374,7 @@ def main(argv=None):
     parser.add_argument("esp", type=Path)
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--from", dest="image", type=Path)
+    action.add_argument("--check-running", action="store_true")
     action.add_argument("--confirm", action="store_true")
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--manifest-sha256", required=True, dest="pin")
@@ -379,10 +402,17 @@ def main(argv=None):
             with directory("installer", efi) as root:
                 with directory(name, root) as folder:
                     files = readback(folder, name, args.pin)
-                if args.confirm:
+                if args.check_running or args.confirm:
                     running(files)
                     require(read_file(menu, MENU) == before, "unixnu.toml changed before confirmation")
-                    prune(esp, root, name, text)
+                if args.confirm:
+                    try:
+                        with directory("DARWIN/setup", efi) as setup:
+                            os.stat("pending-installer.json", dir_fd=setup, follow_symlinks=False)
+                    except FileNotFoundError:
+                        prune(esp, root, name, text)
+                    else:
+                        raise ValueError("installer confirmation still pending")
     return 0
 
 

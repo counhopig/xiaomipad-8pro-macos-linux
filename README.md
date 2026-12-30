@@ -42,6 +42,15 @@ fastboot -s "$SERIAL" boot installer.img
 
 [构建指南](docs/BUILD.md)区分六文件公开目录、另发的安装器镜像与清单，以及私有产物。公开件不带 Apple 资产、专有固件或密钥。私有安装包须匹配实际磁盘布局。既有安装先读[升级](docs/INSTALL.md#升级)，分开判断 System/Preboot、引导和 ESP，再单独授权主机执行。PianoStatus 直接读取 main 的 `CHANGELOG.md` 和 `CHANGELOG.en.md` 提示版本，不安装更新。平板安装器另查发布资产。Apple 系统更新不受支持。
 
+**从电脑补装或更新 EFI 入口。** 已安装 macOS、A 槽正常且没有中断的安装或更新时，进入引导加载器 Fastboot。请选择支持 USB 独占启动且先于触屏初始化确认 EFI 的版本。主机会联网读取 GitHub 对应版本的发布元数据，核对两个本地文件后临时启动 USB 独占副本。EFI 使用原始镜像中的已验证部件。无需安装包。
+
+```sh
+python3 tools/install update-installer --serial "$SERIAL" \
+  --installer-image installer.img --installer-manifest installer-manifest.json
+```
+
+默认只预览并返回 Fastboot。核对版本与可用空间后，在同一命令末尾加 `--execute`，仅发布到 `macos_esp`。命令不改 GPT、`boot_a`、`super` 或 `disk.img`。重启后在 UniXNU 选择「安装与更新」。EFI 确认先于触屏初始化。缺少校准缓存且 Android 快照未合并时，触屏仍可能不可用。请保留回退文件，在 Android 中处理 OTA。
+
 ## v2.0.0 真机验证
 
 2026-12-28，小米平板 8 Pro（`piano`，BOE `p81 35-02-0b`，HyperOS `OS4.0.6.0.XPYCN`）。两次测试均保留了 Android 和 macOS 用户数据。

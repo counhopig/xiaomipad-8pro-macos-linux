@@ -40,7 +40,7 @@ def record(data):
     return dict(sha256=sha(data), size=len(data))
 
 
-def release(version="2.0.0", compressed=False):
+def release(version="2.0.0", compressed=False, initrd=None):
     tag = version.encode()
     kernel = bytearray(512)
     kernel[:2] = b"MZ"
@@ -48,7 +48,7 @@ def release(version="2.0.0", compressed=False):
     kernel[56:60] = b"ARM\x64"
     kernel[64:64+len(tag)] = tag
     kernel = bytes(kernel)
-    initrd = gzip.compress(b"070701" + tag, mtime=0)
+    initrd = initrd or gzip.compress(b"070701" + tag, mtime=0)
     dtb = struct.pack(">10I", 0xd00dfeed, 72, 56, 72, 40, 17, 16, 0, 0, 16)
     dtb += bytes(16) + struct.pack(">4I", 1, 0, 2, 9)
     args = b"rdinit=/init cpuidle.off=1 piano.installer=1 piano.initrd_sha256=" + sha(initrd).encode()
@@ -411,6 +411,35 @@ class SelfImage(unittest.TestCase):
         self.assertEqual(list(self.generations.iterdir()), [active])
         self.assertEqual(self.menu.read_bytes(), original)
         self.assertEqual(self.launch(), 0)
+
+    def test_retry_after_second_unlink_keeps_unowned_partial_tree(self):
+        incomplete = self.publish("1.0")
+        (incomplete / "Image").unlink()
+        old = self.publish("1.1")
+        active = self.publish("2.0")
+        pending = self.efi / "DARWIN/setup/pending-installer.json"
+        pending.parent.mkdir()
+        pending.write_bytes(b"{}")
+        with self.assertRaisesRegex(ValueError, "still pending"):
+            self.launch()
+        self.assertTrue((old / "Image").is_file())
+        pending.unlink()
+        unlink = os.unlink
+        removed = []
+
+        def fail_second(part, **kwargs):
+            if len(removed) == 1:
+                raise OSError("second unlink")
+            unlink(part, **kwargs)
+            removed.append(part)
+
+        with patch("os.unlink", fail_second), self.assertRaisesRegex(OSError, "second unlink"):
+            self.launch()
+        retired = old.with_name(".prune-" + old.name)
+        self.assertEqual(removed, ["Image"])
+        self.assertEqual(set(os.listdir(retired)), set(os.listdir(incomplete)))
+        self.assertEqual(self.launch(), 0)
+        self.assertEqual(set(self.generations.iterdir()), {active, incomplete})
 
     @contextmanager
     def fat_aliases(self, keep):

@@ -265,13 +265,14 @@ class Server(tablet.Events):
                     return
                 starting = self.touch is None or self.touch.poll() is not None
                 if starting:
-                    node = self.probe.bootstrap()
-                    self.touch = subprocess.Popen(['/bin/thp-touch', str(node)], stdin=subprocess.DEVNULL,
-                                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    # Missing touch calibration can require an unavailable Android snapshot.
                     try:
                         self.probe.confirm_environment()
                     except (OSError, KeyError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError):
                         self.report('Installer generation unconfirmed. Keeping rollback files.')
+                    node = self.probe.bootstrap()
+                    self.touch = subprocess.Popen(['/bin/thp-touch', str(node)], stdin=subprocess.DEVNULL,
+                                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 self.esp_ready = bool(self.esp)
                 self.stopped = self.esp.get('state') or {}
                 self.region = self.stopped.get('region', self.region)
