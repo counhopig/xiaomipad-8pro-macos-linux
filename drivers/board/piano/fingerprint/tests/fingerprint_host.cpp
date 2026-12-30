@@ -8,6 +8,13 @@
 #include <cassert>
 #include <cstdio>
 #include <vector>
+#include <functional>
+#include <utility>
+
+namespace sm8750irq {
+static uint64_t clockMs;
+static uint64_t nowMs() { return clockMs; }
+}
 
 namespace {
 
@@ -340,6 +347,8 @@ struct MockPins {
     void sleepMs(uint32_t ms) { writes.push_back({2, 0, ms}); }
 };
 
+#include "power_wait.h"
+
 void testGpio() {
     assert(fingerprintBootMode(nullptr) == 0 && fingerprintBootMode("piano-fp") == 0);
     assert(fingerprintBootMode("not-piano-fp=1 piano-fp=0") == 0);
@@ -390,5 +399,7 @@ int main() {
     testFs();
     testGpfsAndTime();
     testGpio();
+    testSleepDuringWait(false);
+    testSleepDuringWait(true);
     puts("PianoFingerprint host tests: PASS (wire, callbacks, storage paths, FS/GPFS/Time, GPIO, ABI)");
 }
