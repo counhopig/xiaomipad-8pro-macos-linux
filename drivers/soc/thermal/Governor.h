@@ -51,10 +51,46 @@ constexpr uint32_t inputBoostTargetKhz(unsigned domain)
 // the efficiency knee of the firmware's energy model, the same one the input boost floor above stops at.
 constexpr uint32_t kLowPowerCapKhz = 2400000;
 
-// The ceiling in force: the user's cap*_khz (0 none) and Low Power Mode's, whichever is lower.
-constexpr uint32_t effectiveCapKhz(uint32_t userCapKhz, bool lowPower)
+// Cover the reported 20-45 s startup load. Bound overrides to two minutes of kernel uptime.
+constexpr int kBootCapSec = 45;
+constexpr int kMaxBootCapSec = 120;
+constexpr int bootSeconds(int64_t sec)
 {
+  return sec < 0 ? kBootCapSec : sec > kMaxBootCapSec ? kMaxBootCapSec : static_cast<int>(sec);
+}
+
+template <typename Parse>
+inline int parseBootSeconds(Parse parse)
+{
+  // XNU truncates numeric arguments to the supplied buffer width before returning.
+  int64_t seconds = 0;
+  return parse("sm8750-boot-cap-sec", &seconds, sizeof(seconds)) ? bootSeconds(seconds) : kBootCapSec;
+}
+
+constexpr bool bootCapActive(uint64_t uptimeMs, int sec)
+{
+  return uptimeMs < uint64_t(bootSeconds(sec)) * 1000;
+}
+
+// Zero means no user limit. The boot ceiling uses the same efficiency levels as input boost.
+constexpr uint32_t effectiveCapKhz(uint32_t userCapKhz, bool lowPower, uint32_t bootKhz = 0)
+{
+  if (bootKhz && (!userCapKhz || bootKhz < userCapKhz)) userCapKhz = bootKhz;
   return lowPower && (!userCapKhz || userCapKhz > kLowPowerCapKhz) ? kLowPowerCapKhz : userCapKhz;
+}
+
+inline unsigned cpuCeiling(const scmi::Domain &dom, int mode, int saved, unsigned fixedKhz,
+                           unsigned capKhz, unsigned thermalLevel, bool critical)
+{
+  if (critical || !dom.count) return 0;
+  unsigned ceiling = dom.count - 1;
+  if (mode == 0 && saved >= 0) ceiling = unsigned(saved);
+  else if (mode == 1 && fixedKhz) ceiling = scmi::fastestAtMost(dom, fixedKhz);
+  if (capKhz) {
+    const unsigned capLevel = scmi::fastestAtMost(dom, capKhz);
+    if (ceiling > capLevel) ceiling = capLevel;
+  }
+  return ceiling > thermalLevel ? thermalLevel : ceiling;
 }
 
 constexpr uint32_t effectiveTargetKhz(uint32_t thermalCapKhz, uint32_t utilFreqKhz, uint32_t interactiveFloorKhz)

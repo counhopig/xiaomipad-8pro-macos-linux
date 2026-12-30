@@ -17,6 +17,7 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
+#include <pexpert/pexpert.h>
 #include <sys/reboot.h>
 #include <sys/sysctl.h>
 #include <machine/machine_routines.h>
@@ -51,11 +52,13 @@ constexpr bool shouldLog(uint64_t tickNum) { return (tickNum % kLogPollTicks) ==
 static_assert(shouldPollXo(0) && shouldLog(0) && shouldPollXo(kLogPollTicks) && shouldLog(kLogPollTicks),
               "periodic log ticks must coincide with XO ADC poll ticks");
 int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, allClusters = 0;
+int bootCapSec = governor::kBootCapSec;
 bool lowPower = false;   // macOS Low Power Mode, from Sm8750Policy's "sm8750-thermal-profile"
 int config SYSCTL_HANDLER_ARGS;
 SYSCTL_NODE_MANUAL(_kern, OID_AUTO, piano_cpu, CTLFLAG_RW, 0, "CPU frequency policy");
 #define CPU_CTL(name, ptr, description) \
     SYSCTL_OID_MANUAL(_kern_piano_cpu, OID_AUTO, name, CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED, ptr, 0, config, "I", description)
+CPU_CTL(boot_cap_sec, &bootCapSec, "Boot ceiling until this uptime in seconds (0 disables, maximum 120)");
 CPU_CTL(mode, &cpuMode, "0 boot, 1 fixed, 2 schedutil governor");
 CPU_CTL(all_clusters, &allClusters, "Allow utility/background thread groups on all CPU clusters");
 CPU_CTL(fixed0_khz, &fixed0, "Domain 0 fixed kHz; 0 firmware maximum");
@@ -65,7 +68,7 @@ CPU_CTL(cap1_khz, &cap1, "Domain 1 ceiling; 0 firmware maximum");
 struct sysctl_oid *controls[] = {&sysctl__kern_piano_cpu, &sysctl__kern_piano_cpu_mode,
     &sysctl__kern_piano_cpu_fixed0_khz, &sysctl__kern_piano_cpu_fixed1_khz,
     &sysctl__kern_piano_cpu_cap0_khz, &sysctl__kern_piano_cpu_cap1_khz,
-    &sysctl__kern_piano_cpu_all_clusters};
+    &sysctl__kern_piano_cpu_boot_cap_sec, &sysctl__kern_piano_cpu_all_clusters};
 uint64_t nowUs(void *) {
     uint64_t ns;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
@@ -132,6 +135,7 @@ int config SYSCTL_HANDLER_ARGS {
     int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr) return error;
     if (value < 0 || (arg1 == &cpuMode && value > 2) || (arg1 == &allClusters && value > 1)) return EINVAL;
+    if (arg1 == &bootCapSec) value = governor::bootSeconds(value);
     if (arg1 == &cpuMode && value == 2 && !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE))
         return EOPNOTSUPP;
     __atomic_store_n(static_cast<int *>(arg1), value, __ATOMIC_RELAXED);
@@ -190,6 +194,11 @@ class Sm8750Thermal : public IOService {
     uint64_t residency[2][scmi::kMaxLevels]{}, residencyStamp[2]{};
     int residencyLevel[2] = {-1, -1};
     bool taskDemand = false, fastSwitchReady = false;
+    bool bootCap = false;
+    void updateBootCap(uint64_t nowMs) {
+        bootCap = governor::bootCapActive(nowMs, __atomic_load_n(&bootCapSec, __ATOMIC_RELAXED));
+        setProperty("boot-cap-active", bootCap);
+    }
     char fastSwitchReason[128]{};
     int appliedClassPolicy = -1;
     void applyClassPolicy();
@@ -428,28 +437,20 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     const int rawMode = __atomic_load_n(&cpuMode, __ATOMIC_RELAXED);
     const int effectiveMode = (rawMode == 2 && !fastSwitchReady) ? 0 : rawMode;
     const unsigned cap = governor::effectiveCapKhz(__atomic_load_n(d ? &cap1 : &cap0, __ATOMIC_RELAXED),
-                                                   __atomic_load_n(&lowPower, __ATOMIC_RELAXED));
+                                                   __atomic_load_n(&lowPower, __ATOMIC_RELAXED),
+                                                   bootCap ? governor::inputBoostTargetKhz(d) : 0u);
     const unsigned fixed = __atomic_load_n(d ? &fixed1 : &fixed0, __ATOMIC_RELAXED);
 
-    unsigned ceiling = dom.count - 1;
-    if (critical) {
-        ceiling = 0;
-    } else {
-        if (effectiveMode == 0 && saved[d] >= 0) ceiling = unsigned(saved[d]);
-        else if (effectiveMode == 1 && fixed) ceiling = scmi::fastestAtMost(dom, fixed);
-        if (cap) {
-            const unsigned capLevel = scmi::fastestAtMost(dom, cap);
-            if (ceiling > capLevel) ceiling = capLevel;
-        }
-        if (ceiling > thermalCeilingLevel) ceiling = thermalCeilingLevel;
-    }
+    const unsigned ceiling = governor::cpuCeiling(dom, effectiveMode, saved[d], fixed, cap,
+                                                   thermalCeilingLevel, critical);
 
     auto &ds = schedState.sched[d];
     const uint32_t curKhz = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED);
     const uint32_t thermalCapKhz = dom.levels[ceiling].khz;
+    // Before the first switch, preserve a lower firmware OPP and explicitly set an unknown one.
     const uint32_t reqKhz = (taskDemand && !critical)
         ? tracker.domainDemandKhz(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d], thermalCapKhz, d)
-        : 0;
+        : applied[d] < 0 ? thermalCapKhz : curKhz;
 
     int status = 0;
     uint64_t committedSeq = 0;
@@ -465,7 +466,7 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
                 if (critical || (current > ceiling && (current > thermalCeilingLevel ||
                                                        (cap && dom.levels[current].khz > cap)))) {
                     request = governor::FastRequest::Clamp;
-                } else if (effectiveMode != 2 && applied[d] < 0) {
+                } else if ((!taskDemand || effectiveMode != 2) && applied[d] < 0) {
                     request = governor::FastRequest::SetUnknown;
                 }
                 const int committed = ds.commitFast(schedState.fcSet[d], dom, desired, mach_absolute_time, request);
@@ -543,6 +544,7 @@ void Sm8750Thermal::poll() {
     const bool doXo = adcReady && shouldPollXo(tickNum);
     const bool doLog = shouldLog(tickNum);
     const uint64_t nowMs = nowUs(nullptr) / 1000;
+    updateBootCap(nowMs);
     applyClassPolicy();
     uint32_t gpuLevels[scmi::kMaxLevels];
     uint32_t gpuLevelCount = piano_gpu_levels_khz(gpuLevels, scmi::kMaxLevels);
@@ -699,6 +701,7 @@ void Sm8750Thermal::cleanup() {
 }
 
 bool Sm8750Thermal::prepareHardware() {
+    setProperty("attach-uptime-ms", nowUs(nullptr) / 1000, 64);
     if (!connectorLock) __atomic_store_n(&connectorLock, IOSimpleLockAlloc(), __ATOMIC_RELEASE);
     for (unsigned c = 0; c < 4; ++c) {
         if (!tm[c].open(piano::tsens[c].tm, 4096))
@@ -718,13 +721,14 @@ bool Sm8750Thermal::prepareHardware() {
         cleanup();
         return false;
     }
+    bootCapSec = governor::parseBootSeconds(PE_parse_boot_argn);
     initScmi();
     for (auto *oid : controls) sysctl_register_oid(oid);
     for (unsigned d = 0; d < 2; ++d) {
         schedState.domains[d] = domains[d];
         if (!domains[d].count) continue;
         schedState.maxKhz[d] = domains[d].levels[domains[d].count - 1].khz;
-        zones.setMaxState(d, domains[d].count - 1);
+        zones.setCpuLevels(d, domains[d], governor::inputBoostTargetKhz(d));
         const uint32_t initKhz = saved[d] >= 0 ? domains[d].levels[saved[d]].khz : schedState.maxKhz[d];
         setFrequency(d, initKhz);
         __atomic_store_n(&schedState.sched[d].nextLevel, saved[d] >= 0 ? uint32_t(saved[d]) : 0u, __ATOMIC_RELEASE);
@@ -734,6 +738,13 @@ bool Sm8750Thermal::prepareHardware() {
         char name[48];
         snprintf(name, sizeof(name), "cpu%u-rate-limit-us", d);
         setProperty(name, rlUs, 32);
+    }
+    // Install both callback ceilings and clamp firmware turbo before opening the scheduler gate.
+    updateBootCap(nowUs(nullptr) / 1000);
+    if (bootCap) {
+        const uint64_t now = mach_absolute_time();
+        for (unsigned d = 0; d < 2; ++d)
+            if (domains[d].count) scaleCpu(d, domains[d].count - 1, 0, now, false);
     }
     if (fastSwitchReady) {
         for (auto &cd : schedState.coreDomain) cd = -1;

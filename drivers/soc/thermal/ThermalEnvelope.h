@@ -28,6 +28,7 @@ struct TripState {
 struct Instance {
     uint8_t cdev = kCdevs;
     uint8_t lower = 0;
+    uint8_t upper = UINT8_MAX;   // Unbounded hardware trips use the full device range.
     int target = kNoTarget;
     bool initialized = false;
 };
@@ -95,6 +96,8 @@ public:
                 const bool passive = s >= 1 && s <= piano::tsens[c].passiveLast;
                 if (passive && c < 2) {
                     bindPassive(z, piano::cpuPassive, c == 0 ? kCpu0 : kCpu1);
+                    bindPassive(z, piano::cpuSoftPassive, c == 0 ? kCpu0 : kCpu1);
+                    z.instances[1][0].upper = 0;   // Enabled once the SCMI table is known.
                     z.pollMs = piano::cpuPollMs;
                 } else if (passive && c == 2) {
                     bindPassive(z, piano::gpuPassive, kGpu);
@@ -133,7 +136,14 @@ public:
             for (Instance &in : zone.instances[i]) {
                 if (in.cdev >= kCdevs) continue;
                 const CoolingDevice &d = cdev[in.cdev];
-                in.target = stepWiseTarget(in, d.state, d.maxState, trend, throttle);
+                // Advance each soft vote independently. Several sensors can cross in one poll,
+                // and neither a sibling nor a deeper hardware vote should accelerate the ramp.
+                if (in.upper != UINT8_MAX) {
+                    const unsigned cur = in.target > 0 ? unsigned(in.target) : 0;
+                    in.target = stepWiseTarget(in, cur, in.upper, trend, throttle);
+                } else {
+                    in.target = stepWiseTarget(in, d.state, d.maxState, trend, throttle);
+                }
                 in.initialized = true;
             }
         }
@@ -142,6 +152,18 @@ public:
             zone.nextPollMs = polled && zone.nextPollMs + zone.pollMs > nowMs ? zone.nextPollMs + zone.pollMs
                                                                               : nowMs + zone.pollMs;
         return true;
+    }
+
+    void setCpuLevels(unsigned d, const scmi::Domain &dom, uint32_t kneeKhz)
+    {
+        if (d >= kGpu || !dom.count) return;
+        const unsigned top = dom.count - 1;
+        const unsigned knee = scmi::slowestAtLeast(dom, kneeKhz);
+        // Reserve the slowest OPP for hardware trips even on a truncated table.
+        const unsigned floor = knee ? knee : 1;
+        for (unsigned s = 1; s <= piano::tsens[d].passiveLast; ++s)
+            tsens[d][s].instances[1][0].upper = uint8_t(top > floor ? top - floor : 0);
+        setMaxState(d, top);
     }
 
     void setMaxState(unsigned d, unsigned maxState)
