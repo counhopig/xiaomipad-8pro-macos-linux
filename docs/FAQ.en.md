@@ -45,6 +45,16 @@ Apple Software Update is unsupported. Opening the PianoStatus panel normally tri
 
 The tablet installer checks GitHub release assets separately. After refreshing it, restart and re-enter “Install and update”. Only the same macOS build with compatible scan, APFS checkpoint, owner data and hook supports local update. Use [host upgrade](INSTALL.en.md#upgrade) for missing scans, trials or cross-build changes. Across builds the host verifies disjoint space and uses `blkstream` to install System/Preboot beside the old volumes while preserving Data. Never downgrade.
 
+## Why does Migration Assistant ask me to restart at every startup?
+
+Data transferred from another Mac first goes into a staging area. macOS moves it into place after the restart. Wait a few minutes on the Restart screen, then press Command-Q to reach the desktop. If the screen returns on the next startup, run this read-only command in Terminal and check the latest migration attempt.
+
+```sh
+grep -E 'SMShoveStep|systemmigrationd' /var/log/install.log | tail -n 200
+```
+
+If the last attempt shows `Shove failed`, the move failed. Keep the original data and backup. If the log confirms the move finished and you can sign in to the migrated account and find your files, you can skip repeating the migration even if the screen returns. The absence of an error alone does not confirm success.
+
 ## What are the default account and password
 
 New Data defaults to admin/admin with automatic login. Custom tablet accounts also log in automatically. Disable automatic login separately after changing the password. Boot updates preserve accounts.
