@@ -20,6 +20,13 @@
 
 ## 快速开始
 
+**安全四条**。遇到报错先停下。只运行 `tools/install preflight`，可把默认脱敏结果贴给 AI 或提交到 Issue。不要附加镜像、安装包或 `--show-serial`。
+
+1. 不刷写 `boot_a` 或 `boot_b`，不强切槽位。
+2. 不擦除 `userdata`、`super` 或 `metadata`。
+3. 不运行 `fastboot flashing lock`。
+4. 不删除陌生 GPT 分区。
+
 > **先备份再操作。** 平板全新安装会清空 Android 用户数据，重装会清空 macOS 数据。若 macOS 构建号不变、系统和启动钩子匹配且未强制替换 `System` 卷，[项目升级](docs/INSTALL.md#升级)主要更新 EFI 系统分区（ESP）上的启动文件，**保留 Android 用户数据和 macOS 的 APFS `Data` 卷**，并保持 LUN0 分区布局不变。个人文件和可独立恢复的原厂 GPT、同版 `boot_a`、`init_boot_a`、`vendor_boot_a` 必须在平板外分别保存并核验。临时启动的环境也能写盘。
 >
 > **v2.0.0 实测范围**　BOE 样机已从 RAM 启动安装器并识别触控，也已用无密钥公开组件配合本机固件启动 macOS。真机未做全新擦盘安装、重装或恢复 Android。请先确认同版正式资产已发布并核验，勿混用不同版本。

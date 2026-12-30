@@ -3,6 +3,9 @@
 """Install using host fastboot and a temporary USB-serial RAM environment."""
 from pathlib import Path
 import sys
+import os
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'installer'))
 from main import cli
 

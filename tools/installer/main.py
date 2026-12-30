@@ -1677,8 +1677,29 @@ class Installer:
         print('This does not recover erased files or old Linux/macOS filesystems. Keep the bootloader unlocked.')
 
 
+# The new host-only inspection and refusal reporting additions are contributed
+# under BSD-2-Clause-Patent. Existing file terms remain unchanged.
+class PreflightParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse messages may contain private paths or serials.
+        super().error('invalid or unrecognized argument: [redacted]')
+
+
 def cli(argv=None):
-    p = argparse.ArgumentParser(description='Xiaomi Pad 8 Pro (piano) installer. Default: read-only plan.')
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv and argv[0] == 'preflight':
+        p = PreflightParser(prog='tools/install preflight', allow_abbrev=False,
+                            description='Read host and Fastboot diagnostics without booting an image.')
+        p.add_argument('--serial', help='Select a Fastboot device')
+        p.add_argument('--json', action='store_true', help='Print the report as JSON')
+        p.add_argument('--show-serial', action='store_true', help='Include the private device serial')
+        args = p.parse_args(argv[1:])
+        from safety import preflight
+        return preflight(args)
+
+    p = argparse.ArgumentParser(description='Xiaomi Pad 8 Pro (piano) installer. Default: read-only plan.',
+                                epilog='For diagnostics without booting an image, see tools/install preflight --help.')
     p.add_argument('action', nargs='?', choices=('inspect', 'install', 'resume', 'update', 'update-installer', 'restore-android'), default='install')
     p.add_argument('--serial', required=True)
     p.add_argument('--bundle', type=Path, help='Local bundle produced by tools/installer-pack')
@@ -1747,6 +1768,15 @@ def cli(argv=None):
 
 
 def run_host(args, directory=None):
+    try:
+        return _run_host(args, directory)
+    except (ValueError, RuntimeError) as error:
+        from safety import explain
+        explain(error)
+        raise
+
+
+def _run_host(args, directory):
     app = Installer(args)
     if args.action == 'update-installer':
         app.verify_installer(directory)
