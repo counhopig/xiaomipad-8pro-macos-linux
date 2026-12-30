@@ -177,6 +177,14 @@ static int cmd_patch_adt(const char *dtb_path, const char *adt_in_path, const ch
     assert(darwin_adt_set_chosen_property(tree, &tlen, cap, "darwinboot-memory-outside",
                                           (const UINT8 *)outside_runs, sizeof(outside_runs)));
 
+    if (!layout.has_gunyah_rm) {
+        const em_u8 absent[EM_GUNYAH_RM_BYTES] = {0};
+        assert(memcmp(layout.gunyah_rm, absent, sizeof absent) == 0);
+    }
+    if (layout.has_gunyah_rm)
+        assert(darwin_adt_set_chosen_property(tree, &tlen, cap, "gunyah-resource-manager",
+                                              layout.gunyah_rm, sizeof(layout.gunyah_rm)));
+
     // Verify overflow refusal leaves buffer untouched.
     uint8_t *snap = malloc(tlen);
     assert(snap != NULL);

@@ -28,7 +28,11 @@ struct em_run {
     em_u64 size;
 };
 
+// Origin: yzddmr6/onepluspad-2pro-macos 11537ec9, RM reg and IRQ cells in FDT byte order.
+#define EM_GUNYAH_RM_BYTES 40U
 struct em_memory_layout {
+    em_u8 gunyah_rm[EM_GUNYAH_RM_BYTES];
+    em_u8 has_gunyah_rm;
     struct em_range banks[EM_MAX_BANKS];
     em_u32 bank_count;
     struct em_range main[EM_MAX_MAIN];

@@ -323,7 +323,10 @@ TryBundle:
         !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "darwinboot-memory-excluded",
                                         (const UINT8 *)excl_runs, memLayout.excluded_count * sizeof(struct em_run)) ||
         !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "darwinboot-memory-outside",
-                                        (const UINT8 *)outside_runs, sizeof(outside_runs))) {
+                                        (const UINT8 *)outside_runs, sizeof(outside_runs)) ||
+        (memLayout.has_gunyah_rm &&
+         !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "gunyah-resource-manager",
+                                         memLayout.gunyah_rm, sizeof(memLayout.gunyah_rm)))) {
         checkpoint(box, "ADT dynamic memory update failed\n");
         status = EFI_COMPROMISED_DATA;
         goto FailBeforeExit;

@@ -254,6 +254,9 @@ int em_parse_fdt(
     em_u32 struct_end = off_dt_struct + size_dt_struct;
     struct em_node_frame stack[EM_MAX_DEPTH];
     em_u32 depth = 0U;
+    // Only a direct child of /hypervisor may supply the two queue capabilities.
+    int hypervisor = 0, rm = 0, malformed = 0;
+    const em_u8 *reg = 0, *irq = 0;
     int seen_root = 0, seen_ddr = 0, seen_resv = 0, saw_end = 0;
 
     while (pos < struct_end) {
@@ -272,6 +275,11 @@ int em_parse_fdt(
             if (padded > struct_end - name_start) return 0;
             pos = name_start + padded;
 
+            if (depth == 1U) hypervisor = em_streq(name, "hypervisor");
+            if (depth == 2U && hypervisor) {
+                rm = malformed = 0;
+                reg = irq = 0;
+            }
             if (depth < EM_MAX_DEPTH) {
                 struct em_node_frame *f = &stack[depth];
                 em_zero_bytes(f, sizeof(*f));
@@ -298,6 +306,11 @@ int em_parse_fdt(
         } else if (tag == EM_FDT_END_NODE) {
             if (depth == 0U) return 0;
             --depth;
+            if (depth == 2U && hypervisor && rm && reg && irq && !malformed) {
+                for (em_u32 i = 0; i < 16U; ++i) out->gunyah_rm[i] = reg[i];
+                for (em_u32 i = 0; i < 24U; ++i) out->gunyah_rm[16U + i] = irq[i];
+                out->has_gunyah_rm = 1;
+            }
             if (depth >= EM_MAX_DEPTH) continue;
             const struct em_node_frame *f = &stack[depth];
             if (f->role == EM_NODE_ROOT) {
@@ -329,6 +342,25 @@ int em_parse_fdt(
             em_u32 data_off = pos;
             pos += padded;
 
+            // A disabled bus cannot provide usable RM queues, even with an enabled child.
+            if (depth == 2U && hypervisor && em_streq(key, "status"))
+                hypervisor = plen == 5U && !blob[data_off + 4U] && em_streq((const char *)blob + data_off, "okay");
+            if (depth == 3U && hypervisor) {
+                const em_u8 *data = blob + data_off;
+                if (em_streq(key, "compatible") && plen && !data[plen - 1U]) {
+                    for (em_u32 i = 0; i < plen; ++i)
+                        if ((!i || !data[i - 1U]) && em_streq((const char *)data + i, "gunyah-resource-manager"))
+                            rm = 1;
+                } else if (em_streq(key, "reg")) {
+                    if (reg || plen != 16U) malformed = 1;
+                    reg = data;
+                } else if (em_streq(key, "interrupts")) {
+                    if (irq || plen != 24U) malformed = 1;
+                    irq = data;
+                } else if (em_streq(key, "status") && !em_status_is_okay(data, plen)) {
+                    malformed = 1;
+                }
+            }
             if (depth > EM_MAX_DEPTH) continue;
             struct em_node_frame *f = &stack[depth - 1U];
             if (f->role == EM_NODE_ROOT || f->role == EM_NODE_RESV_DIR) {

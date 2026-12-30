@@ -371,6 +371,30 @@ class DynamicMemoryTest(unittest.TestCase):
         py_chosen = parse_adt_chosen(py_adt)
         self.assertEqual(c_chosen, py_chosen)
 
+    def test_gunyah_queues_forwarded_to_chosen(self):
+        source = self.root / 'rm.dts'
+        dtb = self.root / 'rm.dtb'
+        src, dst = self.root / 'rm.in', self.root / 'rm.out'
+        src.write_bytes(make_adt_node([('name', b'device-tree\0')], [make_adt_node([('name', b'chosen\0')])]))
+        for parent, nr, ni, status in [
+            ('hypervisor', 16, 24, None), ('soc', 16, 24, None), ('hypervisor', 8, 24, None),
+            ('hypervisor', 16, 28, None), ('hypervisor', 16, 0, None), ('hypervisor', 0, 0, None),
+            ('hypervisor', 16, 24, 'okay'), ('hypervisor', 16, 24, 'disabled'), ('hypervisor', 16, 24, 'fail'),
+        ]:
+            with self.subTest(parent=parent, reg=nr, irq=ni, status=status):
+                bus = f'status = "{status}";' if status else ''
+                node = ''
+                if nr:
+                    irq = f'interrupts = [{bytes(range(16, 16 + ni)).hex()}];' if ni else ''
+                    node = ('rm@1 { compatible = "qcom,rm", "gunyah-resource-manager"; '
+                            f'reg = [{bytes(range(nr)).hex()}]; {irq} }};')
+                source.write_text(ABL_DTS.read_text() + f'\n/ {{ {parent} {{ {bus} {node} }}; }};\n')
+                subprocess.run(['dtc', '-q', '-I', 'dts', '-O', 'dtb', '-o', dtb, source], check=True)
+                subprocess.run([self.bin, 'patch-adt', dtb, src, dst], check=True)
+                chosen = parse_adt_chosen(dst.read_bytes())
+                expected = bytes(range(40)) if (parent, nr, ni) == ('hypervisor', 16, 24) and status in (None, 'okay') else None
+                self.assertEqual(chosen.get('gunyah-resource-manager'), expected)
+
     def test_deep_ignored_subtrees_parse_cleanly(self):
         deep = ('leaf', [('prop', u32(1))], [])
         for i in range(20):
