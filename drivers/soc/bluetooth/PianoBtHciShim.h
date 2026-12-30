@@ -75,7 +75,10 @@ struct PianoBtHciShim {
   } rxFramer;
 
   bool sawLeMaskThisFrame = false;
-  bool hasRandomAddress = false;
+  // The controller owns the bytes. Only a confirmed address can select random Own_Address_Type.
+  bool hasRandomAddress = false;  // Pending or confirmed across client close.
+  bool confirmedRandomAddress = false;
+  size_t pendingRandomAddresses = 0;
   bool hasLeFeatures = false;
   uint8_t leFeatures[8] = {};
   uint8_t scoMtu = 0;
@@ -211,7 +214,8 @@ struct PianoBtHciShim {
   {
     translationReceived = false;
     for (auto &d : directCommands) d = DirectReplies{d.opcode};
-    hasRandomAddress = false;
+    hasRandomAddress = confirmedRandomAddress = false;
+    pendingRandomAddresses = 0;
     hasLeFeatures = false;
     for (size_t i = 0; i < sizeof(leFeatures); ++i) leFeatures[i] = 0;
     for (auto &acl : classicAcls) acl = ClassicAcl{};
@@ -606,6 +610,13 @@ struct PianoBtHciShim {
   //   0x203c hci_cp_le_remove_adv_set.handle (0, len 1)
   //   0x2041 hci_cp_le_set_ext_scan_params.own_addr_type (0, len >= 3)
   //   0x2043 hci_cp_le_ext_create_conn.own_addr_type (1, len >= 10)
+  void completeRandomAddress(uint8_t status)
+  {
+    --pendingRandomAddresses;
+    if (!status) confirmedRandomAddress = true;
+    hasRandomAddress = confirmedRandomAddress || pendingRandomAddresses != 0;
+  }
+
   void sanitizeStandardCmd(uint16_t opcode, uint8_t *params, uint8_t plen)
   {
     if (opcode == 0x043du && plen == 59u) {
@@ -613,6 +624,7 @@ struct PianoBtHciShim {
     } else if (opcode == 0x043eu && plen == 63u) {
       forceHciScoPath(params, 4u);
     } else if (opcode == 0x2005u && plen == 6u) {
+      ++pendingRandomAddresses;
       hasRandomAddress = true;
     } else if (opcode == 0x2035u && plen == 7u) {
       // Every forwarded 0x2035 (already-created set or out-of-range handle >= kMaxAdvSets)
@@ -665,19 +677,19 @@ struct PianoBtHciShim {
       lastLeMaskTo = to;
       sawLeMaskThisFrame = true;
     } else if (opcode == 0x2006u && plen == 15u) {
-      stripRandomOwnAddr(params[5], hasRandomAddress);
+      stripRandomOwnAddr(params[5], confirmedRandomAddress);
     } else if (opcode == 0x200bu && plen == 7u) {
-      stripRandomOwnAddr(params[5], hasRandomAddress);
+      stripRandomOwnAddr(params[5], confirmedRandomAddress);
     } else if (opcode == 0x200cu && plen == 2u) {
       if (params[0] > 1u) params[0] = 1u;
       if (params[1] > 1u) params[1] = 1u;
     } else if (opcode == 0x200du && plen == 25u) {
-      stripRandomOwnAddr(params[12], hasRandomAddress);
+      stripRandomOwnAddr(params[12], confirmedRandomAddress);
     } else if ((opcode == 0x2036u && plen == 25u) || (opcode == 0x207fu && plen == 27u)) {
       const bool setHasRand =
           (params[0] < 64u && ((advSetRandomMask & (uint64_t(1) << params[0])) != 0)) ||
           (params[0] < kMaxAdvSets && ((advSetRandCachedMask & uint16_t(1u << params[0])) != 0));
-      stripRandomOwnAddr(params[10], hasRandomAddress || setHasRand);
+      stripRandomOwnAddr(params[10], confirmedRandomAddress || setHasRand);
       if (params[0] < kMaxAdvSets) {
         const uint8_t h = params[0];
         const bool wantRand = (params[10] == 0x01u || params[10] == 0x03u);
@@ -689,12 +701,12 @@ struct PianoBtHciShim {
         advRandTrans = AdvRandTrans::WaitParams;
       }
     } else if (opcode == 0x2041u && plen >= 3u) {
-      stripRandomOwnAddr(params[0], hasRandomAddress);
+      stripRandomOwnAddr(params[0], confirmedRandomAddress);
     } else if (opcode == 0x2042u && plen == 6u) {
       if (params[0] > 1u) params[0] = 1u;
       if (params[1] > 2u) params[1] = 1u;
     } else if (opcode == 0x2043u && plen >= 10u) {
-      stripRandomOwnAddr(params[1], hasRandomAddress);
+      stripRandomOwnAddr(params[1], confirmedRandomAddress);
     }
   }
 
@@ -792,6 +804,8 @@ struct PianoBtHciShim {
         const uint16_t ccOp = uint16_t(f.hdr[4]) | (uint16_t(f.hdr[5]) << 8);
         if (ccOp == 0x0c03u && f.total == 7u) {
           self->retireReset(false, b);
+        } else if (ccOp == 0x2005u && f.total == 7u && self->pendingRandomAddresses) {
+          self->completeRandomAddress(b);
         } else if (ccOp == 0x2035u && f.total == 7u) {
           if (self->pendingSetRandCount > 0u) {
             const PendingSetRand slot = self->pendingSetRandQ[self->pendingSetRandHead];
@@ -829,6 +843,8 @@ struct PianoBtHciShim {
         const uint16_t csOp = uint16_t(f.hdr[5]) | (uint16_t(b) << 8);
         if (csOp == 0x0c03u && f.total == 7u) {
           self->retireReset(true, f.hdr[3]);
+        } else if (csOp == 0x2005u && f.total == 7u && f.hdr[3] && self->pendingRandomAddresses) {
+          self->completeRandomAddress(f.hdr[3]);
         } else if (csOp == 0x2035u && f.total == 7u && self->pendingSetRandCount > 0u) {
           self->pendingSetRandHead = uint8_t((self->pendingSetRandHead + 1u) % kPendingAdvQueueCap);
           --self->pendingSetRandCount;
@@ -1010,7 +1026,7 @@ struct PianoBtHciShim {
     enable = enable ? 1u : 0u;
     filterDup = filterDup > 2u ? 1u : filterDup;
     scanType = scanType ? 1u : 0u;
-    stripRandomOwnAddr(oat, hasRandomAddress);
+    stripRandomOwnAddr(oat, confirmedRandomAddress);
     filterPolicy = uint8_t(filterPolicy & 0x03u);
     // BT Core Spec Vol 4 Part E 7.8.64: minimum LE Extended Scan interval/window is 0x0004 (2.5 ms);
     // fall back to 0x0010 (10 ms) when the SRS VSC leaves either field below spec minimum.
@@ -1531,7 +1547,8 @@ struct PianoBtHciShim {
           txNeed = 0;
           return 2;
         }
-        sanitizeStandardCmd(opcode, txBuf + 4, txBuf[3]);
+        // A staged 0x2005 may be discarded on close. Count it only after UART transmission.
+        if (opcode != 0x2005u) sanitizeStandardCmd(opcode, txBuf + 4, txBuf[3]);
         enhanceScoCmd(opcode);
       } else if (txBuf[0] == 0x02u && txNeed >= 5u) {
         // Bluetooth Core Spec Vol 4 Part E 5.4.2: Host-to-Controller ACL on an LE-U logical link
@@ -1558,6 +1575,7 @@ struct PianoBtHciShim {
       translationReceived = false;
       replyDeadlineUs = now + kReplyTimeoutUs;
     } else if (txBuf[0] == kH4Command) {
+      if (le16(txBuf + 1) == 0x2005u) sanitizeStandardCmd(0x2005u, txBuf + 4, txBuf[3]);
       if (DirectReplies *direct = directReplies(le16(txBuf + 1))) {
         ++direct->pending;
         if (scanEnable(direct->opcode)) direct->enable = txHave > 4 && txBuf[4] != 0;

@@ -246,6 +246,9 @@ static void testLeOwnAddressSanitization()
 
   // Global random address (0x2005) enables random oat; HCI_Reset (0x0c03) clears it.
   txIn.push({0x01, 0x05, 0x20, 0x06, 0xd0, 0x01, 0x02, 0x03, 0x04, 0xd5});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  const uint8_t cc2005Ok[] = {4, 0x0e, 4, 1, 5, 0x20, 0};
+  assert(shim.forwardRealRx(cc2005Ok, sizeof(cc2005Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
   txIn.push({0x01, 0x0b, 0x20, 0x07, 0x01, 0x10, 0x00, 0x10, 0x00, 0x01, 0x00});
   txIn.push({0x01, 0x03, 0x0c, 0x00});
   txIn.push({0x01, 0x0b, 0x20, 0x07, 0x01, 0x10, 0x00, 0x10, 0x00, 0x01, 0x00});
@@ -254,6 +257,73 @@ static void testLeOwnAddressSanitization()
   assert(toCtrl.size() == 4);
   assert(toCtrl[1][4 + 5] == 0x01);
   assert(toCtrl[3][4 + 5] == 0x00);
+}
+
+static void testLeRandomAddressCompletion()
+{
+  PianoBtHciShim shim;
+  Fifo in;
+  std::vector<std::vector<uint8_t>> tx;
+  std::vector<uint8_t> rx;
+  auto setRandom = [&](uint8_t low) {
+    in.push({1, 5, 0x20, 6, low, 1, 2, 3, 4, 0xd5});
+    drainAllTx(shim, in, tx, rx);
+  };
+  auto reply = [&](const std::vector<uint8_t> &event) {
+    rx.clear();
+    assert(shim.forwardRealRx(event.data(), event.size(), [&](const uint8_t *p, size_t n) {
+      rx.insert(rx.end(), p, p + n);
+      return n;
+    }) == event.size());
+    assert(rx == event);
+  };
+  auto reconnect = [&](uint8_t expected) {
+    std::vector<uint8_t> legacy = {1, 0x0d, 0x20, 25}, extended = {1, 0x43, 0x20, 26};
+    legacy.resize(29);
+    extended.resize(30);
+    legacy[4 + 12] = extended[4 + 1] = 1;
+    extended[4 + 9] = 1;
+    tx.clear();
+    in.push(legacy.data(), legacy.size());
+    in.push(extended.data(), extended.size());
+    drainAllTx(shim, in, tx, rx);
+    assert(tx.size() == 2 && tx[0][4 + 12] == expected && tx[1][4 + 1] == expected);
+  };
+  const std::vector<uint8_t> ok = {4, 0x0e, 4, 1, 5, 0x20, 0};
+  const std::vector<uint8_t> rejected = {4, 0x0e, 4, 1, 5, 0x20, 0x0c};
+
+  setRandom(1);
+  setRandom(2);
+  reconnect(0);
+  reply(rejected);
+  reply({4, 0x0f, 4, 0x0c, 1, 5, 0x20});
+  reply(ok);  // No outstanding command.
+  reconnect(0);
+
+  setRandom(3);
+  setRandom(4);
+  reply(rejected);
+  reply({4, 0x0f, 4, 0, 1, 5, 0x20});
+  shim.resetSession();  // The controller still owes a Command Complete.
+  reconnect(0);
+  reply(ok);
+  reconnect(1);
+  setRandom(5);
+  reply(rejected);
+  reconnect(1);  // Failed rotation preserves the last confirmed address.
+
+  setRandom(6);
+  in.push({1, 3, 0x0c, 0});
+  drainAllTx(shim, in, tx, rx);
+  reply(ok);  // Late pre-Reset completion.
+  reply({4, 0x0e, 4, 1, 3, 0x0c, 0});
+  reconnect(0);
+
+  in.push({1, 5, 0x20, 6, 7, 1, 2, 3, 4, 0xd5});
+  assert(shim.pullFrame([&](uint8_t *dst, uint32_t n) { return in.take(dst, n); }) == 1);
+  shim.resetSession();  // Staged but never sent.
+  reply(ok);
+  reconnect(0);
 }
 
 static void testOversizedUnknownDropAndA2dpReassembly()
@@ -1022,6 +1092,9 @@ static void testSrsAtomicScanTranslation()
 
   // 3. Dynamic reconfigure while leScanActive == true -> 3-step: 0x2042(0) -> 0x2041 -> 0x2042(1).
   txIn.push({0x01, 0x05, 0x20, 0x06, 0x11, 0x22, 0x33, 0x44, 0x55, 0xc6});  // set random addr
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  const uint8_t cc2005Ok[] = {4, 0x0e, 4, 1, 5, 0x20, 0};
+  assert(shim.forwardRealRx(cc2005Ok, sizeof(cc2005Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
   txIn.push({0x01, 0xd0, 0xfd, 0x0b, 0x04, 0x01, 0x01, 0x00, 0x01, 0x01, 0x00, 0x60, 0x00, 0x30, 0x00});
   drainAllTx(shim, txIn, toCtrl, toHost);
   assert(toCtrl.size() == 2u);
@@ -2269,6 +2342,9 @@ static void testExtAdvSetRandDeferredReplay()
 
   // Spec-compliant 0x2036 with only 0x2005 (no prior 0x2035 for handle 4) must not trigger unsolicited replay.
   txIn.push({0x01, 0x05, 0x20, 0x06, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xc0});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  const uint8_t cc2005Ok[] = {4, 0x0e, 4, 1, 5, 0x20, 0};
+  assert(shim.forwardRealRx(cc2005Ok, sizeof(cc2005Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
   std::vector<uint8_t> v1Set4 = v1Set3;
   v1Set4[4 + 0] = 0x04;
   txIn.push(v1Set4.data(), v1Set4.size());
@@ -2420,6 +2496,7 @@ static void testExtAdvSetRandDeferredReplay()
 int main()
 {
   testVscAndRxFramerAcrossSessions();
+  testLeRandomAddressCompletion();
   testLeOwnAddressSanitization();
   testOversizedUnknownDropAndA2dpReassembly();
   testHfpScoVscRoutingAndFraming();
