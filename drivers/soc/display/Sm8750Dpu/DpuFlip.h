@@ -330,6 +330,11 @@ struct VblankGate {
     if (turnOn) enabled = true;
     return turnOn;
   }
+  // Input precedes the first flip of a gesture. A display disable clears the keep-alive window.
+  bool expectInput(uint32_t keepFrames)
+  {
+    return keepFrames && activity(kSm8750DpuVsyncOffFrames);
+  }
   bool onVsyncIrq()
   {
     if (flipBusy) return false;

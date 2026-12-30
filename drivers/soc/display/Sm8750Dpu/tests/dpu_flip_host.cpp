@@ -1301,6 +1301,11 @@ static void testVblankOffDelay()
   CHECK(g.onVsyncIrq() && !g.enabled && g.idleLeft == 0);
   CHECK(!g.onVsyncIrq() && !g.enabled);
 
+  CHECK(!g.expectInput(0) && !g.enabled);
+  CHECK(g.expectInput(kSm8750DpuVsyncOffFrames) && g.enabled);
+  CHECK(!g.onVsyncIrq() && !g.expectInput(kSm8750DpuVsyncOffFrames) && g.idleLeft == kSm8750DpuVsyncOffFrames);
+  for (unsigned i = 1; i < kSm8750DpuVsyncOffFrames; ++i) CHECK(!g.onVsyncIrq());
+  CHECK(g.onVsyncIrq() && !g.enabled);
   // Activity extends idle window and re-arms if off.
   CHECK(g.activity(2) && g.enabled && g.idleLeft == 2);
   CHECK(!g.activity(1) && g.idleLeft == 2);

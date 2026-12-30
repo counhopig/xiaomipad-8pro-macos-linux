@@ -913,6 +913,20 @@ static bool panelServing()
 bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
 {
   if (!name) return false;
+  // PianoPerfInput already sends this on touch, keyboard and pointer activity.
+  if (name->isEqualTo("Sm8750DpuInput")) {
+    if (!ensureIntrLock()) {
+      *result = kIOReturnNoMemory;
+      return true;
+    }
+    const bool irqLive = gHw.irqLive();
+    gHw.withIntrLock([&] {
+      if (irqLive && panelServing() && gHw.vsync.callback && gFlipper.vblank.expectInput(gFlipper.vblankKeepFrames))
+        storeVsync<flip::PanelOutput>(gFlipper, true);
+    });
+    *result = kIOReturnSuccess;
+    return true;
+  }
   const OSSymbol *ours = __atomic_load_n(&gVsyncSymbol, __ATOMIC_ACQUIRE);
   if (ours ? !name->isEqualTo(ours) : !name->isEqualTo(kSm8750DpuVsyncFunction)) return false;
   Sm8750DpuVsyncRequest *r = static_cast<Sm8750DpuVsyncRequest *>(request);
