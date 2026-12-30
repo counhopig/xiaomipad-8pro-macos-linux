@@ -48,6 +48,117 @@ class Temporary(unittest.TestCase):
             path.mkdir()
 
 
+class FingerprintHelpers(Temporary):
+    def setUp(self):
+        super().setUp()
+        self.fp = runpy.run_path(str(SUPPORT / 'fingerprint_utilities.py'))
+        self.enterContext(patch.dict(os.environ, BOARD='piano', PIANO_PUBLIC_PREBUILT='0'))
+
+    def test_public_and_default_inventory_and_cli(self):
+        build = runpy.run_path(str(ROOT / 'tools/build'))
+        for public in ('0', '1'):
+            with patch.dict(os.environ, PIANO_PUBLIC_PREBUILT=public):
+                layout = P['_layout']('userland', {}, {}, None)
+                self.assertTrue(set(self.fp['BINARIES']).isdisjoint(Path(p).name for p in layout))
+                self.assertFalse(any('/fingerprint/' in p for p in layout))
+                target = 'prebuilt' if public == '0' else 'desktop'
+                argv = ['tools/build', target, '--output', str(self.output), '--inputs', str(self.inputs),
+                        '--fingerprint-helpers']
+                with patch.object(sys, 'argv', argv), patch.object(sys, 'stderr', io.StringIO()) as err:
+                    with self.assertRaises(SystemExit):
+                        build['main']()
+                    self.assertIn('personal piano desktop', err.getvalue())
+        with patch.dict(os.environ, PIANO_PUBLIC_PREBUILT='1'), self.assertRaises(ValueError):
+            self.fp['artifacts'](self.output, self.inputs, {})
+
+    def test_only_explicit_desktop_stages_helpers(self):
+        build = runpy.run_path(str(ROOT / 'tools/build'))
+        noop = lambda *a, **kw: None
+        utility = dict(artifacts=noop)
+        original = runpy.run_path
+        staged = []
+
+        def desktop(*args, **kwargs):
+            staged.append(kwargs['fingerprint_helpers'])
+            return self.output
+
+        def load(path, *args, **kwargs):
+            modules = {'utilities.py': utility, 'desktop.py': dict(build=desktop),
+                       'fingerprint_utilities.py': dict(artifacts=lambda *_: 'personal')}
+            if Path(path).name in modules:
+                return modules[Path(path).name]
+            return original(path, *args, **kwargs)
+
+        with patch.dict(build['main'].__globals__, run=noop, graphics=noop, wifi_tools=lambda: utility,
+                        rotate_tools=lambda: utility), patch.object(runpy, 'run_path', load):
+            for flag, public in ((True, '0'), (False, '0'), (False, '1')):
+                argv = ['tools/build', 'desktop', '--output', str(self.output), '--inputs', str(self.inputs),
+                        '--persistent-data']
+                if flag:
+                    argv.append('--fingerprint-helpers')
+                with patch.object(sys, 'argv', argv), patch.dict(os.environ, PIANO_PUBLIC_PREBUILT=public):
+                    build['main']()
+        self.assertEqual(staged, ['personal', None, None])
+
+    def test_personal_key_covers_sources_and_shared_headers_only_when_selected(self):
+        normal = runpy.run_path(str(SUPPORT / 'utilities.py'))['version']
+        public_key, key = normal(), self.fp['version']()
+        read = Path.read_bytes
+        for rel in ('userland/fingerprint/piano_fpd.c', 'userland/fingerprint/piano_fp_cli.c',
+                    'userland/fingerprint/piano_lock_agent.c', 'userland/fingerprint/pam_piano_fp.c',
+                    'userland/fingerprint/install.sh', 'userland/fingerprint/PianoFingerprintAbi.h',
+                    'drivers/board/piano/fingerprint/PianoFingerprintWire.h',
+                    'drivers/board/piano/fingerprint/PianoFingerprintAbi.h'):
+            with patch.object(Path, 'read_bytes', lambda p: read(p) + (b'changed' if p == ROOT / rel else b'')):
+                self.assertNotEqual(self.fp['version'](), key, rel)
+                self.assertEqual(normal(), public_key, rel)
+
+    @staticmethod
+    def signed(name):
+        # Minimal Mach-O with one segment and a SHA-256 CodeDirectory for the host readers.
+        data = bytearray(macho(b'code', b'__text', 8 if name.endswith('.so') else 2))
+        struct.pack_into('<II', data, 16, 2, 168)
+        struct.pack_into('<I', data, 152, 200)
+        directory = bytearray(44) + name.encode()
+        struct.pack_into('>II', directory, 0, 0xfade0c02, len(directory))
+        directory[37] = 2
+        sig = struct.pack('>5I', 0xfade0cc0, 20 + len(directory), 1, 0, 20) + directory
+        data[184:184] = struct.pack('<4I', 0x1d, 16, 204, len(sig))
+        return bytes(data + sig)
+
+    def test_audited_helpers_and_final_project_trust(self):
+        directory = self.output / 'fingerprint-helpers/bin'
+
+        def compile_helpers(output, inputs, script, image):
+            for name in self.fp['BINARIES']:
+                (directory / name).write_bytes(self.signed(name))
+
+        build = dict(graphics_compile=compile_helpers, container_image=lambda *_: 'fixture')
+        helpers = self.fp['artifacts'](self.output, self.inputs, build)
+        self.assertEqual(self.fp['artifacts'](self.output, self.inputs, {}), helpers)
+        self.assertEqual(len(helpers['hashes']), 4)
+        for source, path, mode in helpers['entries']:
+            self.assertTrue(source.is_file())
+            self.assertTrue(path.startswith('opt/piano/fingerprint/'))
+            self.assertEqual(mode, 0o644 if path.endswith('.plist') else 0o755)
+        records = [dict(path='/image/Project/' + target, cdhash=digest.hex(), hash_type=2,
+                        filetype=8 if target.endswith('.so') else 2, cpu=0x100000c)
+                   for target, digest in helpers['hashes'].items()]
+        base = struct.pack('<III16sI', 1, 8, 2, bytes(16), 0)
+        with patch.object(sys, 'path', [str(ROOT / 'image'), *sys.path]):
+            import trust_gate
+        registered = self.fp['trust'](helpers, records, base)
+        self.assertEqual(len(trust_gate.trusted(registered)), 4)
+        cache = trust_gate.make_trust(records, registered)
+        self.assertEqual(trust_gate.trusted(cache), {(h.hex(), 2) for h in helpers['hashes'].values()})
+        with self.assertRaisesRegex(ValueError, 'pam_piano_fp'):
+            self.fp['trust'](helpers, [r for r in records if r['filetype'] != 8], base)
+        with patch.object(self, 'signed', return_value=b'invalid'):
+            (directory / 'piano_fpd').unlink()
+            with self.assertRaisesRegex(ValueError, 'Mach-O'):
+                self.fp['artifacts'](self.output, self.inputs, build)
+
+
 class Distribution(Temporary):
     """Use tiny synthetic projects, retaining the real archive, format and content gates."""
     def setUp(self):

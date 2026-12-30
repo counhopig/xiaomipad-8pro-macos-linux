@@ -2132,6 +2132,8 @@ def main():
     presets = sorted(layout_mod['DISK_PRESETS'])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('target', choices=['kernel', 'collection', 'firmware', 'stage0', 'boot', 'volumes', 'graphics', 'desktop', 'wifi', 'rotate', 'kernel-update', 'utilities', 'torch', 'virt', 'dp', 'camera', 'bundle', 'prebuilt', 'installer'])
+    parser.add_argument('--fingerprint-helpers', action='store_true',
+                        help='personal piano desktop only: stage signed fingerprint tools without activation')
     parser.add_argument('--dist', type=Path, help='empty directory for the four public release archives')
     parser.add_argument('--prebuilt-sums', type=Path, help='Trusted release checksums for the installer target')
     parser.add_argument('--prebuilt', metavar='DIR|URL', help='bundle using a verified piano release')
@@ -2172,6 +2174,9 @@ def main():
     parser.add_argument('--esp-files', type=Path, help='bundle: extra shared ESP file tree')
     parser.add_argument('--dry-run', action='store_true', help='bundle: print the steps without running them')
     args = parser.parse_args()
+    if args.fingerprint_helpers and (args.target != 'desktop' or args.board != 'piano' or PUBLIC
+                                     or os.environ.get('PIANO_PUBLIC_PREBUILT') == '1'):
+        parser.error('--fingerprint-helpers requires a personal piano desktop build')
     if sys.platform != 'linux':
         parser.error('tools/build requires an x86_64 Linux host (use tools/install to flash a prebuilt bundle on macOS)')
     os.environ['BOARD'] = args.board
@@ -2352,7 +2357,12 @@ def _dispatch(args, output, inputs, mode, data_size):
     if args.target == 'desktop':
         graphics(output, inputs)
         module = runpy.run_path(str(REPO / 'tools/build-support/desktop.py'))
+        helpers = None
+        if args.fingerprint_helpers:
+            utilities = runpy.run_path(str(REPO / 'tools/build-support/fingerprint_utilities.py'))
+            helpers = utilities['artifacts'](output, inputs, _artifact_helpers())
         work = module['build'](output, inputs, args.recipe, data_size, development=args.development,
+                               fingerprint_helpers=helpers,
                                cryptex_in_system=args.cryptex_in_system, firmware_root=args.firmware_root)
         run(sys.executable, __file__, 'boot', '--inputs', inputs, '--output', output, *mode,
             *(['--firmware-root', args.firmware_root] if args.firmware_root else []),

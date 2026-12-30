@@ -146,7 +146,7 @@ def display_override(work):
     return source, f'Library/Displays/Contents/Resources/Overrides/DisplayVendorID-{vendor:x}/DisplayProductID-{product:x}'
 
 
-def desktop_recipe(output, recipe, work, development=False, firmware_root=None):
+def desktop_recipe(output, recipe, work, development=False, firmware_root=None, fingerprint_helpers=None):
     # build_volumes consumes this recipe under the desktop work directory.
     if firmware_root is not None:
         firmware_root = Path(os.path.abspath(firmware_root))
@@ -187,6 +187,9 @@ def desktop_recipe(output, recipe, work, development=False, firmware_root=None):
     utilities = output / 'utilities/install'
     for file, mode in runpy.run_path(str(SUPPORT / 'utilities.py'))['install_entries'](utilities, development=development):
         add(file, str(file.relative_to(utilities)), mode=mode)
+    if fingerprint_helpers:
+        for source, target, mode in fingerprint_helpers['entries']:
+            add(source, target, mode=mode)
     for src, target in services['firmware_entries'](firmware_root, inventory):
         add(src, target)
     for src, target in firmware_entries(firmware_root, inventory):
@@ -259,11 +262,11 @@ def _write_root_inventory_from(inventory, dest, tools_key=None):
     trust_gate.write_inventory(dest, record)
 
 
-def final_trustcache(work, inputs):
-    return _final_trustcache(work, inputs, work)
+def final_trustcache(work, inputs, fingerprint_helpers=None):
+    return _final_trustcache(work, inputs, work, fingerprint_helpers)
 
 
-def _final_trustcache(work, inputs, cache_stage):
+def _final_trustcache(work, inputs, cache_stage, fingerprint_helpers=None):
     # Sign/stamp before volume assembly. Inventory the final APFS contents,
     # including recipe overlays, instead of guessing a list of staging binaries.
     # The system disk is most of the scan: an inventory of the same disk file (device, inode, size, mtime) is reused,
@@ -360,8 +363,11 @@ def _final_trustcache(work, inputs, cache_stage):
                                  [('inventory.json', work / 'inventory.json'),
                                   ('non-user-executable.json', work / 'non-user-executable.json')],
                                  private=True)
-    (work / 'graphics.trustcache').write_bytes(
-        trust_gate.make_trust(inventory['records'], (work / 'apple.trustcache').read_bytes()))
+    base = (work / 'apple.trustcache').read_bytes()
+    if fingerprint_helpers:
+        utilities = runpy.run_path(str(SUPPORT / 'fingerprint_utilities.py'))
+        base = utilities['trust'](fingerprint_helpers, inventory['records'], base)
+    (work / 'graphics.trustcache').write_bytes(trust_gate.make_trust(inventory['records'], base))
 
 
 def _recipe_volume_digests(profile_path):
@@ -411,10 +417,11 @@ def drop_stale(directory, digests, root_identity):
             (work / stale).unlink(missing_ok=True)
 
 
-def build(output, inputs, recipe, size, development=False, cryptex_in_system=False, firmware_root=None):
+def build(output, inputs, recipe, size, development=False, cryptex_in_system=False, firmware_root=None,
+          fingerprint_helpers=None):
     directory = output / 'desktop'
     directory.mkdir(exist_ok=True)
-    profile = desktop_recipe(output, recipe, directory, development=development,
+    profile = desktop_recipe(output, recipe, directory, development=development, fingerprint_helpers=fingerprint_helpers,
                              firmware_root=firmware_root or inputs / 'piano-firmware')
     digests = _recipe_volume_digests(profile)
     root_identity = root_inputs.identity(cryptex_in_system)
@@ -427,5 +434,5 @@ def build(output, inputs, recipe, size, development=False, cryptex_in_system=Fal
     (directory / 'project-recipe.sha256').write_text(digests['Project'])
     # disk.img now holds what these inputs make: kept only when they had not changed, built from them otherwise.
     root_inputs.record(work, root_identity)
-    final_trustcache(work, inputs)
+    final_trustcache(work, inputs, fingerprint_helpers)
     return work
