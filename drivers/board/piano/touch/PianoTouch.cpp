@@ -134,6 +134,7 @@
 #include "TouchInject.h"
 #include "TouchScreenHid.h"
 #include "TouchNative.h"
+#include "CoverFollow.h"
 #include "TouchDisplaySync.h"   // NativeGopDisplay IOMFBUUID reader and displayUUID sync latch
 #include "Se2Bus.h"
 #include "PianoTouchCalibration.h"   // generated (tooling/k27/gen-touch-calibration.py) into the ignored out/ tree
@@ -706,6 +707,7 @@ class PianoTouch : public IOService {
   uint64_t fDisplayReadMs = 0, fDisplayLookupMs = 0;
   int fDisplayState = -1;
   sm8750display::Follow fDisplayFollow;
+  touchdisplay::CoverFollow fCover;
   pianocompat::dark::Poller fMutedDark;
   uint32_t fDisplayRefresh = 0, fDarkDisplayResume = 0;
   void displayKick();
@@ -1124,6 +1126,7 @@ void PianoTouch::run()
   serve();
   releaseIrq();
   fMutedDark.stop();
+  fCover.stop();
   fDisplayFollow.stop();
   __atomic_store_n(&fServing, false, __ATOMIC_RELEASE);   // setPowerState(off) no longer waits for a frame thread
 }
@@ -2520,7 +2523,7 @@ FrameResult PianoTouch::frame(uint32_t readUs, const MatrixConfig &mc)
   if (fMatrix->frames == 1)
     note("matrix: reference of %u frames of type %d (%u x %u) after %u good frames; decoding", fMatrix->refCount, fMatrix->refType,
          fMatrix->rows, fMatrix->cols, fGood);
-  if (!fPower.reporting() || inputQuiescing()) return FrameResult::usable;
+  if (!fPower.reporting() || fCover.closed() || inputQuiescing()) return FrameResult::usable;
   if (fRearm.stale(fMatrix->pointCount, fLastReadMs)) {
     const unsigned resets = __atomic_add_fetch(&fRearmResets, 1u, __ATOMIC_RELAXED);
     note("rearm: %u persistent points, max delta %d, relearning reference (%u)", fMatrix->pointCount, fMatrix->maxDelta, resets);
@@ -2622,6 +2625,8 @@ void PianoTouch::serve()
   else
     note("frames: piano-touch-noedge=%u: also read without an announced frame (busy %u ms after the last read, at rest %u ms, with the "
          "display off %u ms), the rules before 2026-11-12 (A/B only)", pace.blindMs, pace.noEdgeMs(false), pace.noEdgeMs(true), kMutedReadMs);
+  if (!fCover.start([](void *ctx) { static_cast<PianoTouch *>(ctx)->displayKick(); }, this))
+    note("cannot watch PianoKeyboard hall sensor");
   fPower.followDisplay = gArgs.display != 0;
   const bool watchUuid = gArgs.native && gArgs.level >= 2 && fScreenLock && !gArgs.nativeUuid[0];
   if (fPower.followDisplay || watchUuid) {
@@ -2676,7 +2681,7 @@ void PianoTouch::serve()
     if (!systemOff && fPower.mode == PowerMode::suspended) fDisplayReadMs = 0;
     const int display = displayState(now);
     __atomic_store_n(&fStatusDisplay, display, __ATOMIC_RELAXED);
-    const PowerStep step = fPower.step(systemOff, display);
+    const PowerStep step = fPower.step(systemOff, display, fCover.closed());
     if (step != PowerStep::none) resetStorm(now);
     powerStep(step, mc, now);
     if (step == PowerStep::suspend || step == PowerStep::resume || step == PowerStep::unmute) continue;
@@ -2968,7 +2973,7 @@ void PianoTouch::playInject(const MatrixConfig &mc)
   const uint64_t t0 = nowMs();
   uint32_t frames = 0;
   auto interrupt = [&](uint64_t now) {
-    if (!inputQuiescing() && displayState(now) != 0) return false;
+    if (!inputQuiescing() && !fCover.closed() && displayState(now) != 0) return false;
     lost(now);
     ++fInjectRefused;
     snprintf(fInjectStatus, sizeof fInjectStatus, "interrupted by touch power transition");

@@ -16,11 +16,9 @@ inline bool readDisplayUuid(IOService *display, char *out, size_t size)
 {
   if (!display || !out || !size) return false;
   OSObject *roleObj = display->copyProperty("NativeGopDisplayRole");
-  const OSString *role = OSDynamicCast(OSString, roleObj);
-  const char *roleStr = role ? role->getCStringNoCopy() : nullptr;
-  const bool fake = roleStr && (strcmp(roleStr, "piano-dp-fake") == 0 || strcmp(roleStr, "sm8750-dp-fake") == 0);
+  const bool auxiliary = roleObj != nullptr;
   OSSafeReleaseNULL(roleObj);
-  if (fake) return false;
+  if (auxiliary) return false;
   OSObject *obj = display->copyProperty("IOMFBUUID");
   const OSString *u = OSDynamicCast(OSString, obj);
   const bool ok = u && pianotouch::screenUuidValid(u->getCStringNoCopy());

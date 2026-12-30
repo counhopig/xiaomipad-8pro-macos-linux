@@ -101,10 +101,9 @@ inline IOService *copyPanel()
   if (services != nullptr) {
     while (auto *service = OSDynamicCast(IOService, services->getNextObject())) {
       OSObject *role = service->copyProperty("NativeGopDisplayRole");
-      OSString *name = OSDynamicCast(OSString, role);
-      const bool fake = name != nullptr && (name->isEqualTo("piano-dp-fake") || name->isEqualTo("sm8750-dp-fake"));
+      const bool auxiliary = role != nullptr;
       OSSafeReleaseNULL(role);
-      if (!fake) {
+      if (!auxiliary) {
         panel = service;
         panel->retain();
         break;

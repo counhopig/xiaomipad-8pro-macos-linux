@@ -21,6 +21,8 @@ constexpr IOReturn kIOReturnSuccess = 0;
 constexpr IOReturn kIOReturnUnsupported = static_cast<IOReturn>(0xe00002c7u);
 constexpr UInt32 kIOMessageServicePropertyChange = 0xe0000130u;
 
+constexpr UInt32 kIOMessageServiceIsTerminated = 0xe0000010u;
+
 class OSSymbol {};
 inline OSSymbol gIOPublishNotificationObj;
 inline OSSymbol gIOFirstPublishNotificationObj;
@@ -211,6 +213,9 @@ public:
 		}
 	}
 
+	bool isInactive() const { return inactive_; }
+	void terminate() { inactive_ = true; message(kIOMessageServiceIsTerminated, nullptr); }
+
 	bool setProperty(const char *key, const char *value)
 	{
 		setProp(key, new OSString(value));
@@ -313,6 +318,7 @@ public:
 
 private:
 	std::string cls_;
+	bool inactive_ = false;
 	std::map<std::string, OSObject *> props_;
 	std::vector<host_iokit::InterestReg *> interests_;
 };

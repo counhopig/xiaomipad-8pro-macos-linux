@@ -2,6 +2,7 @@
 // Host unit tests for piano/touch/TouchDisplaySync.h + sm8750display::Follow integration.
 #include <Sm8750DisplayFollow.h>
 #include "TouchDisplaySync.h"
+#include "CoverFollow.h"
 #include <assert.h>
 #include <cstdio>
 #include <cstring>
@@ -41,6 +42,8 @@ void testLatePublishAndReplacement()
   auto *fakeDp = new IOService("NativeGopDisplay");
   fakeDp->setProp("NativeGopDisplayRole", new OSString("piano-dp-fake"));
   fakeDp->setProp("IOMFBUUID", new OSString(kUuid1));
+  assert(!touchdisplay::readDisplayUuid(fakeDp, h.latch.uuid, sizeof(h.latch.uuid)));
+  fakeDp->setProp("NativeGopDisplayRole", new OSString("external"));
   assert(!touchdisplay::readDisplayUuid(fakeDp, h.latch.uuid, sizeof(h.latch.uuid)));
   host_iokit::publishService(fakeDp);
   assert(!h.latch.hasPending() && h.kicks == 0);
@@ -106,6 +109,49 @@ void testLatePublishAndReplacement()
 int main()
 {
   testLatePublishAndReplacement();
+  host_iokit::reset();
+  touchdisplay::CoverFollow cover;
+  int kicks = 0;
+  assert(cover.start([](void *ctx) { ++*static_cast<int *>(ctx); }, &kicks));
+  assert(!cover.closed());
+  auto *keyboard = new IOService("PianoKeyboard");
+  host_iokit::publishService(keyboard);
+  assert(kicks == 1 && !cover.closed());
+  keyboard->setProp("piano-keyboard-hall", new OSNumber(0));
+  keyboard->messagePropertyChange("piano-keyboard-status");
+  assert(kicks == 1);
+  keyboard->messagePropertyChange("piano-keyboard-hall");
+  assert(kicks == 2 && cover.closed());
+  keyboard->setProp("piano-keyboard-hall", new OSNumber(1));
+  keyboard->messagePropertyChange("piano-keyboard-hall");
+  assert(kicks == 3 && !cover.closed());
+  keyboard->setProp("piano-keyboard-hall", new OSNumber(0));
+  keyboard->messagePropertyChange("piano-keyboard-hall");
+  assert(cover.closed());
+  keyboard->terminate();
+  assert(!cover.closed() && !cover.closed());
+  assert(!keyboard->interestCount() && keyboard->retainCount() == 1);
+  auto *next = new IOService("PianoKeyboard");
+  next->setProp("piano-keyboard-hall", new OSNumber(0));
+  host_iokit::publishService(next);
+  assert(cover.closed());
+  next->setProp("piano-keyboard-hall", new OSNumber(1));
+  next->messagePropertyChange("piano-keyboard-hall");
+  assert(!cover.closed());
+  // Replacement can arrive before the old provider's termination notification.
+  auto *last = new IOService("PianoKeyboard");
+  last->setProp("piano-keyboard-hall", new OSNumber(0));
+  host_iokit::publishService(last);
+  next->terminate();
+  assert(cover.closed() && !next->interestCount());
+  last->terminate();
+  assert(!cover.closed());
+  cover.stop();
+  next->release();
+  last->release();
+  assert(!keyboard->interestCount());
+  keyboard->release();
+  assert(!host_iokit::liveObjects && !host_iokit::liveNotifiers);
   std::printf("PASS piano touch display-sync host\n");
   return 0;
 }
