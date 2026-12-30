@@ -863,6 +863,41 @@ class StockBoot(unittest.TestCase):
         for name, data in self.parts.items():
             self.assertEqual((self.esp / selected / name).read_bytes(), data)
 
+    def test_only_a_complete_verified_backup_enables_restore(self):
+        self.app.connect()
+        self.app.prepare()
+        self.app.sums = self.sums()
+        self.app.preflight_hook()
+        self.app.table = self.app.target
+        self.app.existing = validate(self.app.table)
+        self.app.esp = lambda: nullcontext(self.esp)
+        put = tablet.put
+        payloads = {'table.txt', 'gpt.bin', *('android/' + name + '.img' for name in self.images)}
+
+        def interrupt(root, rel, source):
+            put(root, rel, source)
+            if rel == tablet.BACKUP + '/' + name:
+                raise CutPower
+
+        def corrupt(root, rel, source):
+            put(root, rel, source)
+            if rel == tablet.BACKUP + '/' + name:
+                (root / rel).write_bytes(b'corrupt')
+
+        for name in sorted(payloads):
+            for inject, error in ((interrupt, CutPower), (corrupt, ValueError)):
+                with self.subTest(name=name, fault=inject.__name__), patch.object(tablet, 'put', inject):
+                    self.assertRaises(error, self.app.publish_backup, self.esp)
+                    esp = self.app.read_esp()
+                    self.assertFalse(esp['backup'])
+                    self.assertNotIn('restore-android', self.app.modes(esp))
+                    shutil.rmtree(self.esp / tablet.BACKUP)
+        name = 'backup.json'
+        with patch.object(tablet, 'put', interrupt):
+            self.assertRaises(CutPower, self.app.publish_backup, self.esp)
+        self.assertIn('restore-android', self.app.modes(self.app.read_esp()))
+        self.app.verify_backup(self.esp / tablet.BACKUP)
+
     def test_fresh_stock_commits_before_one_verified_boot_write(self):
         def before_write():
             self.check_esp()

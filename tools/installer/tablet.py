@@ -564,7 +564,8 @@ class TabletInstaller(main.Installer):
             need(self.existing == 'stock' and first, 'Use host tools/install --android-backup with original slot A.')
             total = sum(entry['bytes'] for entry in self.current.values())
             need(total + 560 * MIB < self.target.part(ESP_NAME).size, 'No room for recovery files')
-            self.verify_backup(self.backup(self.current))
+            backup = self.verify_backup(self.backup(self.current))
+            self.backup_record = (backup / 'backup.json').read_bytes()
         android = self.work / 'backup/android'
         if first:
             need(main.digest(android / 'boot_a.img') == self.current['boot_a']['sha256'],
@@ -674,6 +675,20 @@ class TabletInstaller(main.Installer):
         with self.esp(True) as root:
             put(root, STATE, json.dumps(self.state_record(phase), sort_keys=True).encode())
 
+    def publish_backup(self, root):
+        """On the fresh ESP, backup.json alone makes restore available to read_esp()."""
+        backup = self.work / 'backup'
+        record = json.loads(self.backup_record)
+        payloads = {'table.txt': record['table_sha256'], 'gpt.bin': record['gpt_sha256']}
+        for name in main.TRIPLET:
+            payloads[f'android/{name}.img'] = record['android'][name]['sha256']
+        for name in payloads:
+            put(root, f'{BACKUP}/{name}', backup / name)
+        for name, expected in payloads.items():
+            need(main.digest(root / BACKUP / name) == expected, 'ESP backup differs from trusted record')
+        put(root, BACKUP + '/backup.json', self.backup_record)
+        self.verify_backup(root / BACKUP)
+
     def partition(self):
         if self.mode == 'install' and not self.saved:
             self.events.step('partition')
@@ -683,11 +698,7 @@ class TabletInstaller(main.Installer):
             node = self.device(ESP_NAME)
             self.channel.run(f'blockdev --setrw {node} && mkfs.fat -S 4096 -F 32 {node}')
             with self.esp(True) as root:
-                backup = self.work / 'backup'
-                for path in sorted(backup.rglob('*')):
-                    if path.is_file() and 'current' not in path.relative_to(backup).parts:
-                        put(root, BACKUP + '/' + path.relative_to(backup).as_posix(), path)
-                self.verify_backup(root / BACKUP)
+                self.publish_backup(root)
                 put(root, identity.FILE, self.identity_file())
                 put(root, STATE, json.dumps(self.state_record('prepared'), sort_keys=True).encode())
         if self.mode == 'install' and self.saved.get('phase', 'prepared') == 'prepared':
