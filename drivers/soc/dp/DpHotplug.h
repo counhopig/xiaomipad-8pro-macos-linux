@@ -278,7 +278,8 @@ class DpHotplug {
         io.delayUs(kDpEdidAuxRetryDelayUs);
       }
       if (offset + kDpEdidAuxChunk == kEdidBlockBytes) {
-        if (!edid_detail::edidHeaderOk(bytes) || !edid_detail::edidChecksumOk(bytes) || bytes[126] >= kEdidMaxBlocks)
+        if (!edid_detail::edidHeaderOk(bytes) || !edid_detail::edidChecksumOk(bytes) ||
+            !edid_detail::edidVersionOk(bytes) || bytes[126] >= kEdidMaxBlocks)
           return DpHotplugStatus::BadEdid;
         length = (size_t(bytes[126]) + 1) * kEdidBlockBytes;
       }

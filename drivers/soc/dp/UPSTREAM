@@ -16,3 +16,6 @@ Runtime and live register model (BSD-2-Clause-Patent):
   Sm8750Dp.json, tests/DpHandoffModel.h and tests/dp_d6_handoff_host.cpp.
   Adapted to piano's conservative transfer-unit admission, hotplug and
   UCSI models, shared RPMh ABI and keyless build. No WCD switch in use.
+
+EDID parsing and tests (BSD-2-Clause-Patent):
+  yzddmr6/onepluspad-2pro-macos 71ff7eb683bc84ba22bde5e2fa61e2a470dd2a4c
