@@ -129,6 +129,13 @@ constexpr uint16_t kStreamRoot = 0x1400, kStreamEndpoint = 0x1401;
 // address given at +0x820 ends in it, never on the bus; the data is the vector, whose bit latches in the status (write-one-to-
 // clear) and holds the line up while it is enabled and not masked. Vectors 0-31 are the DT's "msi0" line, GIC SPI 141.
 constexpr uint32_t kDbiMsiAddrLo = 0x820, kDbiMsiAddrHi = 0x824, kDbiMsiEnable = 0x828, kDbiMsiMask = 0x82c, kDbiMsiStatus = 0x830;
+// Piano live pcie@1c00000: global and msi0 are separate level-high SPIs.
+// PARF layout: yzddmr6/onepluspad-2pro-macos #1163, 19c41927c3ac503dacbd217dce0eb8f03e6cb3bd.
+constexpr uint32_t kGlobalSpi = 140, kParfIntAllLinkDown = 1u << 1;
+constexpr uint32_t kParfOutboundBlocker = 1u << 26;
+constexpr uint32_t kParfBlockWrBase = 0x360, kParfBlockRdBase = 0x370, kParfEcamBase = 0x380;
+constexpr uint32_t kParfLtssmSwClearFlush = 1u << 10, kParfLtssmFlushMode = 1u << 11;
+constexpr uint32_t kParfStatusFlushCompleted = 1u << 8;
 constexpr uint32_t kMsiSpi = 141;
 // The wrapper's gate in front of the eight lines: these bits of PARF_INT_ALL_MASK let them through (pcie-qcom.c
 // PARF_INT_MSI_DEV_0_7; the register is non-sticky, so it is written after each reset of the controller).

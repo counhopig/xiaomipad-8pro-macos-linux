@@ -202,6 +202,7 @@ struct MhiIo {
   void *ctx = nullptr;
   uint32_t (*read)(void *ctx, uint32_t reg) = nullptr;
   void (*write)(void *ctx, uint32_t reg, uint32_t value) = nullptr;   // completes with a barrier
+  void (*linkLost)(void *ctx) = nullptr;
 };
 
 struct MhiBoot {
@@ -642,7 +643,7 @@ inline void mhiSetState(const MhiIo &io, uint32_t state)
 struct MhiHealth {
   uint32_t status = 0, ee = 0, state = 0;
   bool sysErr = false, rddm = false, gone = false;
-  bool dead() const { return sysErr || rddm; }
+  bool dead() const { return gone || sysErr || rddm; }
 };
 inline MhiHealth mhiHealth(const MhiIo &io, uint32_t bhiOff)
 {
@@ -650,6 +651,7 @@ inline MhiHealth mhiHealth(const MhiIo &io, uint32_t bhiOff)
   h.status = io.read(io.ctx, kMhiStatus);
   if (h.status == 0xffffffffu) {
     h.gone = true;
+    if (io.linkLost) io.linkLost(io.ctx);
     return h;
   }
   h.state = (h.status >> kMhiStateShift) & 0xffu;

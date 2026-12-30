@@ -8,6 +8,66 @@
 
 namespace sm8750wifi {
 
+// Serialized with each endpoint transaction. A late interrupt after close must not
+// even read PARF. Arm also checks for a loss between training and GIC attachment.
+struct LinkDownIrq {
+  bool open = false;
+  uint32_t lost = 0, count = 0;
+  uint32_t losses() const { return __atomic_load_n(&count, __ATOMIC_RELAXED); }
+  bool down() const { return __atomic_load_n(&lost, __ATOMIC_ACQUIRE) != 0; }
+  void reset() { __atomic_store_n(&lost, 0u, __ATOMIC_RELEASE); }
+
+  template <class Load>
+  uint32_t readBar(Load load) const { return down() ? ~0u : load(); }
+  template <class Store>
+  void writeBar(Store store) const { if (!down()) store(); }
+
+  template <class Parf>
+  void close(const Parf &io)
+  {
+    if (!open) return;
+    open = false;
+    io.write(kParfIntAllMask, io.read(kParfIntAllMask) & ~kParfIntAllLinkDown);
+    (void)io.read(kParfIntAllMask);
+  }
+  template <class Parf>
+  bool latch(const Parf &io)
+  {
+    if (down()) return false;
+    __atomic_store_n(&lost, 1u, __ATOMIC_RELEASE);
+    io.write(kParfSysCtrl, io.read(kParfSysCtrl) | kParfOutboundBlocker);
+    (void)io.read(kParfSysCtrl);
+    __atomic_add_fetch(&count, 1u, __ATOMIC_RELAXED);
+    io.write(kParfIntAllClear, kParfIntAllLinkDown);
+    close(io);
+    return true;
+  }
+  template <class Parf>
+  bool take(const Parf &io)
+  {
+    return open && (io.read(kParfIntAllStatus) & kParfIntAllLinkDown) && latch(io);
+  }
+  template <class Parf>
+  bool arm(const Parf &io)
+  {
+    if (down()) return false;
+    open = true;
+    io.write(kParfIntAllMask, io.read(kParfIntAllMask) | kParfIntMsiLines | kParfIntAllLinkDown);
+    (void)io.read(kParfIntAllMask);
+    return !take(io);
+  }
+};
+
+// Zero parks the radio until wake. Idle loss starts the delay at detection.
+inline uint32_t scheduleRestart(uint64_t at, unsigned run, unsigned cap, bool &untilWake, uint64_t &until)
+{
+  static const uint32_t kRestartBackoffMs[] = {1000, 5000, 15000, 30000, 60000, 120000};
+  untilWake = run >= cap;
+  const uint32_t delay = untilWake ? 0 : kRestartBackoffMs[run < 6 ? run : 5];
+  until = at + delay;
+  return delay;
+}
+
 // The RC enable bits are a prerequisite, not evidence of the endpoint's width.
 // Reuse the legacy programmer for both layouts. Change only its final enable
 // write, with base data zero (aligned for 16). Never settle on 2/4/8 vectors.

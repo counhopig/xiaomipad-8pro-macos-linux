@@ -1105,7 +1105,7 @@ static void testChipPowerOn()
     ChipReset rd;
     chipPowerOnReset(d.io(), [&](unsigned ms) { d.sleptMs += ms; }, 0x100, rd);
     CHECK(rd.ltssmWrites == kChipLtssmTries && rd.ltssm == 0xffffffffu && rd.linkLost);
-    CHECK(d.sleptMs == kChipLtssmTries * kChipLtssmSettleMs + kChipLtssmSettleMs + 5 * kChipSocResetMs);
+    CHECK(d.sleptMs == kChipLtssmTries * kChipLtssmSettleMs + kChipLtssmSettleMs + 4 * kChipSocResetMs);
   }
   {   // an LTSSM word already right is not written
     Chip e;

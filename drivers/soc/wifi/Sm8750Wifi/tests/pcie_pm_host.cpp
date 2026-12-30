@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host tests for Sm8750Wifi's read-only PCIe PM probe and controller-local transition-counter sampler (WifiBringup.h).
 #include "WifiBringup.h"
+#include "WifiIrq.h"
 #include <cstdio>
 #include <map>
 #include <vector>
@@ -24,6 +25,7 @@ struct Access {
 };
 
 struct RegModel {
+  unsigned elapsed = 0;
   std::map<uint64_t, uint32_t> regs;
   std::vector<Access> reads, writes;
 
@@ -362,10 +364,151 @@ void testPostResetWidth()
   CHECK(!postResetLink(model.hw(), 0x40).status);
 }
 
+void testLinkLoss()
+{
+  static_assert(kGlobalSpi == 140 && kMsiSpi == 141);
+  RegModel m;
+  struct Parf {
+    RegModel &m;
+    uint32_t read(uint32_t off) const { return m.read(kWinParf, off); }
+    void write(uint32_t off, uint32_t v) const { m.write(kWinParf, off, v, ""); }
+  } io{m};
+  io.write(0, (1u << 26) | 16);
+  io.write(0x22c, 8);
+  pcieInitOutboundBlocker(m.hw());
+  CHECK(io.read(0) == 16);
+  CHECK(io.read(0x380) == 0x40000000 && io.read(0x384) == 0);
+  for (uint32_t off = 0x360; off < 0x380; off += 4) {
+    CHECK(m.regs.count(RegModel::key(kWinParf, off)) == 1);
+    CHECK(io.read(off) == ((off & 8) ? ~0u : 0u));
+  }
+  CHECK(io.read(0x228) == 2);
+  LinkDownIrq irq;
+  unsigned loads = 0, stores = 0;
+  auto load = [&] { return ++loads; };
+  auto store = [&] { ++stores; };
+  CHECK(irq.arm(io));
+  CHECK(irq.readBar(load) == 1);
+  irq.writeBar(store);
+  CHECK(io.read(0x22c) == (kParfIntMsiLines | 10));
+  io.write(0x224, 8);
+  CHECK(!irq.take(io) && !irq.down());
+  io.write(0x224, 10);
+  CHECK(irq.take(io) && irq.down() && irq.losses() == 1);
+  CHECK(irq.readBar(load) == ~0u);
+  irq.writeBar(store);
+  CHECK(loads == 1 && stores == 1);
+  CHECK(io.read(0) == ((1u << 26) | 16));
+  CHECK(io.read(0x228) == 2 && io.read(0x22c) == (kParfIntMsiLines | 8));
+  for (auto a : m.reads) CHECK(a.win == kWinParf);
+  for (auto a : m.writes) CHECK(a.win == kWinParf);
+  m.reads.clear();
+  m.writes.clear();
+  irq.close(io);
+  CHECK(!irq.take(io) && !irq.arm(io));
+  CHECK(m.reads.empty() && m.writes.empty());
+  irq.reset();
+  CHECK(!irq.arm(io) && irq.down());  // pending loss before the first BAR access
+  irq.reset();
+  io.write(0x224, 0);
+  pcieInitOutboundBlocker(m.hw());
+  CHECK(irq.arm(io) && !irq.down() && io.read(0) == 16 && irq.losses() == 2);
+  CHECK(irq.readBar(load) == 2);
+  irq.writeBar(store);
+  CHECK(stores == 2);
+  irq.close(io);
+  CHECK(!irq.open && io.read(0x22c) == (kParfIntMsiLines | 8));
+}
+
+struct SoftwareLoss {
+  LinkDownIrq irq;
+  unsigned resets = 0, reads = 0, writes = 0, kicks = 0;
+  mutable uint32_t ctrl = 0;
+  bool detected = false;
+  uint32_t read(uint32_t off) const { return off == kParfSysCtrl ? ctrl : 0; }
+  void write(uint32_t off, uint32_t value) const { if (off == kParfSysCtrl) ctrl = value; }
+  static uint32_t load(void *ctx, uint32_t off)
+  {
+    auto &m = *static_cast<SoftwareLoss *>(ctx);
+    return m.irq.readBar([&] {
+      if (m.detected) ++m.reads;
+      if (off == kMhiStatus || (off == kChipSocGlobalReset && ++m.resets == 4)) m.detected = true;
+      return m.detected ? ~0u : 0u;
+    });
+  }
+  static void store(void *ctx, uint32_t, uint32_t)
+  {
+    auto &m = *static_cast<SoftwareLoss *>(ctx);
+    m.irq.writeBar([&] { if (m.detected) ++m.writes; });
+  }
+  static void lost(void *ctx)
+  {
+    auto &m = *static_cast<SoftwareLoss *>(ctx);
+    if (m.irq.latch(m)) ++m.kicks;
+  }
+};
+
+void testSoftwareLoss()
+{
+  SoftwareLoss p, m;
+  CHECK(p.irq.arm(p) && m.irq.arm(m));
+  ChipReset r;
+  chipSwReset({&p, p.load, p.store, p.lost}, [](unsigned) {}, r);
+  CHECK(r.linkLost && p.irq.down() && !p.reads && !p.writes);
+  const MhiHealth h = mhiHealth({&m, m.load, m.store, m.lost}, 0x100);
+  CHECK(h.gone && h.dead() && m.irq.down());
+  for (unsigned i = 0; i < 5; ++i) m.load(&m, 0x100 + i * 4);
+  CHECK(!m.reads && !m.writes);
+  for (auto *s : {&p, &m}) {
+    CHECK(s->ctrl & kParfOutboundBlocker);
+    CHECK(s->kicks == 1 && s->irq.losses() == 1);
+    s->lost(s);
+    CHECK(s->kicks == 1 && s->irq.losses() == 1);
+  }
+}
+
+void testIdleLoss()
+{
+  const uint64_t loss = 3600000; // idle for an hour before the fault
+  bool untilWake = true;
+  uint64_t until = 0;
+  auto ready = [&](uint64_t now) { return !untilWake && now >= until; };
+  CHECK(!ready(loss));
+  CHECK(scheduleRestart(loss, 0, 2, untilWake, until) == 1000);
+  CHECK(!ready(loss + 999) && ready(loss + 1000));
+  CHECK(scheduleRestart(loss, 1, 2, untilWake, until) == 5000);
+  CHECK(!ready(loss + 4999) && ready(loss + 5000));
+  CHECK(!scheduleRestart(loss, 2, 2, untilWake, until) && !ready(UINT64_MAX));
+  CHECK(!scheduleRestart(loss, 0, 0, untilWake, until) && !ready(UINT64_MAX));
+  CHECK(scheduleRestart(loss, 8, 9, untilWake, until) == 120000);
+}
+
+void testFlush()
+{
+  RegModel m;
+  Hw hw = m.hw();
+  hw.udelay = [](void *ctx, unsigned us) { static_cast<RegModel *>(ctx)->elapsed += us; };
+  CHECK(pcieFlushClear(hw) && m.writes.empty());
+  m.set(kWinParf, 0x1b0, 0x900);
+  CHECK(!pcieFlushClear(hw) && m.elapsed == 100 && m.writes.empty());
+  m.set(kWinParf, 0x230, 0x100);
+  CHECK(!pcieFlushClear(hw) && m.elapsed == 200);
+  CHECK(m.read(kWinParf, 0x1b0) == 0xd00);
+  m.set(kWinParf, 0x1b0, 0x900);
+  hw.udelay = [](void *ctx, unsigned) { static_cast<RegModel *>(ctx)->set(kWinParf, 0x1b0, 0x100); };
+  CHECK(pcieFlushClear(hw));
+  for (auto a : m.reads) CHECK(a.win == kWinParf);
+  for (auto a : m.writes) CHECK(a.win == kWinParf);
+}
+
 }  // namespace
 
 int main()
 {
+  testLinkLoss();
+  testSoftwareLoss();
+  testIdleLoss();
+  testFlush();
   testPostResetWidth();
   testProbeAndLiveSample();
   testInvalidPcieHeaders();

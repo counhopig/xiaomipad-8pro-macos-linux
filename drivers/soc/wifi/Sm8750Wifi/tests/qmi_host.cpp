@@ -2008,7 +2008,7 @@ static void testAfterMission()
   CHECK(mhiHealth(l.io(), bhi).rddm && mhiHealth(l.io(), bhi).dead());
   l.regs[kMhiStatus] = 0xffffffffu;
   h = mhiHealth(l.io(), bhi);
-  CHECK(h.gone && !h.dead());
+  CHECK(h.gone && h.dead() && !h.sysErr && !h.rddm);
 }
 
 // ========================================================================================================== the crash dump

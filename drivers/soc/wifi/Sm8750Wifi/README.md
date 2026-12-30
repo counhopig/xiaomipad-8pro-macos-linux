@@ -7,6 +7,10 @@ the copy engine / host transport / passive scan, association (STA), and the full
 root-port MSI (GIC SPI 141), band and DFS selection, AWDL A-MSDU and native
 802.1X Enterprise (`org.piano.driver.Sm8750Wifi.8021x`). Each level includes the ones below it and nothing runs without `sm8750-wifi`.
 
+PCIe0's separate global IRQ (GIC SPI 140) protects BAR0 from level 4 onward. A link loss enables the PARF
+outbound blocker, stops BAR0 and endpoint configuration accesses and wakes the ladder for a cold restart.
+The cached PCIe report includes the cumulative `link_down` count. Link-loss recovery has host-model coverage only.
+
 - `sm8750-wifi=1`: GCC (the PCIe0 and PHY power domains, resets, branch clocks and votes), TCSR, TLMM (WLAN_EN, SW_CTRL, PERST#,
   CLKREQ#, WAKE#), the controller (PARF, DBI, iATU) and the PHY (PCS) only when powered and clocked, the SMMU entries of streams
   0x1400/0x1401, the supplies' RPMh resources in the AOP command database. Every MMIO access is a load.

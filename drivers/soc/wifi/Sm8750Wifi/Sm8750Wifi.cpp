@@ -1031,12 +1031,33 @@ unsigned gWrites, gBadAccess;
 const char *gSeen[64];
 unsigned gSeenCount, gSeenRepeats[64];
 
+IOSimpleLock *gMsiLock;
+LinkDownIrq gLinkIrq;
+bool linkDown() { return gLinkIrq.down(); }
+
+// Hold through the actual load/store so SPI 140 cannot latch a loss between
+// the check and the access. Level 3 configuration precedes IRQ allocation.
+struct EndpointLock {
+  IOSimpleLock *lock;
+  IOInterruptState was;
+  explicit EndpointLock(bool endpoint = true) : lock(endpoint ? gMsiLock : nullptr)
+  {
+    if (lock) was = IOSimpleLockLockDisableInterrupt(lock);
+  }
+  ~EndpointLock()
+  {
+    if (lock) IOSimpleLockUnlockEnableInterrupt(lock, was);
+  }
+};
+
 uint32_t hwRead(void *, unsigned win, uint32_t off)
 {
   if (win >= kWinCount || !gWin[win].va || (off & 3) || off + 4 > gWin[win].bytes) {
     ++gBadAccess;
     return 0xffffffffu;
   }
+  EndpointLock guard(win == kWinCfg);
+  if (win == kWinCfg && linkDown()) return ~0u;
   return rd32(gWin[win].va + off);
 }
 
@@ -1047,8 +1068,12 @@ void hwWrite(void *, unsigned win, uint32_t off, uint32_t value, const char *wha
     note("refused a write outside the %s window: +%#x = %08x (%s)", win < kWinCount ? gWin[win].name : "?", off, value, what);
     return;
   }
-  wr32(gWin[win].va + off, value);
-  dsb();
+  {
+    EndpointLock guard(win == kWinCfg);
+    if (win == kWinCfg && linkDown()) return;
+    wr32(gWin[win].va + off, value);
+    dsb();
+  }
   ++gWrites;
   for (unsigned i = 0; i < gSeenCount; ++i)
     if (gSeen[i] == what) {
@@ -1325,6 +1350,7 @@ PcieSleepState pcieDownNow()
     nocVote(false);
     return {};
   }
+  if (pcieAccessible(gHw) && !pcieFlushClear(gHw)) note("PCIe0 flush timed out before collapse");
   return pciePowerDown(gHw);
 }
 // A level from 3 up gave the chip up: the rails' owner bit goes, then PCIe0 with the PCIe NoC's vote (PCIe0 is Wi-Fi's alone).
@@ -1645,7 +1671,8 @@ uint32_t barRd(void *, uint32_t off)
     ++gBadAccess;
     return 0xffffffffu;
   }
-  return rd32(gBarVa + off);
+  EndpointLock guard;
+  return gLinkIrq.readBar([&] { return rd32(gBarVa + off); });
 }
 void barWr(void *, uint32_t off, uint32_t value)
 {
@@ -1653,11 +1680,15 @@ void barWr(void *, uint32_t off, uint32_t value)
     ++gBadAccess;
     return;
   }
-  dmaWmb();   // order normal-memory DMA descriptors/buffers before any MMIO write (Linux writel __iowmb)
-  wr32(gBarVa + off, value);
-  dsb();
+  EndpointLock guard;
+  gLinkIrq.writeBar([&] {
+    dmaWmb();   // order normal-memory DMA descriptors/buffers before any MMIO write
+    wr32(gBarVa + off, value);
+    dsb();
+  });
 }
-const MhiIo gMhiIo = {nullptr, barRd, barWr};
+void softwareLinkLost(void *);
+const MhiIo gMhiIo = {nullptr, barRd, barWr, softwareLinkLost};
 
 // The chip's own registers above 0x80000 through its remap window; level 4 reads only the SoC version, for the log, and level 6
 // reaches the copy engine's rings the same way. One thread owns the window (the interrupt handler never touches the chip), so
@@ -1681,7 +1712,7 @@ void chipWrite(uint32_t address, uint32_t value)
 }
 uint32_t chipIoRead(void *, uint32_t address) { return chipRead(address); }
 void chipIoWrite(void *, uint32_t address, uint32_t value) { chipWrite(address, value); }
-const ChipIo gChipIo = {nullptr, chipIoRead, chipIoWrite};
+const ChipIo gChipIo = {nullptr, chipIoRead, chipIoWrite, softwareLinkLost};
 
 // ---- level 4's diagnostics (P16, 2026-11-12: the boot loader never took the image, BHI status ffffffff, error ef0e0003) ----
 // The MHI register block as the chip has it, eight words a line: the core registers, BHI (the serial number at +0x40 masked: it is
@@ -1772,10 +1803,49 @@ constexpr uint32_t kMsiPageFill = 0xa5a5a5a5u;
 volatile uint32_t *gMsiPage;
 uint64_t gMsiAddress;
 MsiSetup gMsi;
-IOSimpleLock *gMsiLock;
 MsiReceiver gMsiReceiver;   // under gMsiLock
 sm8750irq::SpiLine gMsiLine;
 sm8750irq::Waiter gWork;    // the one word the ladder's thread sleeps on
+
+sm8750irq::SpiLine gGlobalLine;
+struct ParfIo {
+  uint32_t read(uint32_t off) const { return rd32(gWin[kWinParf].va + off); }
+  void write(uint32_t off, uint32_t value) const
+  {
+    wr32(gWin[kWinParf].va + off, value);
+    dsb();
+  }
+};
+
+void softwareLinkLost(void *)
+{
+  {
+    EndpointLock guard;
+    if (!gLinkIrq.latch(ParfIo())) return;
+  }
+  gWork.kick();
+}
+
+void globalInterrupt(void *)
+{
+  IOSimpleLockLock(gMsiLock);
+  const bool lost = gLinkIrq.take(ParfIo());
+  const bool stray = !lost && gLinkIrq.open;
+  IOSimpleLockUnlock(gMsiLock);
+  if (lost || (stray && gGlobalLine.stray())) gWork.kick();
+}
+
+bool globalOpen()
+{
+  if (!gMsiLock) gMsiLock = IOSimpleLockAlloc();
+  if (!gMsiLock) return false;
+  if (gGlobalLine.up)
+    gGlobalLine.enable();
+  else if (gGlobalLine.attach(sm8750irq::intid(kGlobalSpi), false, globalInterrupt, nullptr) != kIOReturnSuccess)
+    return false;
+  EndpointLock guard;
+  return gGlobalLine.live() && gLinkIrq.arm(ParfIo());
+}
 
 struct DbiIo {
   uint32_t read(uint32_t off) const { return rd32(gWin[kWinDbi].va + off); }
@@ -1808,7 +1878,7 @@ void withMsiReceiver(Do act)
 void irqReport(const char *when)
 {
   const DbiIo dbi;
-  const bool open = gMsiReceiver.open;
+  const bool open = !linkDown() && gMsiReceiver.open;
   note("interrupts %s: %llu taken (MHI %llu, copy engine %llu, data path %llu); SPI %u %s, %llu delivered, %llu stray; receiver "
        "status %08x mask %08x enable %08x; the MSIs' page %s", when, (unsigned long long)gMsiReceiver.takenCount(),
        (unsigned long long)gMsiReceiver.takenMhiCount(), (unsigned long long)gMsiReceiver.takenCeCount(),
@@ -1824,14 +1894,11 @@ bool irqOpen(const LinkState &link, PostResetLink postReset)
 {
   uint64_t bus = 0;
   uint8_t *page = arenaAlloc(gArena, 4096, &bus);
-  if (!gMsiLock) gMsiLock = IOSimpleLockAlloc();
-  if (!page || !gMsiLock) return false;
+  if (!page || linkDown()) return false;
   gMsiPage = reinterpret_cast<volatile uint32_t *>(page);
   *gMsiPage = kMsiPageFill;
   dsb();
   gMsiAddress = bus;
-  hwWrite(nullptr, kWinParf, kParfIntAllMask, hwRead(nullptr, kWinParf, kParfIntAllMask) | kParfIntMsiLines,
-          "PARF: the MSI lines let through");
   uint32_t receive = 0;
   withMsiReceiver([&](MsiReceiver &r) { receive = r.start(DbiIo(), bus); });
   if (gMsiLine.up) {
@@ -1855,8 +1922,12 @@ bool irqOpen(const LinkState &link, PostResetLink postReset)
 void irqClose()
 {
   if (!gMsiLock) return;
-  gMsiLine.disable();
-  withMsiReceiver([](MsiReceiver &r) { r.stop(DbiIo()); });
+  if (gMsiLine.up) gMsiLine.disable();
+  if (gGlobalLine.up) gGlobalLine.disable();
+  EndpointLock guard;
+  gLinkIrq.take(ParfIo());
+  gLinkIrq.close(ParfIo());
+  gMsiReceiver.stop(DbiIo());
 }
 
 // ---- the ladder's thread's sleep ----
@@ -1884,6 +1955,7 @@ struct WorkPort {
 template <class Entries>
 __attribute__((noinline)) void workSleep(uint32_t seen, uint32_t ms, Entries entries)
 {
+  if (linkDown() || gGlobalLine.tripped) return;
   const Slept slept = sleepForWork(gSleepWatch, WorkPort<Entries>{seen, entries}, ms);
   if (slept == Slept::no) return;
   gWakeStats.count(slept == Slept::interrupt ? sm8750irq::Woke::irq : slept == Slept::kick ? sm8750irq::Woke::kick : sm8750irq::Woke::timeout);
@@ -2025,7 +2097,7 @@ ChipQuiesce gQuiesce;
 void chipQuiesce()
 {
   renew(gQuiesce);
-  if (!gLinkState || !gBarVa || !gWin[kWinDbi].va || !gWin[kWinGcc].va || !pcieAccessible(gHw) ||
+  if (linkDown() || !gLinkState || !gBarVa || !gWin[kWinDbi].va || !gWin[kWinGcc].va || !pcieAccessible(gHw) ||
       !(hwRead(nullptr, kWinDbi, kPortDebug1) & kPortDebug1LinkUp))
     return;
   if (gMsi.enabled && gMsi.cap) {
@@ -2041,10 +2113,11 @@ void chipQuiesce()
 template <class EndpointOff>
 PcieSuspend pcieSuspendNow(PowerState &power, const Options &opt, EndpointOff endpointOff)
 {
-  irqClose();
+  if (gMsiLine.up) gMsiLine.disable();
   chipQuiesce();
+  irqClose();
   PcieSuspend s;
-  if (gWin[kWinGcc].va && gWin[kWinTcsr].va && gWin[kWinParf].va && gWin[kWinDbi].va) {
+  if (!linkDown() && gWin[kWinGcc].va && gWin[kWinTcsr].va && gWin[kWinParf].va && gWin[kWinDbi].va) {
     s = pcieSuspend(gHw, power, opt, endpointOff);
   } else {
     safeOff(gHw, power, opt);
@@ -2099,6 +2172,7 @@ bool rddmTouched()
 // chip's DMA went. Once per boot; bounded by kRddmEnterMs + kRddmWaitMs.
 void crashReport(const char *when)
 {
+  if (linkDown()) return;
   if (gCrashReported) return;
   gCrashReported = true;
   // The firmware is dead: nothing waits on this host any more, and the crash's own lines must never be the ones a full buffer
@@ -2106,6 +2180,7 @@ void crashReport(const char *when)
   deferFlush();
   const MhiBoot &b = gBoot;
   MhiHealth h = mhiHealth(gMhiIo, b.bhi);
+  if (h.gone) return;
   note("crash: %s: MHISTATUS %08x (state %#x%s), EE %s, BHI error code %08x, debug %08x %08x %08x, receive status %08x", when,
        h.status, h.state, h.sysErr ? ", SYSERR" : "", mhiEeName(h.ee), barRd(nullptr, b.bhi + kBhiErrCode),
        barRd(nullptr, b.bhi + kBhiErrDbg1), barRd(nullptr, b.bhi + kBhiErrDbg2), barRd(nullptr, b.bhi + kBhiErrDbg3),
@@ -2252,6 +2327,11 @@ int level4(const LinkState &link, PowerState &power, const Options &opt)
     note("level 4: BAR0 (%#llx + %u) could not be mapped", (unsigned long long)link.barAddress, link.barBytes);
     return -14;
   }
+  if (!globalOpen()) {
+    note("level 4: SPI %u unavailable or PCIe0 link lost", kGlobalSpi);
+    safeOff(gHw, power, opt);
+    return -14;
+  }
   note("level 4: BAR0 mapped (%#llx + %#x); MHIREGLEN %08x, BHIOFF %08x, BHIEOFF %08x, MHISTATUS %08x",
        (unsigned long long)link.barAddress, gBarBytes, barRd(nullptr, kMhiRegLen), barRd(nullptr, kMhiBhiOff),
        barRd(nullptr, kMhiBhieOff), barRd(nullptr, kMhiStatus));
@@ -2301,7 +2381,7 @@ int level4(const LinkState &link, PowerState &power, const Options &opt)
   }
   rddmSetup(boot);
   if (!irqOpen(link, postReset)) {
-    note("level 4: no memory for the interrupt");
+    note("level 4: MSI setup failed");
     safeOff(gHw, power, opt);
     return -12;
   }
@@ -2343,6 +2423,7 @@ int level4(const LinkState &link, PowerState &power, const Options &opt)
   unsigned snapLines = 1;
   noteSnap("after the doorbell", 0, seen);
   while (phase != kMhiDone && phase != kMhiFailed) {
+    if (linkDown() || gGlobalLine.tripped) break;
     if (phase == kMhiNeedContexts) {
       dsb();
       mhiContextsProgram(contexts, gMhiIo, boot.reglen);
@@ -2382,7 +2463,7 @@ int level4(const LinkState &link, PowerState &power, const Options &opt)
        "error code %08x (%s)",
        phase == kMhiDone ? "mission mode" : "stopped", (unsigned long long)(nowMs() - started), steps, contexts.writes,
        contexts.acks, mhiEeName(mhiEeRead(boot)), boot.state, boot.lastStatus, boot.errcode, mhiFailName(boot.error));
-  if (phase != kMhiDone) {
+  if (phase != kMhiDone || linkDown() || gGlobalLine.tripped) {
     note("level 4: failed in phase %s: BHI error code %08x, debug %08x %08x %08x; BHI status %08x before the clear, %08x after "
          "(%s); %u register change line(s)",
          mhiPhaseName(boot.failedPhase), boot.errcode, boot.errdbg[0], boot.errdbg[1], boot.errdbg[2], boot.statusBefore,
@@ -2567,6 +2648,10 @@ unsigned gM0Events, gM1Answers;
 unsigned pump(bool &stop)
 {
   bool fatal = false;
+  if (linkDown() || gGlobalLine.tripped) {
+    stop = gChipDead = true;
+    return 0;
+  }
   const unsigned seen = ipcrPoll(gIpcr, gContexts, gMhiIo, [&](uint32_t kind, uint32_t, uint32_t code, uint32_t length,
                                                                uint8_t *va) {
     switch (kind) {
@@ -2605,7 +2690,7 @@ unsigned pump(bool &stop)
   // A flow-control answer the link refused when it was due goes out now (the firmware sends nothing more to our port without it).
   qcom_qrtr_poll(&gRouter);
   const MhiHealth h = mhiHealth(gMhiIo, gBoot.bhi);
-  if (h.dead()) fatal = true;
+  if (linkDown() || h.dead()) fatal = true;
   if (fatal) gChipDead = true;
   stop = fatal;
   return seen;
@@ -3877,8 +3962,8 @@ void cachePcieIrq(PostResetLink postReset, unsigned vectors)
   IOLockUnlock(gPciePmLock);
 }
 
-// Reserve 64 bytes for MSI and post-reset diagnostics beyond the Level 3 caps and full-width counters.
-constexpr size_t kPciePmBufBytes = 576;
+// Reserve 96 bytes for MSI, link losses and post-reset diagnostics beyond the Level 3 caps and full-width counters.
+constexpr size_t kPciePmBufBytes = 608;
 
 int formatPciePmEnd(char *line, size_t cap, const char *name, const PciePmEnd &e)
 {
@@ -3924,7 +4009,8 @@ int formatPciePm(char *line, size_t cap, const PciePmState &c, const PciePmCount
           : snprintf(line + n, cap - size_t(n), " delta=na");
   if (m < 0 || size_t(n + m) >= cap) return m < 0 ? m : n + m;
   n += m;
-  m = snprintf(line + n, cap - size_t(n), " msi=%u(multi=%u)", c.msiVectors, unsigned(c.msiVectors > 1));
+  m = snprintf(line + n, cap - size_t(n), " msi=%u(multi=%u) link_down=%u", c.msiVectors,
+               unsigned(c.msiVectors > 1), gLinkIrq.losses());
   if (m < 0 || size_t(n + m) >= cap || !c.postReset.status) return m < 0 ? m : n + m;
   n += m;
   m = snprintf(line + n, cap - size_t(n), " post_rst=gen%ux%u", c.postReset.gen(), c.postReset.width());
@@ -7427,6 +7513,7 @@ __attribute__((noinline)) void ladderReset()
   renew(gIpcr);
   gIpcrPlanned = false;
   renew(gBoot);
+  gLinkIrq.reset();   // previous pass powered off, both IRQ lines drained
   gLinkState = nullptr;
   renew(gRddm);
   gRddmArmed = false;
@@ -8809,7 +8896,6 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
 // reset. False: the ladder ends (a shutdown, or the radio stopped until the next boot).
 bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &opt)
 {
-  static const uint32_t kRestartBackoffMs[] = {1000, 5000, 15000, 30000, 60000, 120000};
   enum Next { kNextSleep, kNextFailure, kNextIdle };
   const PassEnd &e = gPass;
   const uint64_t ended = nowMs();
@@ -8822,6 +8908,9 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
   if (__atomic_load_n(&gStopRequested, __ATOMIC_SEQ_CST)) {
     next = kNextSleep;
     why = "a system sleep";
+  } else if (linkDown()) {
+    next = kNextFailure;
+    why = "PCIe0 link down";
   } else if (gChipDead) {
     next = kNextFailure;
     why = "the firmware died";
@@ -8834,30 +8923,25 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
     next = kNextFailure;
     why = e.level == 7 ? "level 7 failed (the link to the firmware stopped)" : "a level failed";
   }
-  bool capped = false;
-  uint32_t waitMs = 0;
-  if (next == kNextFailure) {
-    if (gRestartRun >= gArgs.restartCap) {
-      capped = true;
+  bool untilWake = true;
+  uint64_t until = 0;
+  auto failure = [&](uint64_t at) {
+    const uint32_t waitMs = scheduleRestart(at, gRestartRun, gArgs.restartCap, untilWake, until);
+    chipDown(power, opt);
+    if (untilWake)
       note("restart: %u restart(s) in a row did not bring Wi-Fi back: the radio stays down until the next wake from a system "
            "sleep (sm8750-wifi-restarts=%u)",
            gRestartRun, gArgs.restartCap);
-    } else {
-      waitMs = kRestartBackoffMs[gRestartRun < 6 ? gRestartRun : 5];
-    }
-    // after a failure the chip may still be on (level 7's link stopped): it is powered down now in any case
-    chipDown(power, opt);
-  }
+    else
+      note("restart: pass %u ended at level %d (%s): the radio is powered down and the ladder runs again from level 2 in %u ms "
+           "(restart %u, %u in a row of at most %u)",
+           pass, e.level, why, waitMs, gRestarts + 1, gRestartRun + 1, gArgs.restartCap);
+  };
+  if (next == kNextFailure) failure(ended);
   bool chipOn = gChipHeld;   // after a normal end the chip is on (the firmware idle); a sleep parks it below
-  if (next == kNextFailure && !capped)
-    note("restart: pass %u ended at level %d (%s): the radio is powered down and the ladder runs again from level 2 in %u ms "
-         "(restart %u, %u in a row of at most %u)",
-         pass, e.level, why, waitMs, gRestarts + 1, gRestartRun + 1, gArgs.restartCap);
-  else if (next == kNextIdle)
+  if (next == kNextIdle)
     note("restart: pass %u ended at level %d (%s): the radio stays as it is until a system sleep", pass, e.level, why);
   // The wait. A system sleep parks the radio (powered down) and only its wake ends the wait; a back-off ends by itself.
-  const bool untilWake = next != kNextFailure || capped;
-  const uint64_t until = ended + waitMs;
   bool parked = false, woke = false, userParked = false, userRestart = false;
   for (;;) {
     const uint32_t seen = gWork.now();
@@ -8931,8 +9015,15 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
         break;
       }
     } else {
+      if (chipOn && (linkDown() || gGlobalLine.tripped)) {
+        why = "PCIe0 link down while idle";
+        failure(nowMs());
+        chipOn = false;
+        continue;
+      }
       const auto request = joinRequest();
-      if (request.nativeOwner && request.canStart(nowMs()) && gUserControl.allowed(gUserControl.read())) {
+      if (!linkDown() && !gGlobalLine.tripped && request.nativeOwner && request.canStart(nowMs()) &&
+          gUserControl.allowed(gUserControl.read())) {
         userRestart = true;
         break;
       }

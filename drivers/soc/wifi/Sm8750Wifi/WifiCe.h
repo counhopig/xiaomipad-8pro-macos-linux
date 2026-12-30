@@ -30,6 +30,7 @@ struct ChipIo {
   void *ctx = nullptr;
   uint32_t (*read)(void *ctx, uint32_t address) = nullptr;
   void (*write)(void *ctx, uint32_t address, uint32_t value) = nullptr;
+  void (*linkLost)(void *ctx) = nullptr;
 };
 
 enum CeEvent : uint32_t { kCeNothing = 0, kCeReceived, kCeSent };

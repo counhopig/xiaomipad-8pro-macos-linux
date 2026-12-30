@@ -302,6 +302,34 @@ inline bool gdscWaitOff(const Hw &hw, uint32_t gdsc)
   return false;
 }
 
+// After the block reset and before training, cover the entire 64-bit slave address space.
+// Only a surprise link loss enables the blocker. Clear stale status before LTSSM starts.
+inline void pcieInitOutboundBlocker(const Hw &hw)
+{
+  using namespace detail;
+  clearBits(hw, kWinParf, kParfSysCtrl, kParfOutboundBlocker, "PARF unblock after reset");
+  wr(hw, kWinParf, kParfEcamBase, uint32_t(kDbi), "PARF ECAM base");
+  wr(hw, kWinParf, kParfEcamBase + 4, uint32_t(kDbi >> 32), "PARF ECAM high");
+  const uint32_t bases[] = {kParfBlockWrBase, kParfBlockRdBase};
+  for (uint32_t off : bases) {
+    wr(hw, kWinParf, off, 0, "PARF blocker base");
+    wr(hw, kWinParf, off + 4, 0, "PARF blocker base high");
+    wr(hw, kWinParf, off + 8, ~0u, "PARF blocker limit");
+    wr(hw, kWinParf, off + 12, ~0u, "PARF blocker limit high");
+  }
+  wr(hw, kWinParf, kParfIntAllClear, kParfIntAllLinkDown, "PARF clear stale link loss");
+}
+
+inline bool pcieFlushClear(const Hw &hw)
+{
+  using namespace detail;
+  if (!(rd(hw, kWinParf, kParfLtssm) & kParfLtssmFlushMode)) return true;
+  // #1163: each handshake phase has a 100 us budget, sampled every 10 us.
+  if (!waitSet(hw, kWinParf, kParfStatus, kParfStatusFlushCompleted, 10, 10, nullptr)) return false;
+  setBits(hw, kWinParf, kParfLtssm, kParfLtssmSwClearFlush, "PARF exit flush mode");
+  return waitClear(hw, kWinParf, kParfLtssm, kParfLtssmFlushMode, 10, 10, nullptr);
+}
+
 // Power down the SM8750 PCIe0 root complex and QMP PHY after WLAN_EN=0, PERST#=0, and SN4 withdrawal,
 // following Linux drivers/pci/controller/dwc/pcie-qcom.c (qcom_pcie_deinit_2_7_0) and gcc-sm8750.c.
 // Only this driver's PCIe0 vote bits (kGccVote8/kGccVote0) and collapse bits (kGccCollapse) are modified;
@@ -656,6 +684,7 @@ inline int linkUp(LinkState &l, PowerState &p, const Hw &hw, const Options &opt)
   wr(hw, kWinParf, kParfSlvSpace, 0, "PARF slave address space");
   wr(hw, kWinParf, kParfSlvSpaceHi, 0x80000000u, "PARF slave address space high");
   clearBits(hw, kWinParf, kParfSysCtrl, kParfSysCtrlMstrAxiClkEnable, "PARF system control");
+  pcieInitOutboundBlocker(hw);
   setBits(hw, kWinParf, kParfMhiClockResetCtrl, kParfMhiClockResetCtrlBypass, "PARF MHI clock reset control");
   clearBits(hw, kWinParf, kParfPmCtrl, kParfPmCtrlReqNotEntr, "PARF PM control");
   setBits(hw, kWinParf, kParfAxiMstrWrAddrHalt, kParfAxiMstrWrHaltEnable, "PARF AXI master write halt");

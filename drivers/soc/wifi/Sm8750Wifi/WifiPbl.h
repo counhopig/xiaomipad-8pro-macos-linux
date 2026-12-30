@@ -64,6 +64,10 @@ inline void chipSwReset(const ChipIo &io, Delay delayMs, ChipReset &r)
   delayMs(kChipSocResetMs);
   r.globalAfter = rd(kChipSocGlobalReset);
   r.linkLost = r.globalAfter == 0xffffffffu;
+  if (r.linkLost) {
+    if (io.linkLost) io.linkLost(io.ctx);
+    return;
+  }
   r.mhiStatusBefore = rd(kMhiStatus);
   wr(kMhiCtrl, kMhiCtrlReset);   // clears a SYSERR the global reset may leave
   delayMs(kChipSocResetMs);
@@ -96,7 +100,7 @@ inline void chipPowerOnReset(const ChipIo &io, Delay delayMs, uint32_t bhiOff, C
   wr(kChipQfpromPwrCtrl, r.qfpromBefore & ~kChipQfpromVdd4Blow);
   r.qfprom = rd(kChipQfpromPwrCtrl);
   chipSwReset(io, delayMs, r);
-  r.ee = bhiOff ? rd(bhiOff + kBhiExecEnv) : 0;
+  r.ee = !r.linkLost && bhiOff ? rd(bhiOff + kBhiExecEnv) : 0;
 }
 
 // ------------------------------------------------------------------------------------------------- the endpoint's MSI
