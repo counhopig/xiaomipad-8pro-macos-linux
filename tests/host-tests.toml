@@ -2686,3 +2686,8 @@ cc -std=c11 "${flags[@]}" -c drivers/common/mdt/QcomMdt.c -o "$OUT/mdt.o"
 c++ -std=c++17 "${flags[@]}" -I"$OUT" -I"$power" -Idrivers/common/include tests/kernel/test_adsp_firmware.cpp "$OUT/mdt.o" -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "piano-wifi-update"
+paths = ["tools/piano-wifi-update", "userland/esp-update/", "tests/test_wifi_update.py"]
+run = "python3 tests/test_wifi_update.py"
