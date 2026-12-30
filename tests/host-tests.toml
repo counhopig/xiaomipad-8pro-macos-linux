@@ -2569,3 +2569,8 @@ dtc -q -I dtb -O dts -o /dev/null "$OUT/guest.dtb"
 name = "piano-fingerprint-userland"
 paths = ["userland/fingerprint/"]
 run = "userland/fingerprint/tests/run.sh"
+
+[[test]]
+name = "usb-host-hid-priority"
+paths = ["drivers/soc/usb/host/Sm8750UsbHostStackA2.json", "drivers/soc/usb/host/tests/hid_priority.py"]
+run = "python3 drivers/soc/usb/host/tests/hid_priority.py"
