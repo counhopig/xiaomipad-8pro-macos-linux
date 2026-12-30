@@ -4439,6 +4439,31 @@ int sysctlDatapath(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
+// Detach packets before slots can be reused. Free outside gTxLock: an external cluster can have a free callback.
+struct TxRetired {
+  mbuf_t head = nullptr;
+  void add(mbuf_t packet)
+  {
+    mbuf_setnextpkt(packet, head);
+    head = packet;
+  }
+  void release()
+  {
+    if (head) mbuf_freem_list(head);
+  }
+};
+
+bool clearTxQueue()
+{
+  TxRetired retired;
+  IOLockLock(gTxLock);
+  const bool resume = gTxQueue.stalled;
+  netQueueClear(gTxQueue, [&](mbuf_t packet) { retired.add(packet); });
+  IOLockUnlock(gTxLock);
+  retired.release();
+  return resume;
+}
+
 // Called under gTxLock, after a successful enqueue.
 void wakeTx()
 {
@@ -4449,11 +4474,11 @@ void wakeTx()
 // entries (WifiWmi.h ScanList) and the transmit queue's slots (WifiNet.h NetQueue). In the static data they were most of this
 // kext's, and a native kext's static data has to fit into the gaps the kernel collection's own __DATA leaves, which every
 // native kext shares. A refused allocation is tried again at half the size; the sizes taken are logged.
-template <class T>
-T *allocateHalving(uint32_t want, uint32_t minimum, uint32_t &got)
+template <class T, class Allocate>
+T *allocateHalving(uint32_t want, uint32_t minimum, uint32_t &got, Allocate allocate)
 {
   for (got = want; got >= minimum; got /= 2) {
-    T *items = static_cast<T *>(IOMallocZeroData(sizeof(T) * size_t(got)));
+    T *items = static_cast<T *>(allocate(sizeof(T) * size_t(got)));
     if (!items) continue;
     for (uint32_t i = 0; i < got; ++i) ::new (static_cast<void *>(items + i)) T();
     return items;
@@ -4464,9 +4489,14 @@ T *allocateHalving(uint32_t want, uint32_t minimum, uint32_t &got)
 
 void allocateLists()
 {
-  if (!gLink.scan.entries) gLink.scan.entries = allocateHalving<ScanEntry>(kScanEntriesMax, 1, gLink.scan.capacity);
+  if (!gLink.scan.entries)
+    gLink.scan.entries = allocateHalving<ScanEntry>(kScanEntriesMax, 1, gLink.scan.capacity,
+                                                   [](size_t bytes) { return IOMallocZeroData(bytes); });
   // A ring needs at least two slots (one frame and its empty sentinel).
-  if (!gTxQueue.slot) gTxQueue.slot = allocateHalving<NetFrame>(kNetQueueSlots, 2, gTxQueue.slots);
+  // Unlike scan entries, TX slots now contain kernel pointers.
+  if (!gTxQueue.slot)
+    gTxQueue.slot = allocateHalving<NetFrame>(kNetQueueSlots, 2, gTxQueue.slots,
+                                             [](size_t bytes) { return IOMallocZero(bytes); });
   note("start: the scan list keeps up to %u network(s) (of %u), the transmit queue %u frame(s) (of %u)%s", gLink.scan.capacity,
        kScanEntriesMax, gTxQueue.slots, kNetQueueSlots,
        gLink.scan.capacity < kScanEntriesMax || gTxQueue.slots < kNetQueueSlots ? ": an allocation was refused" : "");
@@ -5032,7 +5062,7 @@ extern "C" int sm8750_wifi_net_send(const uint8_t *frame, uint32_t length)
   });
 }
 
-extern "C" int sm8750_wifi_net_send_mbuf(void *ctx, mbuf_t packet, uint32_t length, int can_retry, uint32_t csum_flags)
+extern "C" int sm8750_wifi_net_enqueue_mbuf(void *ctx, mbuf_t packet, uint32_t length, int can_retry, uint32_t csum_flags)
 {
   if (!ctx || !packet) return EINVAL;
   if (length < 14 || length > SM8750_WIFI_NET_FRAME_MAX) {
@@ -5046,7 +5076,8 @@ extern "C" int sm8750_wifi_net_send_mbuf(void *ctx, mbuf_t packet, uint32_t leng
     return EMSGSIZE;
   }
   return offerFrame(ctx, header, headerBytes, length, can_retry != 0, csum_flags, [&](NetFrame &f) {
-    return mbuf_copydata(packet, 0, length, f.bytes) == 0;
+    f.packet = packet;
+    return true;
   });
 }
 
@@ -6247,11 +6278,7 @@ void level8Follow(uint64_t now)
       }
       dpTxStop(gDp);
       gL8.txUp = false;
-      IOLockLock(gTxLock);
-      const bool resume = gTxQueue.stalled;
-      netQueueClear(gTxQueue);
-      IOLockUnlock(gTxLock);
-      if (resume) netQueueAction(SM8750_WIFI_TX_RESUME);
+      if (clearTxQueue()) netQueueAction(SM8750_WIFI_TX_RESUME);
       return;
     }
     if (gUserControl.allowed(gUserControl.read()) && gL8.disconnectGraceUntil && now < gL8.disconnectGraceUntil) return;
@@ -6275,9 +6302,7 @@ void level8Follow(uint64_t now)
     gNetLink.rateMbps = 0;
     IOLockUnlock(gNetLock);
     if (__atomic_load_n(&gNetToldState, __ATOMIC_ACQUIRE) != SM8750_WIFI_LINK_DOWN) netTellLink(SM8750_WIFI_LINK_DOWN);
-    IOLockLock(gTxLock);
-    netQueueClear(gTxQueue);
-    IOLockUnlock(gTxLock);
+    clearTxQueue();
     IOLockLock(gPortLock);
     netKeysReset(gKeys);
     netSaeAuthReset(gSaePortAuth);
@@ -6586,6 +6611,8 @@ void level8Transmit()
   // Stage frames into the TCL ring in memory under one gTxLock hold, then ring the doorbell once outside gTxLock.
   // One slice can fill up to kDpTxBuffers; re-enter the worker loop between slices so RX and WMI control get a turn.
   bool staged = false;
+  TxRetired retired;
+  auto retire = [&](mbuf_t packet) { retired.add(packet); };
   IOLockLock(gTxLock);
   const TxSlice slice = netDrain(kDpTxBuffers, [&] {
     const NetFrame *f = netQueuePeek(gTxQueue);
@@ -6594,13 +6621,18 @@ void level8Transmit()
     const bool allowNativeEap = f->traffic == NetTraffic::nativeEap && gL8.live && staEnterpriseActive(gSta);
     const bool allowFrame = f->traffic == NetTraffic::handshake || allowNativeEap || gSta.authorized;
     if (!gDp.txReady || !allowFrame) {
-      netQueuePop(gTxQueue, false);
+      netQueuePop(gTxQueue, false, retire);
       return TxStep::advanced;
     }
     const uint32_t noBuffer = gDp.st.txNoBuffer, ringFull = gDp.st.txRingFull;
-    if (dpStageTx(gDp, f->bytes, f->length, f->csumFlags)) {
-      staged = true;
-      netQueuePop(gTxQueue, true);
+    const TxStage result = dpStageTx(gDp, f->length, f->csumFlags, [&](uint8_t *dst) {
+      if (f->packet) return mbuf_copydata(f->packet, 0, f->length, dst) == 0;
+      __builtin_memcpy(dst, f->bytes, f->length);
+      return true;
+    });
+    if (result != TxStage::blocked) {
+      if (result == TxStage::sent) staged = true;
+      netQueuePop(gTxQueue, result == TxStage::sent, retire);
       return TxStep::advanced;
     }
     gNoBuffer += gDp.st.txNoBuffer - noBuffer;
@@ -6612,6 +6644,7 @@ void level8Transmit()
   if (resume) ++gTxResumes;
   IOLockUnlock(gTxLock);
   if (staged) dpFlushTx(gDp, gChipIo);
+  retired.release();
   if (resume) netQueueAction(SM8750_WIFI_TX_RESUME);
 }
 
@@ -6759,9 +6792,7 @@ void level8End(IOService *owner, uint64_t now)
     gL8.lastState = SM8750_WIFI_8021X_STATE_IDLE;
     portSendLink(SM8750_WIFI_8021X_STATE_IDLE);
   }
-  IOLockLock(gTxLock);
-  netQueueClear(gTxQueue);
-  IOLockUnlock(gTxLock);
+  clearTxQueue();
   IOLockLock(gPortLock);
   netKeysReset(gKeys);
   netSaeAuthReset(gSaePortAuth);
