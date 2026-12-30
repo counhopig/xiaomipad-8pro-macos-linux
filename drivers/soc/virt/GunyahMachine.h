@@ -49,6 +49,7 @@ struct Machine {
   Vcpu vcpus[kVcpus];
   Bell bells[kBells];
   unsigned vcpuCount, bellCount;
+  uint32_t resumeMask;   // run() calls eligible for a wake, guarded by rm.state
 
   IOReturn allocate(uint64_t bytes, uint64_t sharedBytes);
   IOReturn give(unsigned which);

@@ -201,6 +201,7 @@ void Rm::setAsleep(bool now)
 {
   const bool on = !now;
   IOLockLock(state);
+  const bool resume = asleep && on;
   asleep = now;
   if (now) sm8750CpuQosQuiesce(idlePort, idle);
   else sm8750CpuQosResume(idlePort, idle);
@@ -208,6 +209,17 @@ void Rm::setAsleep(bool now)
   armcpu_spi_set_enabled(rx.intid, on);
   for (const Line &l : lines)
     if (l.used && !l.stranded) armcpu_spi_set_enabled(l.intid, on);
+  // The guest counter advanced while XNU deadlines stood still. Break the old wait
+  // so run() asks EL2 for a fresh deadline. Exit and line removal also hold state.
+  if (resume) {
+    for (Machine *m = machines; m; m = m->next) {
+      if (!m->resumeMask || m->status != kRunning) continue;
+      for (unsigned i = 0; i < m->vcpuCount; ++i) {
+        Line &line = *m->vcpus[i].line;
+        if ((m->resumeMask & (1u << i)) && line.used && !line.stranded) line.kick();
+      }
+    }
+  }
   IOLockUnlock(state);
 }
 

@@ -2585,6 +2585,7 @@ name = "gunyah-lifetime"
 paths = ["drivers/soc/virt/"]
 run = '''
 src=drivers/soc/virt
+sed -n '/^void Rm::setAsleep(/,/^}/p' "$src/GunyahRm.cpp" > "$OUT/sleep.inc"
 sed -n '/^static uint64_t reservedBytes/,/^static IOBufferMemoryDescriptor \*takeShared/{ /takeShared/d; p; }' "$src/GunyahMachine.cpp" > "$OUT/shared.inc"
 sed -n '/^bool Machine::takeDown()/,/^}/p' "$src/GunyahMachine.cpp" > "$OUT/teardown.inc"
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \

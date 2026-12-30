@@ -151,13 +151,17 @@ IOReturn Sm8750GunyahClient::begin(uint64_t dtbOffset, uint64_t dtbBytes, uint64
 IOReturn Sm8750GunyahClient::run(uint64_t index, uint64_t value, uint64_t *out)
 {
   IOLockLock(lock);
-  if (index >= machine.vcpuCount || (running & 1u << index)) {
+  if (stopping || down || index >= machine.vcpuCount || (running & 1u << index)) {
     const bool over = stopping || down;
     IOLockUnlock(lock);
     out[0] = kSm8750GunyahEventExit;
     return over ? kIOReturnSuccess : kIOReturnBadArgument;
   }
+  // Client lock before rm.state, as in halt(). Resume never takes the client lock.
+  IOLockLock(rm.state);
   running |= 1u << index;
+  machine.resumeMask = running;
+  IOLockUnlock(rm.state);
   IOLockUnlock(lock);
 
   const Vcpu &vcpu = machine.vcpus[index];
@@ -224,7 +228,10 @@ IOReturn Sm8750GunyahClient::run(uint64_t index, uint64_t value, uint64_t *out)
 
   IOLockLock(lock);
   if (out[0] == kSm8750GunyahEventNone) out[3] = resume;
+  IOLockLock(rm.state);
   running &= ~(1u << index);
+  machine.resumeMask = stopping ? 0 : running;
+  IOLockUnlock(rm.state);
   if (!running) IOLockWakeup(lock, &running, false);
   IOLockUnlock(lock);
   return rc;
@@ -240,7 +247,10 @@ IOReturn Sm8750GunyahClient::ring(uint64_t label)
 IOReturn Sm8750GunyahClient::halt()
 {
   IOLockLock(lock);
+  IOLockLock(rm.state);
   __atomic_store_n(&stopping, true, __ATOMIC_RELEASE);
+  machine.resumeMask = 0;
+  IOLockUnlock(rm.state);
   for (unsigned i = 0; i < machine.vcpuCount; ++i) machine.vcpus[i].line->kick();
   while (running) IOLockSleep(lock, &running, THREAD_UNINT);
   const bool back = down || machine.takeDown();
