@@ -213,6 +213,16 @@ static void testSurfacePixels()
   // The panel's, as WindowServer makes them: what Mesa's fdl6_layout_image and Linux's dpu_formats.c give for 3200 x 2136 in 4 bytes a pixel.
   constexpr SurfacePixels frame = surfacePixels({0, 3200, 2136, 12800, 4, 1, 2, 1, 27787264});
   static_assert(frame.offset == 0x22000 && frame.flagsBytes == 0x22000 && frame.flagsBytesPerRow == 256 && frame.bytesPerRow == 12800);
+  static_assert(surfaceUsesTenBitBgra(kFormatBGRALossless, frame));
+  static_assert(!surfaceUsesTenBitBgra(kFormatBGRA, frame) && !surfaceUsesTenBitBgra(fourcc('&', 'w', '3', 'r'), frame));
+  static_assert(!surfaceUsesTenBitBgra(kFormatBGRALossless, rows));
+  // 27.3's metadata plane and an allocation one byte short of all UBWC tiles both leave the compositor in BGRA8.
+  constexpr SurfacePixels duo = surfacePixels({0, 3200, 2136, 12800, 4, 1, SurfaceCompressionAgx, 2, 27787264});
+  constexpr SurfacePixels shortFrame = surfacePixels({0, 3200, 2136, 12800, 4, 1, SurfaceCompressionAgx, 1, 27582463});
+  for (const SurfacePixels &plain : {duo, shortFrame}) {
+    CHECK(!surfaceUsesTenBitBgra(kFormatBGRALossless, plain) && !plain.flagsBytes && !plain.flagsBytesPerRow);
+    CHECK(plain.offset == 0 && plain.bytesPerRow == 12800 && plain.bytesPerPixel == 4);
+  }
   constexpr SurfacePixels wide = surfacePixels({0, 40, 40, 512, 8, 1, 2, 1, 80000000});
   static_assert(wide.offset == 0 && wide.bytesPerRow == 512 && !wide.flagsBytesPerRow);
   static_assert(surfacePixels({0, 330, 201, 0, 4, 1, 1, 2, 80000000}).bytesPerRow == 1344);   // IOSurface knows no row length

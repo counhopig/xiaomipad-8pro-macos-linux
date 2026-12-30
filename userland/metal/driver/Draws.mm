@@ -286,17 +286,32 @@ void Draws::placeColors(const EachColor &placed) {
     vkCmdSetRenderingInputAttachmentIndices(_commands, &read);
 }
 
+// Those of the pipeline's colours whose attachments have ten bits.
+uint8_t Draws::tenBitColors() const {
+    const uint8_t attachments = _pass.tenBitColors();
+    if (!_pipeline->_mapsColors || !attachments) return attachments;
+    uint8_t colors = 0;
+    for (uint32_t color = 0; color < 8; color++)
+        if (_colorMap[color] < 8 && attachments >> _colorMap[color] & 1) colors |= 1 << color;
+    return colors;
+}
+
 // Everything a draw needs besides itself; false when it cannot be drawn.
 bool Draws::prepare(const Topology &topology, bool meshed) {
     if (!_pipeline || _pipeline->_tile.pipeline || (_pipeline->_mesh.pipeline && !meshed)) {
         _recording.fail(!_pipeline ? @"a draw without a render pipeline" : @"a draw of vertices with a mesh or tile pipeline");
         return false;
     }
-    if (_pipelineChanged || _fragment.changed()) {
+    if (_pipelineChanged || _colorMapChanged || _fragment.changed()) {
         // The fragment function is compiled for the textures that hold codes.
         AdrenoRenderPipeline *fitting = [_pipeline pipelineForCodedTextures:_fragment->coded(_pipeline->_fragment.arguments) in:_recording];
         if (!fitting) return false;
-        if (const VkPipeline wanted = _pass.rates() ? [fitting pipelineForRates] : fitting->_pipeline; wanted != _bound) {
+        const VkPipeline wanted = [fitting pipelineForRates:_pass.rates() != nil tenBitColors:tenBitColors()];
+        if (!wanted) {
+            _recording.failWithoutMemoryFor(@"a pipeline");
+            return false;
+        }
+        if (wanted != _bound) {
             vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_GRAPHICS, wanted);
             _bound = wanted;
         }
@@ -463,6 +478,10 @@ bool Draws::prepareToExecute(AdrenoIndirectCommands *commands, AdrenoRenderPipel
     }
     if (_pipeline && _pipeline->_vertexBuffers.shifted && commands->_layout.work) {
         _recording.fail(@"a render pipeline with vertex attribute offsets over 4095 bytes for commands that bring their vertex buffers");
+        return false;
+    }
+    if (any && _pass.tenBitColors()) {
+        _recording.fail(@"commands that bring their pipelines, in a frame of the compositor's");
         return false;
     }
     const bool patched = _pipeline && _pipeline->_tessellation.vertices;

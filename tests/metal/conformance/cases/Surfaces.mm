@@ -3,6 +3,7 @@
 #import "../Gpu.h"
 #import <CoreVideo/CoreVideo.h>
 #import <IOSurface/IOSurface.h>
+#include <algorithm>
 #include <time.h>
 #include <unistd.h>
 
@@ -311,6 +312,36 @@ fragment float4 f(float4 position [[position]]) { return float4(float2(uint2(pos
             const uint32_t got = bytes[size_t(y * width + x)], word = 0xff000033 | uint32_t(x % 251) << 16 | uint32_t(y % 251) << 8;
             require(got == word, @"the word at (%d, %d) is %#x, not %#x", x, y, got, word);
         }
+    // Colours that the CPU or a buffer puts in come out again, however many bits the surface has for them; alpha may have only two.
+    for (size_t i = 0; i < bytes.size(); i++)
+        bytes[i] = uint32_t(i % 4 * 85) << 24 | uint32_t(i % 256) << 16 | uint32_t(255 - i % 256) << 8 | uint32_t(i % 241);
+    [image replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:bytes.data() bytesPerRow:width * 4];
+    require(read<uint32_t>(image) == bytes, @"the words that the CPU put in are others in a buffer");
+    std::reverse(bytes.begin(), bytes.end());
+    fill(image, bytes.data(), 4);
+    std::vector<uint32_t> words(bytes.size());
+    [image getBytes:words.data() bytesPerRow:width * 4 fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+    require(words == bytes, @"the words that a buffer put in are others for the CPU");
+
+    // The plain MSAA texture has eight-bit channels. A late store action must obey the same resolve restrictions.
+    MTLTextureDescriptor *samples = textureDescriptor(MTLPixelFormatBGRA8Unorm, width, height, MTLTextureUsageRenderTarget);
+    samples.textureType = MTLTextureType2DMultisample;
+    samples.sampleCount = 4;
+    MTLRenderPassDescriptor *pass = passTo(texture(samples));
+    pass.colorAttachments[0].resolveTexture = image;
+    for (bool late : {false, true}) {
+        pass.colorAttachments[0].storeAction = late ? MTLStoreActionUnknown : MTLStoreActionMultisampleResolve;
+        id<MTLCommandBuffer> commands = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+        if (late) [encoder setColorStoreAction:MTLStoreActionMultisampleResolve atIndex:0];
+        [encoder endEncoding];
+        [commands commit];
+        [commands waitUntilCompleted];
+        expect(commands.status == MTLCommandBufferStatusError && [commands.error.domain isEqualToString:MTLCommandBufferErrorDomain] &&
+                   commands.error.code == MTLCommandBufferErrorInvalidResource &&
+                   [commands.error.localizedDescription containsString:@"resolve between eight-bit and ten-bit"],
+               @"expected a resolve format error (late store action: %d), got %@", late, commands.error);
+    }
     CFRelease(compressed);
 }
 

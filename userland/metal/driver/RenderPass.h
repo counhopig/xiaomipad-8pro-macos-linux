@@ -67,6 +67,7 @@ public:
     uint32_t width() const { return _width; }
     uint32_t height() const { return _height; }
     uint32_t colors() const { return _colors; }
+    uint8_t tenBitColors() const;                      // the attachments for which a pipeline is another, see AdrenoTexture
     uint32_t samples() const { return _samples; }
     uint32_t layers() const { return _layers; }
     VkExtent2D tile() const { return _tile; }          // as its tile functions see it: the GPU's own are larger

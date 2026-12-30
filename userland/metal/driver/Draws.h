@@ -111,6 +111,7 @@ private:
     EachColor _colorMap = alike;                       // the attachment of each colour of a pipeline that maps them
     EachColor _placed = alike;                         // the colour of the bound pipeline that each attachment is
     void placeColors();
+    uint8_t tenBitColors() const;
     void placeColors(const EachColor &placed);
 
     uint32_t _views = shader::viewPlace(0, 0, 0);

@@ -233,7 +233,8 @@ static void destroy(const Picture &p) {
 
 // With a format for depth or stencil: tests and writes them, and draws to nothing else.
 static VkPipeline graphics(const char *fragment, bool blends = false, VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT,
-                           VkFormat depth = VK_FORMAT_UNDEFINED, VkFormat stencil = VK_FORMAT_UNDEFINED, const char *patches = nullptr) {
+                           VkFormat depth = VK_FORMAT_UNDEFINED, VkFormat stencil = VK_FORMAT_UNDEFINED, const char *patches = nullptr,
+                           VkFormat format = VK_FORMAT_B8G8R8A8_UNORM) {
     std::vector<std::pair<VkShaderStageFlagBits, std::string>> names = {{VK_SHADER_STAGE_FRAGMENT_BIT, fragment}};
     if (patches) names.insert(names.end(), {{VK_SHADER_STAGE_VERTEX_BIT, patches + " vertex"s},
                                             {VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, patches + " control"s},
@@ -276,7 +277,6 @@ static VkPipeline graphics(const char *fragment, bool blends = false, VkSampleCo
     const VkDynamicState states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY};
     const VkPipelineDynamicStateCreateInfo dynamic = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 3,
                                                       .pDynamicStates = states};
-    const VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
     const VkPipelineRenderingCreateInfo rendering = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = colors,
                                                      .pColorAttachmentFormats = &format, .depthAttachmentFormat = depth,
                                                      .stencilAttachmentFormat = stencil};
@@ -1429,17 +1429,19 @@ static void tilesAreWhereTheHardwareLooks() {
 }
 
 // A picture of WIDTH x HEIGHT in the compression that the display reads too, as Texture.mm makes them: over a surface when LAYOUT places it
-// there.
-static VkImage compressedImage(uint32_t width, uint32_t height, const VkSubresourceLayout *layout) {
+// there, else the private one that gop-shot reads. Keep exercising eight-bit views and their sRGB twins too.
+static VkImage compressedImage(uint32_t width, uint32_t height, const VkSubresourceLayout *layout, bool tenBit) {
     const VkImageDrmFormatModifierExplicitCreateInfoEXT placed = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, .drmFormatModifier = 5ull << 56 | 1,
         .drmFormatModifierPlaneCount = 1, .pPlaneLayouts = layout};
     const VkFormat twins[] = {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB};
     const VkImageFormatListCreateInfo list = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, .pNext = layout ? &placed : nullptr,
                                               .viewFormatCount = 2, .pViewFormats = twins};
+    const VkFormat packed = layout ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_A2R10G10B10_UNORM_PACK32;
     const VkImageCreateInfo info = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &list, .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
-        .imageType = VK_IMAGE_TYPE_2D, .format = twins[0], .extent = {width, height, 1}, .mipLevels = 1, .arrayLayers = 1,
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = tenBit ? list.pNext : &list,
+        .flags = tenBit ? 0u : VkImageCreateFlags(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT),
+        .imageType = VK_IMAGE_TYPE_2D, .format = tenBit ? packed : twins[0], .extent = {width, height, 1}, .mipLevels = 1, .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = layout ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_OPTIMAL,
         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
@@ -1455,24 +1457,29 @@ static SurfacePixels compressedPixels(uint64_t offset, uint32_t width, uint32_t 
     return pixels;
 }
 
-static void aCompressedSurfaceIsDrawnAsTheDisplayReadsIt(Queue *queue) {
+static void aCompressedSurfaceIsDrawnAsTheDisplayReadsIt(Queue *queue, bool tenBit) {
     // gop-shot lays the display's bytes under a private texture of its size.
     VkMemoryRequirements needs;
-    const VkImage screen = compressedImage(3392, 2400, nullptr);
+    const VkImage screen = compressedImage(3392, 2400, nullptr, tenBit);
     vkGetImageMemoryRequirements(device->handle, screen, &needs);
     vkDestroyImage(device->handle, screen, nullptr);
     CHECK(needs.size == 32718848 && needs.size == compressedPixels(0, 3392, 2400, needs.size).flagsBytes + 13568ull * 2400);
+    const VkImage piano = compressedImage(3200, 2136, nullptr, tenBit);
+    vkGetImageMemoryRequirements(device->handle, piano, &needs);
+    vkDestroyImage(device->handle, piano, nullptr);
+    CHECK(needs.size == 27582464 && needs.size == compressedPixels(0, 3200, 2136, needs.size).flagsBytes + 12800ull * 2144);
 
     constexpr uint32_t width = 330, height = 201;
     Allocation surface;
     CHECK(!importSurface(device, 42, &surface));
     const SurfacePixels pixels = compressedPixels(8192, width, height, surface.bytes);
     const VkSubresourceLayout layout = {.offset = pixels.offset - pixels.flagsBytes, .rowPitch = pixels.bytesPerRow};
-    Picture target = {.image = compressedImage(width, height, &layout), .memory = surface};
+    Picture target = {.image = compressedImage(width, height, &layout, tenBit), .memory = surface};
     CHECK(vkBindImageMemory(device->handle, target.image, surface.memory, 0) == VK_SUCCESS);
 
-    VkPipeline pipeline = graphics("fragment0");
-    for (const VkFormat format : {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB}) {
+    for (const VkFormat format : {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_A2B10G10R10_UNORM_PACK32}) {
+        if ((format == VK_FORMAT_A2B10G10R10_UNORM_PACK32) != tenBit) continue;
+        VkPipeline pipeline = graphics("fragment0", false, VK_SAMPLE_COUNT_1_BIT, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, nullptr, format);
         const VkImageViewCreateInfo view = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = target.image,
                                             .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format,
                                             .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
@@ -1488,7 +1495,8 @@ static void aCompressedSurfaceIsDrawnAsTheDisplayReadsIt(Queue *queue) {
             const auto word = [&](uint32_t reg) { return uint64_t(packet.registers.count(reg) ? packet.registers.at(reg) : 0); };
             const auto address = [&](uint32_t reg) { return word(reg) | word(reg + 1) << 32; };
             const uint32_t info = word(REG_A6XX_RB_MRT(0) + 2), pitches = word(REG_A6XX_RB_COLOR_FLAG_BUFFER_PITCH(0));
-            CHECK((info & A7XX_RB_MRT_BUF_INFO_COLOR_FORMAT__MASK) >> A7XX_RB_MRT_BUF_INFO_COLOR_FORMAT__SHIFT == FMT6_8_8_8_8_UNORM);
+            CHECK((info & A7XX_RB_MRT_BUF_INFO_COLOR_FORMAT__MASK) >> A7XX_RB_MRT_BUF_INFO_COLOR_FORMAT__SHIFT ==
+                  (tenBit ? FMT6_10_10_10_2_UNORM_DEST : FMT6_8_8_8_8_UNORM));
             CHECK((info & A7XX_RB_MRT_BUF_INFO_COLOR_SWAP__MASK) >> A7XX_RB_MRT_BUF_INFO_COLOR_SWAP__SHIFT == WZYX);     // R, G, B, A
             CHECK((info & (A7XX_RB_MRT_BUF_INFO_LOSSLESSCOMPEN | A7XX_RB_MRT_BUF_INFO_MUTABLEEN)) == A7XX_RB_MRT_BUF_INFO_LOSSLESSCOMPEN);
             CHECK(address(REG_A6XX_RB_MRT_BASE(0)) == surface.address + pixels.offset);
@@ -1501,8 +1509,8 @@ static void aCompressedSurfaceIsDrawnAsTheDisplayReadsIt(Queue *queue) {
         CHECK(drawn);
         recycle(device, buffer);
         vkDestroyImageView(device->handle, target.view, nullptr);
+        vkDestroyPipeline(device->handle, pipeline, nullptr);
     }
-    vkDestroyPipeline(device->handle, pipeline, nullptr);
     vkDestroyImage(device->handle, target.image, nullptr);
     free(device, surface);
 }
@@ -2102,7 +2110,8 @@ int main(int, char **arguments) {
     depthAndStencilMayBeTwoPictures(queue);
     aLargerStencilKeepsItsEdges(queue);
     memorylessStencilTakesNoMemory(queue);
-    aCompressedSurfaceIsDrawnAsTheDisplayReadsIt(queue);
+    aCompressedSurfaceIsDrawnAsTheDisplayReadsIt(queue, false);
+    aCompressedSurfaceIsDrawnAsTheDisplayReadsIt(queue, true);
     aTileFunctionRunsForEveryTile(queue);
     theDispatchSetsTheThreadgroup(queue);
     theShaderSeesTheThreadgroup(queue);

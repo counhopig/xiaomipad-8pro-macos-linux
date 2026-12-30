@@ -100,7 +100,7 @@ NSString *RenderPass::describe(MTLRenderPassDescriptor *descriptor) {
         const AdrenoTexture *texture = (AdrenoTexture *)color.texture;
         const MTLPixelFormat pixelFormat = texture->_shape.pixelFormat;
         if (!(texture->_features & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT) || texture->_aspects != VK_IMAGE_ASPECT_COLOR_BIT ||
-            texture->_format != format::info(pixelFormat).format)
+            (texture->_format != format::info(pixelFormat).format && !texture->_tenBit))
             return [NSString stringWithFormat:@"pixel format %lu as a colour attachment", pixelFormat];
         _color[i] = attachment(color);
         _color[i].clear = clearColor(color.clearColor, pixelFormat);
@@ -152,6 +152,13 @@ NSString *RenderPass::describe(MTLRenderPassDescriptor *descriptor) {
     _visibility = (AdrenoBuffer *)descriptor.visibilityResultBuffer;
     _accumulates = descriptor.visibilityResultType == MTLVisibilityResultTypeAccumulate;
     return nil;
+}
+
+uint8_t RenderPass::tenBitColors() const {
+    uint8_t colors = 0;
+    for (uint32_t i = 0; i < _colors; i++)
+        if (_color[i].texture && _color[i].texture->_tenBit) colors |= 1 << i;
+    return colors;
 }
 
 VkCommandBuffer RenderPass::beginPart(adreno::Device *gpu) const {
@@ -322,6 +329,12 @@ bool RenderPass::describeTiles(Recording &recording, std::span<PassPart *const> 
 
 void RenderPass::record(Recording &recording, std::span<PassPart *const> parts) {
     if (recording.failure()) return;
+    // setColorStoreAction: and a continued Metal 4 pass can change the resolve after the descriptor was read.
+    for (uint32_t i = 0; i < _colors; i++) {
+        const Attachment &one = _color[i];
+        if (resolves(one.store) && one.texture && one.resolveTexture && one.resolveTexture->_tenBit != one.texture->_tenBit)
+            return recording.fail(@"a resolve between eight-bit and ten-bit colour attachments");
+    }
     Hazards &hazards = recording.hazards;
     VkCommandBuffer commands = recording.commands();
 

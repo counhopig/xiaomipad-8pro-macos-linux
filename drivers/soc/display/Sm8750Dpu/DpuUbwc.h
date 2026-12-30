@@ -23,11 +23,15 @@ constexpr bool isMdssWord(uint64_t pa)
 }
 
 constexpr uint32_t kFormatFrameMask = 3u << 30, kFormatFrameUbwc = 2u << 30;   // SRC_FORMAT
+// SRC_FORMAT: ten bits per colour and two for alpha, overriding the channel fields (dpu_hw_sspp.c, MSM_FORMAT_IS_DX).
+constexpr uint32_t kFormatTenBit = 1u << 14;
 constexpr uint32_t kOpModeDecompress = 1;                                       // SRC_OP_MODE
 constexpr uint32_t kErrorClear = 1u << 31;                                      // UBWC_ERROR_STATUS
 // The unpack order is R, G, B, A, the only one the decoder knows.
+// SM8750 UBWC 5.0 RGB uses bit 30. Bit 31 applies only to non-DX RGB (Linux e8702034, dpu_hw_sspp.c:321-326).
+// Only compressed ten-bit frames use this table. Restore the original pipe words for linear scanout.
 constexpr Word kPipeWords[] = {
-  {kUnpack, 3u << 24 | 1u << 16 | 0u << 8 | 2u}, {kUbwcStatic, 1u << 31 | 1u << 30}, {kFetchConfig, 0x87u | kHighestBankBit << 18},
+  {kUnpack, 3u << 24 | 1u << 16 | 0u << 8 | 2u}, {kUbwcStatic, 1u << 30}, {kFetchConfig, 0x87u | kHighestBankBit << 18},
   {kCdpCntl, 0xf}, {kCreqLut0, 0x44556677}, {kCreqLut1, 0x00112233},
 };
 constexpr unsigned kPipeWordCount = sizeof kPipeWords / sizeof kPipeWords[0];

@@ -973,7 +973,7 @@ static void testCompressed()
     const uint64_t b = kMdp + kPipes[i].base;
     const auto is = [&](uint32_t off, uint32_t v) { return r.dpu.rd(b + off) == v; };
     CHECK(is(kSrc0Addr, slot + 0x22000) && is(kSrc2Addr, slot) && is(kYStride0, 12800) && is(kYStride1, 256));
-    CHECK(is(kSrcFormat, 0x800236ffu) && is(kUnpack, 0x03010002) && (r.dpu.rd(b + kOpMode) & 7) == 1 && is(kUbwcStatic, 0xc0000000u));
+    CHECK(is(kSrcFormat, 0x800276ffu) && is(kUnpack, 0x03010002) && (r.dpu.rd(b + kOpMode) & 7) == 1 && is(kUbwcStatic, 0x40000000u));
     CHECK(is(kFetchConfig, 0x000c0087) && is(kCdpCntl, 0xf) && is(kCreqLut0, 0x44556677) && is(kCreqLut1, 0x00112233));
     CHECK(is(kSrcXy, i * (kPanelWidth / 4)));
   }
@@ -987,9 +987,16 @@ static void testCompressed()
       const auto was = boot.find(at);
       if (r.dpu.rd(at) != (was == boot.end() ? 0 : was->second)) return false;
     }
-    return true;
+    return r.dpu.rd(kMdp + kPipes[i].base + kUbwcStatic) == 0xc0000101u;
   };
   for (unsigned i = 0; i < 4; ++i) CHECK(plain(i) && r.dpu.rd(kMdp + kPipes[i].base + kSrcFormat) == 0x000236ffu);
+  // Losing a compressed flip must not leave DX enabled on the next linear frame.
+  r.dpu.latchNever = true;
+  q = compressed();
+  CHECK(r.f.request(q) == kSm8750DpuFlipLatch && !q.latched && r.dpu.act(0, kSrcFormat) == 0x000236ffu);
+  r.dpu.latchNever = false;
+  q = req(&rows);
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && plain(0) && r.dpu.act(0, kSrcFormat) == 0x000236ffu);
   q = compressed();
   CHECK(r.f.request(q) == kSm8750DpuFlipShown);
   q = req(nullptr);
@@ -1004,6 +1011,7 @@ static void testCompressed()
   q.flagsBytes = 147456;
   CHECK(r.f.request(q) == kSm8750DpuFlipShown);
   CHECK((r.dpu.rd(pipe + kOpMode) & (scale::kPixelExtension | 7)) == (scale::kPixelExtension | 1));
+  CHECK(r.dpu.rd(pipe + kSrcFormat) == 0x800276ffu && r.dpu.rd(pipe + kUbwcStatic) == 0x40000000u);
   q = compressed();
   CHECK(r.f.request(q) == kSm8750DpuFlipShown && (r.dpu.rd(pipe + kOpMode) & (scale::kPixelExtension | 7)) == 1);
   // After a sleep that lost every word.
@@ -1011,6 +1019,7 @@ static void testCompressed()
   r.f.invalidateCleanEpochs();
   q = compressed();
   CHECK(r.f.request(q) == kSm8750DpuFlipShown && r.dpu.rd(pipe + kUnpack) == 0x03010002 && r.dpu.rd(kMdss + 0x144) == 0x103e);
+  CHECK(r.dpu.rd(pipe + kSrcFormat) == 0x800276ffu && r.dpu.rd(pipe + kUbwcStatic) == 0x40000000u);
   // The decoder complains: counted, cleared, the frame stays.
   r.dpu.regs[pipe + kUbwcError] = 0x21;
   r.f.watch();
@@ -1022,6 +1031,18 @@ static void testCompressed()
   q = compressed();
   q.flagsBytes = 0x21000;
   CHECK(r.f.request(q) == kSm8750DpuFlipAlign);
+  q = compressed();
+  q.flagsBytes = 0;
+  CHECK(r.f.request(q) == kSm8750DpuFlipAlign);
+  q = compressed();
+  q.flagsRowBytes = 0;
+  CHECK(r.f.request(q) == kSm8750DpuFlipStride);
+  q = compressed();
+  q.format = 0x26773372u;   // '&w3r' is not a normalized display frame
+  CHECK(r.f.request(q) == kSm8750DpuFlipFormat);
+  q = compressed();
+  q.planes = 2;
+  CHECK(r.f.request(q) == kSm8750DpuFlipPlanes);
   Rig split(1);
   CHECK(split.ready() && !split.f.ubwcReady);
   q = compressed();

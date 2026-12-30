@@ -11,7 +11,10 @@
  *
  * UBWC: a byte of flags for each block of 16 x 4 pixels, then the pixels in tiles, as Mesa lays them out (fdl6_layout_image,
  * DRM_FORMAT_MOD_QCOM_COMPRESSED) and the display controller reads them (Linux dpu_formats.c). The pixels are R, G, B, A in this order,
- * whatever the surface's format says: the display reads no other (mdp_format.c, ABGR8888 and ARGB8888). */
+ * whatever the surface's format says: the display reads no other (mdp_format.c, ABGR8888 and ARGB8888).
+ *
+ * A compressed '&BGA' frame uses ten bits per colour and two for alpha (ABGR2101010). Blending keeps the extra bits.
+ * Plain '&BGA' rows, including two-plane surfaces, remain BGRA8. */
 /* IOSurfaceGetCompressionTypeOfPlane, IOSurface::getCompressionTypeOfPlane, as Core Animation sets them (CA::SurfaceUtil::
  * create_htpc_plane_dict, create_agx_plane_dict, create_universal_plane_dict). WindowServer's frames are Agx where MobileGestalt knows no
  * universal compression, with four bytes an element. */
@@ -29,6 +32,11 @@ struct SurfacePixels {
     uint32_t flagsBytesPerRow;                          /* zero: plain rows */
     uint64_t flagsBytes;                                /* the flags lie right before the pixels */
 };
+
+static constexpr bool surfaceUsesTenBitBgra(uint32_t fourcc, const SurfacePixels &pixels)
+{
+    return fourcc == 0x26424741u /* '&BGA' */ && pixels.flagsBytesPerRow;
+}
 
 static constexpr uint64_t surfaceAlign(uint64_t value, uint64_t alignment) { return (value + alignment - 1) / alignment * alignment; }
 static constexpr SurfacePixels surfacePixels(const SurfacePlane &plane)

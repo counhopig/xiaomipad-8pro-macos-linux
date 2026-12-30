@@ -13,6 +13,15 @@ VkExtent3D extent(MTLSize size) { return {uint32_t(size.width), uint32_t(size.he
 // Whether texels can be moved in and out as they are.
 bool isPlain(AdrenoTexture *texture) { return texture->_image && texture->_format == format::info(texture->_shape.pixelFormat).format; }
 
+// Whether a copy of texels from one to the other is one of their bytes. The compositor's frames have others than their pixel format says, and
+// are converted, but between two of them.
+bool converts(AdrenoTexture *source, AdrenoTexture *destination) { return source->_tenBit != destination->_tenBit; }
+bool canCopy(AdrenoTexture *source, AdrenoTexture *destination) {
+    const auto isWhole = [](AdrenoTexture *one) { return isPlain(one) || one->_tenBit; };
+    return isWhole(source) && isWhole(destination) &&
+           (!converts(source, destination) || source->_shape.pixelFormat == destination->_shape.pixelFormat);
+}
+
 // The part of a texture that a copy with OPTIONS moves, and the bytes of its texels or blocks.
 struct Part {
     VkImageAspectFlags aspects;
@@ -38,6 +47,16 @@ Texels texelsOf(const Transfers::Place &place, MTLSize size) {
     if (texture->_shape.type != MTLTextureTypeTextureBuffer) return {};
     const NSUInteger texelBytes = format::info(texture->_shape.pixelFormat).blockBytes;
     return {(AdrenoBuffer *)texture.buffer, texture.bufferOffset + place.origin.x * texelBytes, size.width * texelBytes};
+}
+
+// SIZE texels in the pixel format of TEXTURE, a frame of the compositor's: rows of a buffer pass through it, as a copy of bytes converts none.
+AdrenoTexture *_Nullable eightBitTexels(AdrenoTexture *texture, MTLSize size) {
+    MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:texture->_shape.pixelFormat
+                                                                                          width:size.width
+                                                                                         height:size.height
+                                                                                      mipmapped:NO];
+    descriptor.storageMode = MTLStorageModePrivate;
+    return [[AdrenoTexture alloc] initWithDevice:texture->_device descriptor:descriptor];
 }
 
 // Describes a copy between PLACE and ROWS; false when rows have no such layout.
@@ -113,6 +132,12 @@ bool Transfers::copy(const Rows &source, const Place &destination, MTLSize size,
         copy(source.buffer, source.offset, texels.buffer, texels.offset, texels.bytes);
         return true;
     }
+    if (destination.texture->_tenBit) {
+        AdrenoTexture *texels = eightBitTexels(destination.texture, size);
+        if (!texels || !copy(source, {texels, 0, 0, {}}, size, options)) return false;
+        _recording.hazards.beginScope();
+        return copy({texels, 0, 0, {}}, destination, size);
+    }
     VkBufferImageCopy region;
     if (!describe(destination, source, size, options, &region)) return false;
     order(source.buffer, destination.texture);
@@ -124,6 +149,12 @@ bool Transfers::copy(const Place &source, const Rows &destination, MTLSize size,
         copy(texels.buffer, texels.offset, destination.buffer, destination.offset, texels.bytes);
         return true;
     }
+    if (source.texture->_tenBit) {
+        AdrenoTexture *texels = eightBitTexels(source.texture, size);
+        if (!texels || !copy(source, {texels, 0, 0, {}}, size)) return false;
+        _recording.hazards.beginScope();
+        return copy({texels, 0, 0, {}}, destination, size, options);
+    }
     VkBufferImageCopy region;
     if (!describe(source, destination, size, options, &region)) return false;
     order(source.texture, destination.buffer);
@@ -133,11 +164,23 @@ bool Transfers::copy(const Place &source, const Rows &destination, MTLSize size,
 
 void Transfers::copy(AdrenoTexture *source, AdrenoTexture *destination, const std::vector<VkImageCopy> &regions) {
     order(source, destination);
+    if (converts(source, destination)) {
+        for (const VkImageCopy &one : regions) {
+            const auto corner = [&](VkOffset3D at) {
+                return VkOffset3D{at.x + int32_t(one.extent.width), at.y + int32_t(one.extent.height), at.z + int32_t(one.extent.depth)};
+            };
+            const VkImageBlit region = {one.srcSubresource, {one.srcOffset, corner(one.srcOffset)},
+                                        one.dstSubresource, {one.dstOffset, corner(one.dstOffset)}};
+            vkCmdBlitImage(_recording.commands(), source->_image, VK_IMAGE_LAYOUT_GENERAL, destination->_image, VK_IMAGE_LAYOUT_GENERAL, 1,
+                           &region, VK_FILTER_NEAREST);
+        }
+        return;
+    }
     vkCmdCopyImage(_recording.commands(), source->_image, VK_IMAGE_LAYOUT_GENERAL, destination->_image, VK_IMAGE_LAYOUT_GENERAL,
                    uint32_t(regions.size()), regions.data());
 }
 bool Transfers::copy(const Place &source, const Place &destination, MTLSize size) {
-    if (!isPlain(source.texture) || !isPlain(destination.texture)) return false;
+    if (!canCopy(source.texture, destination.texture)) return false;
     copy(source.texture, destination.texture, {{
         [source.texture layersOfLevel:source.level slice:source.slice count:1], offset(source.origin),
         [destination.texture layersOfLevel:destination.level slice:destination.slice count:1], offset(destination.origin), extent(size),
@@ -145,7 +188,7 @@ bool Transfers::copy(const Place &source, const Place &destination, MTLSize size
     return true;
 }
 bool Transfers::copy(const Place &source, const Place &destination, NSUInteger slices, NSUInteger levels) {
-    if (!isPlain(source.texture) || !isPlain(destination.texture)) return false;
+    if (!canCopy(source.texture, destination.texture)) return false;
     std::vector<VkImageCopy> regions;
     for (NSUInteger i = 0; i < levels; i++)
         regions.push_back({

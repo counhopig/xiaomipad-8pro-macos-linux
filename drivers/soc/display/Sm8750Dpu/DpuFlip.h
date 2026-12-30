@@ -205,9 +205,8 @@ inline bool sameTarget(const Target &a, const Target &b)
 
 // The surface rules (the 'BGRA' requests NativeGopDisplay sends). Rows and offsets in multiples of 64 bytes is this driver's policy,
 // not a measured DPU limit: the boot framebuffer's 12800 and msm's buffers on this DPU (32-pixel aligned pitch, 128 bytes) satisfy
-// it, an odd surface is copied instead. Only plain 'BGRA' is taken: an '&BGA' frame (27.3's WindowServer framebuffers) arrives here
-// already normalized by its producer (NativeGopDisplay: plane 0's offset, rows and flags as 'BGRA'),
-// since this driver has no plane accessors to repair a top-level layout itself.
+// it, an odd surface is copied instead. NativeGopDisplay normalizes '&BGA' as 'BGRA' before handing it over. Plane 0's flags
+// distinguish ten-bit UBWC from plain BGRA8 rows even when there was a second plane of metadata.
 struct Need {
   uint32_t result = kSm8750DpuFlipShown;
   uint64_t bytes = 0;         // from the offset: the last row's end
@@ -226,6 +225,7 @@ inline Need checkSurface(const Sm8750DpuFlipRequest &r, uint32_t outputWidth = k
   else if (!w || !h || w > 8192 || h > 8192 || !scale::cropFits(r.sourceX, r.sourceY, w, h) ||
            uint64_t(r.sourceX) + w > r.width || uint64_t(r.sourceY) + h > r.height) n.result = kSm8750DpuFlipSize;
   else if (r.rowBytes > 0xffff || r.width > r.rowBytes / 4 || r.rowBytes % kRowAlign) n.result = kSm8750DpuFlipStride;
+  else if (r.flagsBytes && !r.flagsRowBytes) n.result = kSm8750DpuFlipStride;
   else if (r.offset % kRowAlign) n.result = kSm8750DpuFlipAlign;
   if (n.result != kSm8750DpuFlipShown) return n;
   n.bytes = (uint64_t(r.sourceY) + h - 1) * r.rowBytes + (uint64_t(r.sourceX) + w) * 4;
@@ -571,7 +571,8 @@ class Flipper {
       if (ps.multirect) hw.wr(b + kSrc1Addr, rectAddress(ps.offset[1], t));
       hw.wr(b + kYStride0, ps.multirect ? t.stride << 16 | t.stride : (ps.ystride0 & 0xffff0000u) | t.stride);
       const uint32_t clear = t.surface ? path.clear : 0;
-      hw.wr(b + kSrcFormat, compressed ? (ps.format[0] & ~(clear | ubwc::kFormatFrameMask)) | ubwc::kFormatFrameUbwc : ps.format[0] & ~clear);
+      hw.wr(b + kSrcFormat, compressed ? (ps.format[0] & ~(clear | ubwc::kFormatFrameMask)) | ubwc::kFormatFrameUbwc | ubwc::kFormatTenBit
+                                      : ps.format[0] & ~clear);
       if (ps.multirect) hw.wr(b + kSrcFormatRec1, ps.format[1] & ~clear);
     }
     // Follow staged values, not current: rollback must restore a failed flush too.

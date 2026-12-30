@@ -56,6 +56,17 @@ static void check_scaled_reply(uint32_t width, uint32_t height, uint32_t flags)
     assert(memcmp(first, expected, sizeof sample) == 0);
     assert(memcmp(last, expected, sizeof sample) == 0);
 
+    // UBWC must pass through Decompress.m first. Its BGR10A2 rows have blue in the low ten bits.
+    reply->format = GOP_SHOT_UBWC;
+    assert(gop_shot_decode_reply(reply, total, GOP_SHOT_LAYOUT_AUTO, &layout) == EPROTO);
+    reply->format = GOP_SHOT_ARGB2101010;
+    const uint8_t packed[] = {0x00, 0x03, 0xf8, 0xff}, rgb[] = {255, 128, 191, 255};
+    memcpy(first, packed, sizeof packed);
+    memcpy(last, packed, sizeof packed);
+    assert(gop_shot_decode_reply(reply, total, GOP_SHOT_LAYOUT_AUTO, &layout) == 0);
+    assert(layout == GOP_SHOT_LAYOUT_PACKED10 && reply->flags == flags);
+    assert(memcmp(first, rgb, sizeof rgb) == 0 && memcmp(last, rgb, sizeof rgb) == 0);
+
     // Mismatched byte length or boot source claiming non-native dimensions must fail with EPROTO.
     assert(gop_shot_decode_reply(reply, total - 4, GOP_SHOT_LAYOUT_AUTO, &layout) == EPROTO);
     if (width != GOP_SHOT_WIDTH || height != GOP_SHOT_HEIGHT) {

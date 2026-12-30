@@ -84,11 +84,14 @@ struct Display : DpuModel {
     if (now(b + sm8750dpu::kSrcFormat) & output::kSolidFill) return true;
     const uint32_t sx = x - (at & 0xffffu) + (source & 0xffffu), sy = y - (at >> 16) + (source >> 16), start = now(b + kSrc0Addr);
     if ((now(b + sm8750dpu::kSrcFormat) & ubwc::kFormatFrameMask) == ubwc::kFormatFrameUbwc) {
+      if (!(now(b + sm8750dpu::kSrcFormat) & (1u << 14))) wrong("compressed scanout without DX");
+      if (now(b + sm8750dpu::kUbwcStatic) != 0x40000000u) wrong("wrong UBWC control for ten-bit RGB");
       for (const ubwc::Word &w : ubwc::kPipeWords)
         if (now(b + w.offset) != w.value || !(now(b + sm8750dpu::kOpMode) & ubwc::kOpModeDecompress)) wrong("compressed rows on a pipe set for plain ones");
       fetchAt(now(b + kSrc2Addr) + sy / 4 * now(b + kYStride1) + sx / 16);
       *pa = fetchAt(start + sy / 4 * 4 * (now(b + kYStride0) & 0xffffu) + sx / 16 * 256);
     } else {
+      if (now(b + sm8750dpu::kSrcFormat) & (1u << 14)) wrong("DX on plain scanout");
       *pa = fetchAt(start + sy * (now(b + kYStride0) & 0xffffu) + sx * 4);
     }
     return true;

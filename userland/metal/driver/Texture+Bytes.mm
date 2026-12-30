@@ -3,6 +3,22 @@
 #import "Buffer.h"
 #import "Texture.h"
 
+#include <vector>
+
+namespace {
+
+// A texel of the compositor's frames, red in the lowest bits, and the BGRA8 one that a client has for it.
+uint32_t eightBit(uint32_t texel) {
+    const auto channel = [&](int shift) { return ((texel >> shift & 1023) * 255 + 511) / 1023; };
+    return (texel >> 30) * 85 << 24 | channel(0) << 16 | channel(10) << 8 | channel(20);
+}
+uint32_t tenBit(uint32_t texel) {
+    const auto channel = [&](int shift) { return ((texel >> shift & 255) * 1023 + 127) / 255; };
+    return ((texel >> 24) * 3 + 127) / 255 << 30 | channel(0) << 20 | channel(8) << 10 | channel(16);
+}
+
+}  // namespace
+
 @implementation AdrenoTexture (Bytes)
 
 - (void)copy:(char *)bytes
@@ -25,6 +41,25 @@
             char *line = bytes + y * bytesPerRow;
             memcpy(toTexture ? row : line, toTexture ? line : row, rowBytes);
         }
+        return;
+    }
+    if (_tenBit) {                                     // two dimensions, one level
+        std::vector<uint32_t> texels(region.size.width * rows);
+        const auto forEach = [&](auto &&convert) {
+            for (NSUInteger y = 0; y < rows; y++)
+                for (NSUInteger x = 0; x < region.size.width; x++)
+                    convert(texels[y * region.size.width + x], bytes + y * bytesPerRow + x * sizeof(uint32_t));
+        };
+        if (toTexture) forEach([](uint32_t &texel, const char *word) { memcpy(&texel, word, sizeof texel), texel = tenBit(texel); });
+        [self move:reinterpret_cast<char *>(texels.data())
+                       as:info
+              bytesPerRow:rowBytes
+            bytesPerImage:rowBytes * rows
+                   region:region
+                    level:level
+                    slice:slice
+                toTexture:toTexture];
+        if (!toTexture) forEach([](uint32_t texel, char *word) { texel = eightBit(texel), memcpy(word, &texel, sizeof texel); });
         return;
     }
     if (!coded) return [self move:bytes as:info bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage region:region level:level slice:slice toTexture:toTexture];
