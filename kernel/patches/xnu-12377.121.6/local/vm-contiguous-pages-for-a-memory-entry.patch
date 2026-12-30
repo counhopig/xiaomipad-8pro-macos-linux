@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 00:35:58 +0800
+Subject: [PATCH] vm: contiguous pages for a memory entry
+
+Adapted from yzddmr6/onepluspad-2pro-macos
+5c56a77413751b479c6e9da84e9ea889be057cf3 (APSL-2.0).
+Keep wired runs alive through the named object for future guest mappings.
+Restrict population to whole-object entries and reject overlap before
+inserting any page, releasing the unused wired run on failure.
+
+diff --git a/osfmk/vm/vm_memory_entry.c b/osfmk/vm/vm_memory_entry.c
+index a92c3c0..0763256 100644
+--- a/osfmk/vm/vm_memory_entry.c
++++ b/osfmk/vm/vm_memory_entry.c
+@@ -41,6 +41,8 @@
+ #include <vm/vm_object_internal.h>
+ #include <vm/vm_iokit.h>
+ #include <vm/vm_map_lock_internal.h>
++#include <vm/cpm_internal.h>
++#include <vm/vm_page_internal.h>
+ 
+ static void mach_memory_entry_no_senders(ipc_port_t, mach_port_mscount_t);
+ 
+@@ -2384,6 +2386,80 @@ vm_convert_port_to_copy_object(
+ 	return vm_named_entry_to_vm_object(named_entry);
+ }
+ 
++/*
++ *	Routine:	mach_memory_entry_populate_contiguous
++ *	Purpose:
++ *		Give a range of a new memory entry (MAP_MEM_NAMED_CREATE) its
++ *		pages: zeroed, wired, physically contiguous and aligned to the
++ *		range's size, a power of two.  They are ordinary pages of the
++ *		entry's object, freed with it, so a driver that hands them to
++ *		a hypervisor only has to keep its reference on the entry.
++ *		KERN_NO_SPACE: there are no such pages; smaller ranges may do.
++ *	Conditions:
++ *		Caller holds the send right and keeps the new entry unpublished
++ *		until all runs have been populated. No mappings or faults yet.
++ */
++kern_return_t
++mach_memory_entry_populate_contiguous(
++	ipc_port_t              port,
++	memory_object_offset_t  offset,
++	vm_size_t               size,
++	ppnum_t                *first)
++{
++	vm_named_entry_t entry = vm_convert_port_to_named_entry(port);
++	vm_object_t     object;
++	vm_page_t       page, next;
++	kern_return_t   kr;
++
++	if (!entry || !entry->is_object || entry->offset || entry->data_offset || !first) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	object = vm_named_entry_to_vm_object(entry);
++	if (object == VM_OBJECT_NULL || !object->internal || entry->size != object->vo_size ||
++	    size < PAGE_SIZE || (size & (size - 1)) || page_aligned(offset) == FALSE ||
++	    offset > object->vo_size || size > object->vo_size - offset) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	/* Wait once: TH_OPT_VMPRIV can return immediately with one free page. */
++	if (vm_page_free_count < vm_page_free_target) {
++		if (!vm_page_wait(THREAD_ABORTSAFE)) {
++			return KERN_ABORTED;
++		}
++		if (vm_page_free_count < vm_page_free_target) {
++			return KERN_RESOURCE_SHORTAGE;
++		}
++	}
++	kr = cpm_allocate(size, &page, 0, (ppnum_t)(atop(size) - 1), TRUE, KMA_ZERO);
++	if (kr != KERN_SUCCESS) {
++		return kr;
++	}
++
++	/* Check the whole run before inserting any pages, including on retries. */
++	vm_object_lock(object);
++	for (vm_size_t i = 0; i < size; i += PAGE_SIZE) {
++		if (vm_page_lookup(object, offset + i) != VM_PAGE_NULL) {
++			vm_object_unlock(object);
++			while (page != VM_PAGE_NULL) {
++				next = NEXT_PAGE(page);
++				*NEXT_PAGE_PTR(page) = VM_PAGE_NULL;
++				VM_PAGE_FREE(page);
++				page = next;
++			}
++			return KERN_MEMORY_PRESENT;
++		}
++	}
++	*first = VM_PAGE_GET_PHYS_PAGE(page);
++	for (; page != VM_PAGE_NULL; page = next, offset += PAGE_SIZE) {
++		next = NEXT_PAGE(page);
++		*NEXT_PAGE_PTR(page) = VM_PAGE_NULL;
++		vm_page_insert_wired(page, object, offset, VM_KERN_MEMORY_HV);
++		page->vmp_busy = FALSE;
++	}
++	vm_object_unlock(object);
++	return KERN_SUCCESS;
++}
++
+ #pragma mark - tests
+ #if DEBUG || DEVELOPMENT
+ 
+diff --git a/osfmk/vm/vm_memory_entry_xnu.h b/osfmk/vm/vm_memory_entry_xnu.h
+index 04f7cb5..d38ec3c 100644
+--- a/osfmk/vm/vm_memory_entry_xnu.h
++++ b/osfmk/vm/vm_memory_entry_xnu.h
+@@ -37,6 +37,11 @@
+ __BEGIN_DECLS
+ 
+ extern void mach_memory_entry_port_release(ipc_port_t port);
++extern kern_return_t mach_memory_entry_populate_contiguous(
++	ipc_port_t              port,
++	memory_object_offset_t  offset,
++	vm_size_t               size,
++	ppnum_t                *first);
+ extern vm_named_entry_t mach_memory_entry_from_port(ipc_port_t port);
+ extern struct vm_named_entry *mach_memory_entry_allocate(ipc_port_t *user_handle_p);
+ 

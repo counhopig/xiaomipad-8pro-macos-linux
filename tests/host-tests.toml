@@ -2130,6 +2130,22 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 '''
 
 [[test]]
+name = "kernel-named-memory"
+paths = [
+  "kernel/patches/xnu-12377.121.6/local/vm-contiguous-pages-for-a-memory-entry.patch",
+  "tests/kernel/test_named_memory.c",
+]
+run = '''
+patch=kernel/patches/xnu-12377.121.6/local/vm-contiguous-pages-for-a-memory-entry.patch
+sed -n '/^+extern kern_return_t mach_memory_entry_populate_contiguous(/,/^+.*);$/s/^+//p' "$patch" > "$OUT/entry.h"
+test -s "$OUT/entry.h"
+sed -n '/^+kern_return_t$/,/^+}$/s/^+//p' "$patch" >> "$OUT/entry.h"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" tests/kernel/test_named_memory.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "kernel-fault-range"
 paths = [
   "kernel/patches/xnu-12377.121.6/local/vm-lock-one-kernel-page-for-a-fault-in-a-map-of-larger-pages.patch",
