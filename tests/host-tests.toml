@@ -2611,6 +2611,8 @@ name = "gunyah-lifetime"
 paths = ["drivers/soc/virt/"]
 run = '''
 src=drivers/soc/virt
+sed -n '/^  bool wait(/,/^  }/p' "$src/GunyahRm.h" > "$OUT/wait.inc"
+sed -n '/^bool gunyahCanPoll(/,/^}/p' "$src/GunyahScheduler.c" > "$OUT/scheduler.inc"
 sed -n '/^void Rm::received(/,/^}/p' "$src/GunyahRm.cpp" > "$OUT/received.inc"
 sed -n '/^void Machine::setStatus(/,/^}/p' "$src/GunyahMachine.cpp" > "$OUT/status.inc"
 sed -n '/^void Rm::setAsleep(/,/^}/p' "$src/GunyahRm.cpp" > "$OUT/sleep.inc"
@@ -2620,12 +2622,14 @@ sed -n '/^struct NamedRam {/,/^IOReturn Machine::allocate(/{ /Machine::allocate(
 sed -n '/^IOReturn Machine::give(/,/^}/p' "$src/GunyahMachine.cpp" > "$OUT/give.inc"
 sed -n '/^bool Machine::takeDown()/,/^}/p' "$src/GunyahMachine.cpp" > "$OUT/teardown.inc"
 sed -n '/^class Sm8750GunyahClient final/,/^};/p; /^IOReturn Sm8750Gunyah::newUserClient(/,/^extern "C" int native_kext_start/{ /native_kext_start/d; p; }' "$src/Sm8750Gunyah.cpp" |
-  sed 's/asm volatile.*/count = 0; hz = 1;/' > "$OUT/client.inc"
+  sed 's/asm volatile.*/count = 0; hz = 1;/; /^class Sm8750GunyahClient final/s/$/ public:/' > "$OUT/client.inc"
 sed -n '/^IOReturn Machine::boot(/,/^}/p' "$src/GunyahMachine.cpp" | sed '/asm volatile/d' > "$OUT/boot.inc"
 cc -std=c11 -Wall -Wextra -Werror -I"$src" -c "$src/tests/named_client.c" -o "$OUT/client.o"
-c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -I"$src" -I"$OUT" "$src/tests/lifetime_host.cpp" -o "$OUT/t"
-"$OUT/t"
+for poll in 0 1; do
+  c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DGUNYAH_POLL=$poll \
+    -I"$src" -I"$OUT" "$src/tests/lifetime_host.cpp" -o "$OUT/t" || exit 1
+  "$OUT/t" || exit 1
+done
 '''
 
 [[test]]

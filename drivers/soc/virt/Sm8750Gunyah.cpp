@@ -25,10 +25,17 @@ class Sm8750Gunyah final : public IOService {
 };
 OSDefineMetaClassAndFinalStructors(Sm8750Gunyah, IOService);
 
+#if GUNYAH_POLL
+extern "C" bool gunyahCanPoll();
+#endif
+
 class Sm8750GunyahClient final : public IOUserClient {
   OSDeclareFinalStructors(Sm8750GunyahClient);
   Machine machine;
   task_t owner;   // retained only for type 1
+#if GUNYAH_POLL
+  uint32_t pollUs[Machine::kVcpus];  // Exclusive to the current run() for this index.
+#endif
   uint8_t answerBytes[Machine::kVcpus];
   IOReturn startImage(IOExternalMethodArguments *args);
   IOReturn namedMethod(uint32_t selector, IOExternalMethodArguments *args);
@@ -170,6 +177,31 @@ IOReturn Sm8750GunyahClient::begin(uint64_t dtbOffset, uint64_t dtbBytes, uint64
   return rc;
 }
 
+#if GUNYAH_POLL
+// One window per trap. Keep the active QoS vote while polling, with no locks held.
+// A changed generation includes Stop, VM exit and system wake. Recheck in run().
+static bool pollWake(Line *line, uint32_t seen, uint64_t deadline, uint32_t &window)
+{
+  constexpr uint32_t limit = 200;
+  if (!window) window = 10;
+  uint64_t ticks;
+  clock_interval_to_absolutetime_interval(window, kMicrosecondScale, &ticks);
+  const uint64_t start = mach_absolute_time();
+  for (unsigned i = 0; i < 8192; ++i) {
+    if (!gunyahCanPoll()) return false;
+    const uint64_t now = mach_absolute_time();
+    if (deadline && now >= deadline) return true;
+    if (now - start >= ticks) break;
+    if (line->now() != seen) {
+      window = window < limit / 2 ? window * 2 : limit;
+      return true;
+    }
+  }
+  window = window > 1 ? window / 2 : 1;
+  return false;
+}
+#endif
+
 IOReturn Sm8750GunyahClient::run(uint64_t index, uint64_t value, uint64_t *out)
 {
   IOLockLock(lock);
@@ -193,6 +225,9 @@ IOReturn Sm8750GunyahClient::run(uint64_t index, uint64_t value, uint64_t *out)
 
   const Vcpu &vcpu = machine.vcpus[index];
   sm8750CpuQosBegin(idlePort, idle);
+#if GUNYAH_POLL
+  bool mayPoll = owner;
+#endif
   uint64_t resume = value;
   IOReturn rc = kIOReturnSuccess;
   out[0] = kSm8750GunyahEventNone;
@@ -210,9 +245,13 @@ IOReturn Sm8750GunyahClient::run(uint64_t index, uint64_t value, uint64_t *out)
       // The RM stops the vCPUs of an exiting machine before its notification arrives; Linux waits 500 ms for it.
       uint64_t deadline;
       clock_interval_to_deadline(500, kMillisecondScale, &deadline);
+      sm8750CpuQosEnd(idlePort, idle);
       bool aborted = false;
-      for (uint32_t last = seen; !aborted && machine.status == kRunning && mach_absolute_time() < deadline; last = vcpu.line->now())
+      for (uint32_t last = seen; !aborted && machine.status == kRunning &&
+           !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) && mach_absolute_time() < deadline; last = vcpu.line->now())
         aborted = !vcpu.line->wait(last, deadline);
+      sm8750CpuQosBegin(idlePort, idle);
+      if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) continue;
       if (aborted) break;
       if (machine.status == kRunning) {
         IOLog("Sm8750Gunyah: vCPU %llu: %lld\n", index, int64_t(r.x[0]));
@@ -253,6 +292,12 @@ IOReturn Sm8750GunyahClient::run(uint64_t index, uint64_t value, uint64_t *out)
       break;
     }
     rm.follow(vcpu.line);
+#if GUNYAH_POLL
+    if (mayPoll && (r.x[1] == kExpectsWakeup || r.x[1] == kExpectsWakeupOrTimeout)) {
+      mayPoll = false;
+      if (pollWake(vcpu.line, seen, deadline, pollUs[index])) continue;
+    }
+#endif
     sm8750CpuQosEnd(idlePort, idle);
     const bool woken = vcpu.line->wait(seen, deadline);
     sm8750CpuQosBegin(idlePort, idle);

@@ -44,11 +44,9 @@ struct Line {
   bool wait(uint32_t seen, uint64_t deadline, wait_interrupt_t interruptible = THREAD_ABORTSAFE)
   {
     const event_t event = (event_t)(uintptr_t)&generation;
-    assert_wait_deadline(event, interruptible, deadline);
-    if (now() != seen) {
-      clear_wait(current_thread(), THREAD_AWAKENED);
-      return true;
-    }
+    if (assert_wait_deadline(event, interruptible, deadline) == THREAD_INTERRUPTED) return false;
+    // If an abort beat clear_wait, collect the actual wait result below.
+    if (now() != seen && clear_wait(current_thread(), THREAD_AWAKENED) == KERN_SUCCESS) return true;
     return thread_block(THREAD_CONTINUE_NULL) != THREAD_INTERRUPTED;
   }
   static void interrupt(void *line) { static_cast<Line *>(line)->kick(); }

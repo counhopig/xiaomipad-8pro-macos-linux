@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Exercise the driver's actual buffer and teardown methods with synchronous RM and IOKit doubles.
 #include <cassert>
+#include <initializer_list>
 #include <cstring>
 #include "GunyahAbi.h"
 #include "GunyahMemory.h"
@@ -76,7 +77,7 @@ static void mach_memory_entry_port_release(unsigned port) { assert(port); ++rele
 static bool gunyahEntryAlone(unsigned) { return mappings == 0; }
 static void *thread_call_allocate_with_options(void (*)(void *, void *), void *p, int, int) { return p; }
 static void thread_call_free(void *p) { assert(p && !pending); }
-static void clock_interval_to_deadline(int, int, uint64_t *d) { *d = 1; }
+static void clock_interval_to_deadline(int, int, uint64_t *d) { *d = 500; }
 static void thread_call_enter_delayed(void *p, uint64_t) { assert(!pending); pending = p; }
 
 static bool shortRead;
@@ -130,12 +131,13 @@ static void IOLockLock(int) { assert(!locked); locked = true; }
 static void IOLockUnlock(int) { assert(locked); locked = false; }
 
 static bool clientLocked;
+#include "wait_host.h"
 struct Line {
   unsigned intid;
   bool used, stranded;
   unsigned generation = 0;
   unsigned now() const { return generation; }
-  bool wait(unsigned, uint64_t) { return false; }
+#include "wait.inc"
   void kick() { assert((locked || clientLocked) && enabled[intid]); ++generation; }
 };
 using IOMemoryDescriptor = IOBufferMemoryDescriptor;
@@ -191,7 +193,7 @@ struct Rm {
 static Rm rm;
 #include "give.inc"
 #include "sleep.inc"
-using event_t = uintptr_t;
+
 static Machine *expected;
 static uint16_t expectedType;
 static uint8_t expectedStatus = kExited;

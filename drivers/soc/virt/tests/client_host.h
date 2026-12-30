@@ -8,11 +8,11 @@ enum { kIOReturnNotPrivileged = 20, kIOReturnUnsupported, kIOReturnError, kIORet
        kIOReturnDeviceError, kIOReturnNotFound, kIOClientPrivilegeAdministrator, kIOUserClientDefaultLockingKey,
        kIODirectionOut, THREAD_UNINT, page_size = 4096 };
 constexpr uint64_t NSEC_PER_SEC = 1000000000;
-static uint64_t mach_absolute_time() { return 1; }
+#include "poll_host.h"
 static void nanoseconds_to_absolutetime(uint64_t n, uint64_t *p) { *p = n; }
 static void clock_absolutetime_interval_to_deadline(uint64_t n, uint64_t *p) { *p = n; }
-static void sm8750CpuQosBegin(int, int) {}
-static void sm8750CpuQosEnd(int, int) {}
+static void sm8750CpuQosBegin(int, int) { assert(!qos); qos = true; }
+static void sm8750CpuQosEnd(int, int) { assert(qos); qos = false; }
 static uint64_t IOMin(uint64_t a, uint64_t b) { return a < b ? a : b; }
 using IOLock = int;
 static IOLock *IOLockAlloc() { return new int; }
@@ -81,12 +81,16 @@ static int copyout(const void *src, uintptr_t at, size_t n)
 }
 struct Registers { uint64_t x[5]; };
 static Registers result;
+static bool kickOnRun, *stopOnRun;
 static uint64_t answer;
 static Registers hvc(uint64_t call, uint64_t cap, uint64_t value)
 {
   if (call == kBellSend) { assert(cap == 88 && value == 1); return {}; }
   assert(call == kVcpuRun && cap == 99 && rm.machines->resumeMask == 1);
   answer = value;
+  assert(qos && !locked && !clientLocked);
+  if (stopOnRun) *stopOnRun = true;
+  if (kickOnRun) { ++rm.lines[0].generation; kickOnRun = false; }
   return result;
 }
 int Machine::allocate(uint64_t, uint64_t) { assert(false); return 0; }
@@ -203,6 +207,7 @@ static void clientTests()
       assert(trap(0, 0, reinterpret_cast<void *>(8)) == kIOReturnVMError);
       event = {};
       auto run = [&] { return trap(0, 0, &event); };
+#include "poll_cases.inc"
       result = {{0, kMmioWrite, UINT64_MAX - 7, 8, 0}};
       assert(run() == kIOReturnDeviceError);
       result = {{0, kMmioRead, 32, 3, 0}};
@@ -223,7 +228,17 @@ static void clientTests()
       failOut = true;
       assert(run() == kIOReturnVMError);
       failOut = false;
-      if (scenario != 6) {
+      if (scenario == 6) {
+        // Stop published while EL2 returns an error. Close must find no live run.
+        auto *c = static_cast<Sm8750GunyahClient *>(client);
+        stopOnRun = &c->stopping;
+        result = {{99}};
+        tick = 0;
+        unsigned beforeWait = waits;
+        assert(!run() && event.event == kSm8750GunyahEventExit && !event.value);
+        assert(!qos && !c->running && !rm.machines->resumeMask && waits == beforeWait);
+        stopOnRun = nullptr;
+      } else {
         expected = rm.machines;
         expectedType = uint16_t(scenario - 1);
         rm.assembler.first = {kRpcApi, kTypeNotification, 0, kNotifyVmExited};
