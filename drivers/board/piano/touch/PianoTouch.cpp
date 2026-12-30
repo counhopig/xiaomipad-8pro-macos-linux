@@ -2714,6 +2714,7 @@ FrameResult PianoTouch::penFrame(const uint8_t *packet, uint32_t payload)
   const auto event = touchpen::sample(sol.pen, sol.tipDown, fRotation.shown, bounds, gPenBle.read(now),
                                  sol.tip.xQ8 - sol.pen.point.x * 256, sol.tip.yQ8 - sol.pen.point.y * 256);
   if (fPenSvc->emitPen(event)) {
+    if (event.tipDown) gGpuBoost.note();
     fPen.last = event;
     fPen.lastPoint = now;
   }

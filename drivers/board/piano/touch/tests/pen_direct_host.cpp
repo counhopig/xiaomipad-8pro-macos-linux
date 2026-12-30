@@ -253,10 +253,18 @@ static void palmAndTimeout()
 
 #ifdef PIANO_TEST_PEN_METHODS
 #include "StylusPacket.h"
+#include "InputBoostWindow.h"
 #include "TouchPace.h"
 
 // Kernel-facing dependencies of the three methods built by the host manifest.
 struct PianoTouch {
+  struct {
+    touchboost::InputBoostWindow window{};
+    unsigned requests = 0;
+    uint64_t ns = 1;
+    void note() { if (window.admit(ns)) ++requests; }
+  } gGpuBoost;
+  bool reject = false;
   Stroke fPen;
   Mailbox gPenBle;
   TouchPower fPower;
@@ -282,6 +290,7 @@ struct PianoTouch {
   FrameResult penFrame(const uint8_t *, uint32_t);
   bool emitPen(const Event &e)
   {
+    if (reject) return false;
     dispatcher.send(e, now, [&](int type, NXEventData &data) {
       assert(count < 8);
       types[count++] = type;
@@ -289,12 +298,13 @@ struct PianoTouch {
     });
     return true;
   }
-  void frame(int x)
+  void frame(int x, bool hover = false)
   {
     using namespace fixture;
     reset();
     if (x < 0) packet[80] = 1;
     else {
+      if (hover) packet[80] = 1;
       peak(false, x, 5);
       peak(true, x + 1, 6);
     }
@@ -304,6 +314,32 @@ struct PianoTouch {
   }
 };
 #include "PenMethods.inc"
+
+static void penBoost()
+{
+  PianoTouch p;
+  p.frame(-1);
+  p.frame(5, true);
+  assert(!p.fPen.last.tipDown && !p.gGpuBoost.requests);
+  p.reject = true;
+  p.frame(5);
+  assert(!p.gGpuBoost.requests);
+  p.reject = false;
+  p.frame(5);
+  assert(p.gGpuBoost.requests == 1);
+  p.gGpuBoost.ns += 49999999;
+  p.frame(6);
+  assert(p.gGpuBoost.requests == 1);
+  ++p.gGpuBoost.ns;
+  p.frame(7);
+  assert(p.gGpuBoost.requests == 2);
+  p.gGpuBoost.ns += 64000000;
+  p.frame(-1);
+  p.fStopping = true;
+  p.frame(8);
+  p.releasePen();
+  assert(!p.fPen.last.inRange && p.gGpuBoost.requests == 2);
+}
 
 static void bleBetweenFrames()
 {
@@ -352,6 +388,7 @@ int main()
   dispatch();
   quickReland();
 #ifdef PIANO_TEST_PEN_METHODS
+  penBoost();
   bleBetweenFrames();
   unknownPanel();
   puts("pen driver: BLE between SPI frames and unknown panel in four rotations passed");

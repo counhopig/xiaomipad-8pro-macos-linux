@@ -6,12 +6,14 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include "InputBoostWindow.h"
 
 namespace pianogpuboost {
 struct InputBoostSender {
   IOService *gpu;
   const OSSymbol *function;
-  uint64_t lastNs, nextLookupNs;
+  touchboost::InputBoostWindow window;
+  uint64_t nextLookupNs;
   bool off;
 
   void note()
@@ -19,8 +21,7 @@ struct InputBoostSender {
     if (off) return;
     uint64_t now = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &now);
-    if (lastNs && now - lastNs < 50000000ull) return;
-    lastNs = now;
+    if (!window.admit(now)) return;
     if (!gpu) {
       if (now < nextLookupNs) return;
       nextLookupNs = now + 2000000000ull;
