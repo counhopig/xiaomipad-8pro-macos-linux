@@ -19,7 +19,8 @@
 //     ramps that are scaled copies of each other are a PCC diagonal exactly (scale of the brightest channel = 1.0).
 // The matrix is linear light (a display pipeline applies it between de-gamma and re-gamma) and the PCC works on the encoded values:
 // encode() converts it (sm8750-dpu-pcc-encode=0: as sent). B1d clamps negative coefficients to 0 unless
-// sm8750-dpu-pcc-negative=1. M4 uses 18-bit two's complement by default.
+// sm8750-dpu-pcc-negative=1. M4 uses 18-bit two's complement by default. encode() is exact for greys only: location 9's matrix goes to
+// the pipes' UCSC instead (DpuUcsc.h).
 #pragma once
 #include "DpuSlices.h"
 
@@ -268,9 +269,10 @@ struct Apply {
   uint32_t enable[kDsppCount] = {};
   uint32_t readback[kDsppCount][3][3] = {};   // [DSPP][output][input]
 };
-// Stage all DSPPs before the CTL flush at the next frame start, then read back each DSPP.
+// Stage all DSPPs before the CTL flush at the next frame start, then read back each DSPP. pipes: the CTL_FLUSH bits of pipes the caller
+// staged, for the same frame.
 template <class Io>
-Apply applyPrograms(Io &io, const LivePath &p, const Program (&programs)[kDsppCount])
+Apply applyPrograms(Io &io, const LivePath &p, const Program (&programs)[kDsppCount], uint32_t pipes = 0)
 {
   Apply a;
   a.dspps = p.dspps;
@@ -298,8 +300,8 @@ Apply applyPrograms(Io &io, const LivePath &p, const Program (&programs)[kDsppCo
     a.why = "a PCC staging store was refused";
     return a;
   }
-  wr(ctlReg(unsigned(p.ctl), kCtlFlush), kFlushDspp);
-  a.latchUs = waitFlush(io, unsigned(p.ctl), kFlushDspp, 60000);
+  wr(ctlReg(unsigned(p.ctl), kCtlFlush), kFlushDspp | pipes);
+  a.latchUs = waitFlush(io, unsigned(p.ctl), kFlushDspp | pipes, 60000);
   bool same = true;
   for (unsigned d = 0; d < kDsppCount; ++d) {
     if (!((a.dspps >> d) & 1u)) continue;
@@ -312,7 +314,7 @@ Apply applyPrograms(Io &io, const LivePath &p, const Program (&programs)[kDsppCo
       }
   }
   if (a.refused) a.why = "the store guard refused a store";
-  else if (a.latchUs < 0) a.why = "CTL_FLUSH bit 29 did not clear within 60 ms (are the engines running?)";
+  else if (a.latchUs < 0) a.why = "CTL_FLUSH bit 29 or a pipe's did not clear within 60 ms (are the engines running?)";
   else if (!same) a.why = "a PCC word did not read back";
   else {
     a.ok = true;

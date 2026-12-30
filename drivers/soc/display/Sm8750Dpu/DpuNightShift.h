@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The composed location-9 white-point matrix and independent brightness correction on 27.3.
-// This opt-in path encodes changes relative to the boot reference for the PCC.
+// UCSC applies the boot-relative matrix in linear light before the inherited PCC.
 #pragma once
-#include "DpuPcc.h"
+#include "DpuUcsc.h"
 
 namespace sm8750dpu::pcc {
 
@@ -49,10 +49,12 @@ class NightShift {
   void setCorrection(uint32_t gain) { correction_ = gain; }
   bool neutral() const { return isIdentity(matrix_) && correction_ == kOne; }
 
-  Matrix corrected(const Matrix &base = identity()) const
+  ucsc::Words ucsc() const { return isIdentity(matrix_) ? ucsc::Words{} : ucsc::words(matrix_); }
+  bool corrects() const { return correction_ != kOne; }
+
+  Matrix corrected(const Matrix &base) const
   {
-    // The base holds encoded values already. The limit is above the PCC's range: the clamp to that comes after the gain.
-    Matrix m = multiply(base, encode(matrix_), 48 * kOne);
+    Matrix m = base;
     for (auto &row : m.m)
       for (int32_t &q : row) {
         const int64_t scaled = int64_t(q) * correction_;
@@ -98,11 +100,12 @@ class NightShift {
 struct PanelPcc {
   unsigned dspps = 0;
   Program dspp[kDsppCount]{};
+  ucsc::Words ucsc{};
 };
 
 inline bool same(const PanelPcc &a, const PanelPcc &b)
 {
-  if (a.dspps != b.dspps) return false;
+  if (a.dspps != b.dspps || a.ucsc != b.ucsc) return false;
   for (unsigned d = 0; d < kDsppCount; ++d) {
     if (!((a.dspps >> d) & 1u)) continue;
     if (a.dspp[d].enabled != b.dspp[d].enabled) return false;
@@ -135,9 +138,9 @@ bool capturePanelPcc(Io &io, const LivePath &p, PanelPcc &base)
 
 inline PanelPcc nightShiftPrograms(const PanelPcc &base, const NightShift &state)
 {
-  if (state.neutral()) return base;
-  PanelPcc result{};
-  result.dspps = base.dspps;
+  PanelPcc result = base;
+  result.ucsc = state.ucsc();
+  if (!state.corrects()) return result;
   for (unsigned d = 0; d < kDsppCount; ++d) {
     if (!((base.dspps >> d) & 1u)) continue;
     Matrix baseMatrix = identity();
@@ -153,6 +156,7 @@ inline PanelPcc nightShiftPrograms(const PanelPcc &base, const NightShift &state
 
 struct NightShiftApply {
   Apply result;
+  ucsc::Staged pipes;
   bool attempted = false, restored = false;
 };
 
@@ -161,10 +165,24 @@ NightShiftApply updateNightShift(Io &io, const LivePath &path, const PanelPcc &w
 {
   NightShiftApply update;
   if (!validPanelDspps(path) || path.dspps != wanted.dspps || (!replay && same(wanted, last))) return update;
+  const auto put = [&](const PanelPcc &c) {
+    update.pipes = ucsc::stage(io, unsigned(path.ctl), c.ucsc);
+    Apply a;
+    if (update.pipes.refused) {
+      a.why = "a UCSC store was refused";
+      return a;
+    }
+    a = applyPrograms(io, path, c.dspp, update.pipes.flush);
+    if (a.ok && !ucsc::holds(io, update.pipes, c.ucsc)) {
+      a.ok = false;
+      a.why = "a UCSC control word did not read back";
+    }
+    return a;
+  };
   update.attempted = true;
-  update.result = applyPrograms(io, path, wanted.dspp);
+  update.result = put(wanted);
   if (update.result.ok) last = wanted;
-  else update.restored = applyPrograms(io, path, last.dspp).ok;
+  else update.restored = put(last).ok;
   return update;
 }
 
