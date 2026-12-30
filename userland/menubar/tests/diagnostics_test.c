@@ -27,7 +27,8 @@ static void privacy(void)
     diagAppend(&d, "", 0);
     assert(!d.used);
     diagAppend(&d, blob, sizeof(blob) - 1);
-    assert(!strcmp(d.text, "cpu_percent=21\n/Users/<redacted>\n<redacted>\n<redacted>\nnetwork_errors=0\n"));
+    assert(!strcmp(d.text, "cpu_percent=21\n<redacted>\n<redacted>\n<redacted>\nnetwork_errors=0\n"));
+    assert(!strstr(d.text, "/Users/") && !strstr(d.text, "Jane Doe"));
     assert(d.used == strlen(d.text));
 }
 

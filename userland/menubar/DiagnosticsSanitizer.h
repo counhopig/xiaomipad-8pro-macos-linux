@@ -47,8 +47,6 @@ static inline void diagAppend(Diagnostics *d, const char *src, size_t bytes)
         size_t len = n;
         if (!diagMetric(src, n)) {
             out = "<redacted>";
-            for (size_t i = 0; i + 7 <= n; ++i)
-                if (!memcmp(src + i, "/Users/", 7)) { out = "/Users/<redacted>"; break; }
             len = strlen(out);
         }
         if (len >= room) break;
