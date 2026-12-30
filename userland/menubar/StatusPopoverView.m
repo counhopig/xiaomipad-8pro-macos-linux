@@ -20,20 +20,11 @@ static NSString *LPop(NSString *key) {
     return NSLocalizedString(key, nil);
 }
 
-// The installed owner CLI verifies the root peer and IPC version. FP_PING
-// returns without opening a user client or preparing the sensor.
-static int pingFingerprintBroker(void) {
+static int fingerprintHelper(void) {
     NSString *path = @PIANO_FP_STORAGE_BASE "bin/piano-fp-cli";
     struct stat cli;
     if (lstat(path.fileSystemRepresentation, &cli)) return errno == ENOENT ? -1 : FP_FAILED;
-    if (!fingerprintHelperSafe(&cli)) return FP_FAILED;
-    NSTask *task = [NSTask new];
-    task.executableURL = [NSURL fileURLWithPath:path];
-    task.arguments = @[@"daemon-ping"];
-    task.standardOutput = task.standardError = NSFileHandle.fileHandleWithNullDevice;
-    if (![task launchAndReturnError:NULL]) return FP_FAILED;
-    [task waitUntilExit];
-    return task.terminationReason == NSTaskTerminationReasonExit ? task.terminationStatus : FP_FAILED;
+    return fingerprintHelperSafe(&cli) ? FP_SUCCESS : FP_FAILED;
 }
 
 static NSString *fingerprintStatus(void) {
@@ -51,7 +42,7 @@ static NSString *fingerprintStatus(void) {
     }
     BOOL compatible = [abi isEqual:@(PIANO_FP_ABI_VERSION)];
     switch (fingerprintAvailability(args.bytes, service != 0, compatible ? PIANO_FP_ABI_VERSION : 0,
-                                    pingFingerprintBroker)) {
+                                    fingerprintHelper)) {
         case FingerprintDisabled: return LPop(@"fp.disabled");
         case FingerprintNoDriver: return LPop(@"fp.driver");
         case FingerprintABI: return LPop(@"fp.abi");
@@ -59,7 +50,7 @@ static NSString *fingerprintStatus(void) {
         case FingerprintUnreachable: return LPop(@"fp.unreachable");
         case FingerprintDenied: return LPop(@"fp.denied");
         case FingerprintError: return LPop(@"fp.error");
-        case FingerprintReachable: return LPop(@"fp.reachable");
+        case FingerprintReachable: return nil;
     }
 }
 
@@ -993,6 +984,11 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     // Overview
     NSTextField *_fingerprint;
     NSUInteger _fingerprintRequest;
+    NSButton *_manage;
+    NSDictionary<NSNumber *, NSString *> *_fingers;
+    unsigned _fpFlags;
+    NSTask *_fpTask;
+    NSAlert *_fpProgress;
     PianoFlippedView *_dashboardGroup, *_keyboardRow;
     NSButton *_keyboardButton, *_automaticKeyboard;
     KeyboardState _keyboard;
@@ -1298,12 +1294,122 @@ static PianoDotView *addDot(NSView *parent, CGFloat y, NSColor *color) {
 }
 
 - (void)checkFingerprint {
+    if (!_fpProgress) [self runFingerprint:@[@"summary"]];
+}
+- (void)manageFingerprint:(NSButton *)sender {
+    NSAlert *panel = [NSAlert new];
+    panel.messageText = sender.title;
+    NSPopUpButton *list = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 260, 26)];
+    for (NSNumber *fid in _fingers) {
+        [list addItemWithTitle:[NSString stringWithFormat:@"%@ · %@", fid, _fingers[fid]]];
+        list.lastItem.representedObject = fid.stringValue;
+    }
+    if (_fingers.count) panel.accessoryView = list;
+    [panel addButtonWithTitle:LPop(@"cust.done")];
+    [panel addButtonWithTitle:LPop(@"fp.enroll")];
+    [panel addButtonWithTitle:LPop(@"fp.verify")].enabled = _fingers.count > 0;
+    [panel addButtonWithTitle:LPop(@"fp.rename")].enabled = _fingers.count > 0;
+    [panel addButtonWithTitle:LPop(@"fp.delete")].enabled = _fingers.count > 0;
+    BOOL enabled = _fpFlags & FP_SUDO_ENABLED;
+    [panel addButtonWithTitle:LPop(enabled ? @"fp.disable" : @"fp.enable")].enabled = fpCanToggle(_fpFlags, _fingers.count);
+    NSUInteger ticket = _fingerprintRequest;
+    NSInteger choice = [panel runModal] - NSAlertFirstButtonReturn;
+    if (choice < 1 || choice > 5 || ticket != _fingerprintRequest) return;
+    NSArray *commands = @[@"", @"enroll", @"verify", @"rename", @"delete", enabled ? @"sudo-off" : @"sudo-on"];
+    NSMutableArray *args = [NSMutableArray arrayWithObject:commands[choice]];
+    if (choice == 3 || choice == 4) {
+        NSAlert *confirm = [NSAlert new];
+        confirm.messageText = list.titleOfSelectedItem;
+        NSTextField *name = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+        if (choice == 3) confirm.accessoryView = name;
+        [confirm addButtonWithTitle:LPop(@"switch.cancelButton")];
+        [confirm addButtonWithTitle:panel.buttons[choice].title];
+        [args addObject:list.selectedItem.representedObject];
+        for (;;) {
+            if ([confirm runModal] != NSAlertSecondButtonReturn || ticket != _fingerprintRequest) return;
+            if (choice == 4) break;
+            NSString *value = name.stringValue;
+            NSData *utf8 = [value dataUsingEncoding:NSUTF8StringEncoding];
+            if ([value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length &&
+                fpRenameValid(utf8.bytes, utf8.length)) break;
+            confirm.informativeText = LPop(@"fp.invalidName");
+        }
+        if (choice == 3) [args addObject:name.stringValue];
+    }
+    [self runFingerprint:args];
+}
+- (void)cancelFingerprint:(NSButton *)sender {
+    if (_fpTask.running) [_fpTask terminate];
+    sender.hidden = YES;
+}
+- (void)runFingerprint:(NSArray *)args {
+    BOOL summary = [args.firstObject isEqual:@"summary"];
     NSUInteger request = ++_fingerprintRequest;
+    _manage.hidden = YES;
     _fingerprint.stringValue = LPop(@"fp.checking");
+    NSTask *task = _fpTask = [NSTask new];
+    if (!summary) {
+        _fpProgress = [NSAlert new];
+        _fpProgress.messageText = LPop(@"fp.title");
+        _fpProgress.accessoryView = [NSTextField labelWithString:LPop(@"fp.checking")];
+        [_fpProgress.accessoryView setFrameSize:NSMakeSize(310, 24)];
+        NSButton *cancel = [_fpProgress addButtonWithTitle:LPop(@"switch.cancelButton")];
+        cancel.enabled = NO;
+        cancel.target = self;
+        cancel.action = @selector(cancelFingerprint:);
+        [_fpProgress.window makeKeyAndOrderFront:nil];
+    }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSString *status = fingerprintStatus();
+        NSMutableDictionary *fingers = [NSMutableDictionary dictionary];
+        task.executableURL = [NSURL fileURLWithPath:@PIANO_FP_STORAGE_BASE "bin/piano-fp-cli"];
+        task.arguments = [@[@"--frames"] arrayByAddingObjectsFromArray:args];
+        NSPipe *pipe = task.standardOutput = [NSPipe pipe];
+        FpReply result = {0};
+        if (!status && [task launchAndReturnError:NULL]) {
+            for (;;) {
+                FpReply frame;
+                NSData *data = [pipe.fileHandleForReading readDataOfLength:sizeof(frame)];
+                if (data.length != sizeof(frame)) break;
+                [data getBytes:&frame length:sizeof(frame)];
+                if (frame.version != FP_VERSION) break;
+                if (frame.frame == FP_RESULT) { result = frame; break; }
+                if (frame.frame == FP_FINGER) fingers[@(frame.fid)] = @(frame.name);
+                else dispatch_async(dispatch_get_main_queue(), ^{
+                    if (request != self->_fingerprintRequest) return;
+                    self->_fpProgress.buttons.firstObject.enabled = frame.flags != FP_SAVING;
+                    NSTextField *label = (id)self->_fpProgress.accessoryView;
+                    label.stringValue = frame.frame == FP_PROMPT ? LPop(@"fp.touch") :
+                        frame.flags == FP_RETRY ? LPop(@"fp.retry") : frame.flags == FP_SAVING ? LPop(@"fp.saving") :
+                        [NSString stringWithFormat:LPop(@"fp.lift"), frame.value];
+                });
+            }
+            [task waitUntilExit];
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (request == self->_fingerprintRequest) self->_fingerprint.stringValue = status;
+            int code = fpCompletion(request, self->_fingerprintRequest, result, summary, fingers.count);
+            if (code < 0) return;
+            NSString *message = status ?: (code == FP_BUSY ? LPop(@"fp.busy") :
+                code == FP_UNAVAILABLE ? LPop(@"fp.unreachable") : code == FP_DENIED ? LPop(@"fp.denied") :
+                code == FP_SUCCESS ? LPop(@"cust.done") : LPop(@"fp.error"));
+            if (!summary) {
+                BOOL cancelled = self->_fpProgress.buttons.firstObject.hidden;
+                [self->_fpProgress.window orderOut:nil];
+                self->_fpProgress = nil;
+                [self checkFingerprint];
+                if (cancelled) return;
+                NSAlert *alert = [NSAlert new];
+                alert.messageText = message;
+                if (result.name[0]) alert.informativeText = @(result.name);
+                [alert runModal];
+            } else if (code == FP_SUCCESS) {
+                self->_fingers = fingers;
+                self->_fpFlags = result.flags;
+                self->_fingerprint.stringValue = @"";
+                self->_manage.title = [NSString stringWithFormat:LPop(@"fp.summary"), result.value,
+                    !fpCanToggle(result.flags, result.value) ? @"—" : result.flags & FP_SUDO_ENABLED ? LPop(@"hw.active") : LPop(@"hw.off")];
+                self->_manage.hidden = NO;
+            } else self->_fingerprint.stringValue = message;
         });
     });
 }
@@ -1452,6 +1558,13 @@ static NSTextField *addMetric(NSView *parent, CGFloat x, NSString *name, NSColor
     _storageLabel = addRow(_hwCard, 24, LPop(@"panel.hw.storage"), NULL);
     _hwKvSysVal = addRow(_hwCard, 38, LPop(@"panel.hw.kv.sys"), NULL);
     _fingerprint = addRow(_hwCard, 52, LPop(@"fp.title"), NULL);
+    _manage = [NSButton buttonWithTitle:@"" target:self action:@selector(manageFingerprint:)];
+    _manage.bordered = NO;
+    _manage.hidden = YES;
+    _manage.frame = _fingerprint.frame;
+    _manage.font = _fingerprint.font;
+    _manage.toolTip = LPop(@"fp.reachable");
+    [_fingerprint.superview addSubview:_manage];
     _usbLabel = addRow(_hwCard, 66, LPop(@"panel.hw.reset"), NULL);
     _usbLabel.hidden = _usbLabel.superview.hidden = YES;
 }

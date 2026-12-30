@@ -43,3 +43,18 @@ static inline FingerprintState fingerprintAvailability(const char *args, bool dr
         default: return FingerprintError;
     }
 }
+
+static inline bool fpRenameValid(const char *bytes, size_t length) {
+    char name[FP_NAME_BYTES] = {0};
+    if (!length || length >= sizeof(name) || memchr(bytes, 0, length)) return false;
+    memcpy(name, bytes, length);
+    return strspn(name, " ") < length && fp_name_valid(name);
+}
+static inline bool fpCanToggle(unsigned flags, size_t count) {
+    return count && (flags & FP_PAM_INSTALLED);
+}
+static inline int fpCompletion(uint64_t ticket, uint64_t current, FpReply r, bool summary, size_t count) {
+    if (ticket != current) return -1;
+    if (r.version != FP_VERSION || r.frame != FP_RESULT) return FP_UNAVAILABLE;
+    return summary && r.code == FP_SUCCESS && count != r.value ? FP_FAILED : (int)r.code;
+}

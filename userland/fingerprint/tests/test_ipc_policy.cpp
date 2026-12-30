@@ -15,7 +15,7 @@ static constexpr uid_t root = 0;
 static void permissions() {
     FpRequest req{};
     req.version = FP_VERSION;
-    for (unsigned action = FP_PING; action <= FP_LOCK_VERIFY; ++action) {
+    for (unsigned action = FP_PING; action <= FP_SUMMARY; ++action) {
         req.action = action;
         bool privileged = action == FP_SUDO_CHECK || action == FP_SUDO_VERIFY || action == FP_LOCK_VERIFY;
         req.uid = privileged ? owner : 0;
@@ -59,7 +59,7 @@ static void peer_policy() {
 
     // Management and interactive verify require an unlocked local GUI session.
     for (FpAction act : {FP_ENROLL, FP_VERIFY, FP_DELETE, FP_DELETE_ALL, FP_RENAME,
-                         FP_SUDO_SET, FP_LOCK_SET, FP_LIST, FP_SUDO_VERIFY}) {
+                         FP_SUDO_SET, FP_LOCK_SET, FP_LIST, FP_SUMMARY, FP_SUDO_VERIFY}) {
         assert(fp_peer_policy_allows(act, true, false, false));
         assert(!fp_peer_policy_allows(act, false, false, false));
         assert(!fp_peer_policy_allows(act, true, false, true));

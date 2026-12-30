@@ -56,6 +56,23 @@ class LocalizationTest(unittest.TestCase):
             self.assertEqual(table["fp.reachable"], wording)
             self.assertNotIn("Touch ID", table["fp.title"])
 
+    def test_fingerprint_management(self):
+        keys = "summary enroll verify rename invalidName delete enable disable touch retry saving lift busy".split()
+        for lang in ("en", "zh-Hans", "zh-Hant"):
+            table = self.table(lang)
+            strings = [table["fp." + k] for k in keys]
+            self.assertEqual(len(set(strings)), len(keys))
+            self.assertEqual(SPEC.findall(table["fp.summary"]), ["%u", "%@"])
+            self.assertEqual(SPEC.findall(table["fp.lift"]), ["%u"])
+            self.assertIn("63", table["fp.invalidName"])
+            self.assertIn("UTF-8", table["fp.invalidName"])
+            self.assertNotEqual(table["fp.invalidName"], table["fp.unreachable"])
+            self.assertIn("sudo", table["fp.enable"])
+            self.assertIn("sudo", table["fp.disable"])
+            if lang != "en":
+                for value in strings:
+                    self.assertRegex(value, r"[\u4e00-\u9fff]")
+
     def test_runtime_keys_and_parity(self):
         en, zh = self.table('en'), self.table('zh-Hans')
         hant = self.table('zh-Hant')

@@ -243,3 +243,16 @@
 "fp.error" = "檢查失敗";
 "fp.unreachable" = "無法連線至代理服務";
 "fp.reachable" = "代理服務可連線";
+"fp.summary" = "%u 枚 · sudo %@  ›";
+"fp.enroll" = "錄入指紋";
+"fp.verify" = "驗證指紋";
+"fp.invalidName" = "名稱不能全為空白，不能包含控制字元，且不能超過 63 個 UTF-8 位元組。";
+"fp.rename" = "重新命名";
+"fp.delete" = "刪除指紋";
+"fp.disable" = "停用 sudo 觸控 ID";
+"fp.enable" = "啟用 sudo 觸控 ID";
+"fp.touch" = "輕觸感測器";
+"fp.retry" = "換個角度再試";
+"fp.saving" = "正在儲存指紋…";
+"fp.lift" = "抬起手指 · 還需 %u 次";
+"fp.busy" = "感測器忙碌";

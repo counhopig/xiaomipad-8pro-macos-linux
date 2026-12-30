@@ -92,6 +92,7 @@ FpCode fp_exchange(const FpRequest *req, FpObserver observer, void *ctx, FpReply
     FpCode result = FP_UNAVAILABLE;
     if (!fp_write_packet(fd, req, sizeof(*req), 1000)) goto done;
     unsigned budget = req->action == FP_ENROLL ? 205000 : req->action == FP_VERIFY ? 40000 : 12000;
+    if (fp_requires_auth(req->action)) budget += FP_AUTH_SECONDS * 1000;
     int64_t end = now_ms() + budget;
     const unsigned frames = req->action == FP_ENROLL || req->action == FP_VERIFY ? 2048 : 16;
     for (unsigned i = 0; i < frames; ++i) {

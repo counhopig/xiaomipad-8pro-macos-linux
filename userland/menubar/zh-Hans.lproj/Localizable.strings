@@ -243,3 +243,16 @@
 "fp.error" = "检查失败";
 "fp.unreachable" = "无法连接代理服务";
 "fp.reachable" = "代理服务可连接";
+"fp.summary" = "%u 枚 · sudo %@  ›";
+"fp.enroll" = "录入指纹";
+"fp.verify" = "验证指纹";
+"fp.invalidName" = "名称不能全为空白，不能包含控制字符，且不能超过 63 个 UTF-8 字节。";
+"fp.rename" = "重命名";
+"fp.delete" = "删除指纹";
+"fp.disable" = "停用 sudo 触控 ID";
+"fp.enable" = "启用 sudo 触控 ID";
+"fp.touch" = "轻触传感器";
+"fp.retry" = "换个角度重试";
+"fp.saving" = "正在保存指纹…";
+"fp.lift" = "抬起手指 · 还需 %u 次";
+"fp.busy" = "传感器忙";

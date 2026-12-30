@@ -18,7 +18,7 @@ extern "C" {
 typedef enum {
     FP_PING = 1, FP_STATUS, FP_INIT, FP_PROBE_IRQ, FP_ENROLL, FP_VERIFY, FP_LIST,
     FP_DELETE, FP_DELETE_ALL, FP_RENAME, FP_CANCEL, FP_SUDO_SET, FP_SUDO_CHECK, FP_SUDO_VERIFY,
-    FP_LOCK_SET, FP_LOCK_EVENT, FP_LOCK_VERIFY
+    FP_LOCK_SET, FP_LOCK_EVENT, FP_LOCK_VERIFY, FP_SUMMARY
 } FpAction;
 typedef enum {
     FP_SUCCESS = 0, FP_INVALID, FP_DENIED, FP_BUSY, FP_UNAVAILABLE, FP_TIMEOUT,
@@ -36,6 +36,8 @@ typedef struct {
     char name[FP_NAME_BYTES];
     char message[FP_MESSAGE_BYTES];
 } FpReply;
+enum { FP_AUTH_SECONDS = 60, FP_RETRY = 1, FP_SAVING = 2 }; // piano_fpd.c prompt budget and FP_PROGRESS flags
+bool fp_requires_auth(uint32_t);
 typedef void (*FpObserver)(const FpReply *, void *);
 bool fp_name_valid(const char [FP_NAME_BYTES]);
 FpCode fp_authorize(const FpRequest *, uid_t peer, uid_t owner);

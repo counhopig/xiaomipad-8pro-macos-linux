@@ -243,3 +243,16 @@
 "fp.error" = "Check failed";
 "fp.unreachable" = "Broker unreachable";
 "fp.reachable" = "Broker reachable";
+"fp.summary" = "%u · sudo %@  ›";
+"fp.enroll" = "Enroll Finger";
+"fp.verify" = "Test Fingerprint";
+"fp.invalidName" = "Enter a nonblank name of up to 63 UTF-8 bytes without control characters.";
+"fp.rename" = "Rename";
+"fp.delete" = "Delete Fingerprint";
+"fp.disable" = "Disable Touch ID for sudo";
+"fp.enable" = "Enable Touch ID for sudo";
+"fp.touch" = "Touch the sensor";
+"fp.retry" = "Try another part of your finger";
+"fp.saving" = "Saving fingerprint…";
+"fp.lift" = "Lift your finger · %u remaining";
+"fp.busy" = "Sensor busy";

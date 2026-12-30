@@ -401,6 +401,10 @@ int main(void) {
         NSView *hardware = [controller valueForKey:@"hwCard"];
         assert(fingerprint.superview.superview == hardware && !fingerprint.superview.hidden);
         assert([fingerprint.stringValue isEqual:@"--"]);
+        NSButton *manage = [controller valueForKey:@"manage"];
+        assert(manage.hidden && manage.superview == fingerprint.superview);
+        assert(NSEqualRects(manage.frame, fingerprint.frame));
+        assert(manage.target == controller && manage.action == NSSelectorFromString(@"manageFingerprint:"));
         NSButton *automatic = [controller valueForKey:@"automaticKeyboard"];
         assert(!toggle.enabled && !automatic.enabled);
         [controller updateKeyboard:(KeyboardState){true, false, false, false}];

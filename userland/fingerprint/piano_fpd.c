@@ -3,6 +3,7 @@
 #include "piano_fp_client.h"
 #include "piano_fp_db.h"
 #include <Security/AuthSession.h>
+#include <OpenDirectory/OpenDirectory.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <SystemConfiguration/SystemConfiguration.h>
@@ -176,6 +177,7 @@ static void progress(void *opaque, GfEvent event) {
     if (event.kind != GF_EVENT_PROGRESS && event.kind != GF_EVENT_RETRY && event.kind != GF_EVENT_ENROLLED)
         return;
     FpReply reply = {.frame = FP_PROGRESS, .value = event.remaining};
+    reply.flags = event.kind == GF_EVENT_RETRY ? FP_RETRY : event.kind == GF_EVENT_ENROLLED ? FP_SAVING : 0;
     if (event.kind == GF_EVENT_RETRY)
         snprintf(reply.message, sizeof(reply.message), "Try a different area of your finger (Goodix %u).", event.error);
     else if (event.kind == GF_EVENT_ENROLLED)
@@ -359,12 +361,72 @@ static FpCode status(FpReply *reply) {
     return FP_SUCCESS;
 }
 
+static FpCode send_fingers(Task *task, const FpDb *db) {
+    for (size_t i = 0; i < db->count; ++i) {
+        const FpRecord *record = &db->records[i];
+        FpReply frame = {.frame = FP_FINGER, .gid = record->id.gid, .fid = record->id.fid};
+        memcpy(frame.name, record->name, sizeof(frame.name));
+        if (!emit(task, frame)) return FP_CANCELLED;
+    }
+    return FP_SUCCESS;
+}
+// Prompt in the broker. Neither the CLI nor the socket handles the owner password.
+static bool authenticate(const FpRequest *req) {
+    uid_t uid;
+    CFStringRef name = SCDynamicStoreCopyConsoleUser(NULL, &uid, NULL);
+    if (!name) return false;
+    ODNodeRef node = uid == owner ? ODNodeCreateWithNodeType(NULL, NULL, kODNodeTypeLocalNodes, NULL) : NULL;
+    ODRecordRef record = node ? ODNodeCopyRecord(node, kODRecordTypeUsers, name, NULL, NULL) : NULL;
+    CFRelease(name);
+    if (node) CFRelease(node);
+    if (!record) return false;
+    CFArrayRef ids = ODRecordCopyValues(record, kODAttributeTypeGUID, NULL);
+    uuid_string_t guid;
+    uuid_unparse_upper(owner_uuid, guid);
+    CFStringRef expected = CFStringCreateWithCString(NULL, guid, kCFStringEncodingASCII);
+    bool valid = ids && expected && CFArrayGetCount(ids) == 1 &&
+        CFGetTypeID(CFArrayGetValueAtIndex(ids, 0)) == CFStringGetTypeID() &&
+        CFStringCompare(CFArrayGetValueAtIndex(ids, 0), expected, kCFCompareCaseInsensitive) == kCFCompareEqualTo;
+    if (ids) CFRelease(ids);
+    if (expected) CFRelease(expected);
+    if (!valid) { CFRelease(record); return false; }
+    CFStringRef action = req->action == FP_ENROLL ? CFSTR("Enroll fingerprint · 录入指纹 · 錄入指紋") :
+        req->action == FP_DELETE_ALL ? CFSTR("Delete all fingerprints · 删除全部指纹 · 刪除全部指紋") :
+        req->action == FP_DELETE ? CFSTR("Delete fingerprint · 删除指纹 · 刪除指紋") :
+        req->action == FP_RENAME ? CFSTR("Rename fingerprint · 重命名指纹 · 重新命名指紋") :
+        req->value ? CFSTR("Enable sudo fingerprint · 启用 sudo 指纹 · 啟用 sudo 指紋") :
+        CFSTR("Disable fingerprint policy · 停用指纹策略 · 停用指紋政策");
+    const void *keys[] = {kCFUserNotificationAlertHeaderKey, kCFUserNotificationTextFieldTitlesKey,
+                          kCFUserNotificationAlternateButtonTitleKey};
+    const void *values[] = {action, CFSTR("macOS password · 密码 · 密碼"), CFSTR("Cancel · 取消")};
+    CFDictionaryRef options = CFDictionaryCreate(NULL, keys, values, 3, NULL, NULL);
+    CFUserNotificationRef prompt = options ? CFUserNotificationCreate(NULL, FP_AUTH_SECONDS,
+        CFUserNotificationSecureTextField(0), NULL, options) : NULL;
+    if (options) CFRelease(options);
+    CFOptionFlags flags;
+    bool ok = false;
+    if (prompt && !CFUserNotificationReceiveResponse(prompt, FP_AUTH_SECONDS, &flags) &&
+        flags == kCFUserNotificationDefaultResponse) {
+        CFStringRef password = CFUserNotificationGetResponseValue(prompt, kCFUserNotificationTextFieldValuesKey, 0);
+        ok = password && CFStringGetLength(password) && ODRecordVerifyPassword(record, password, NULL);
+    }
+    if (prompt) CFRelease(prompt);
+    CFRelease(record);
+    return ok && same_owner() && console_owner() && !atomic_load(&screen_locked);
+}
 static FpCode perform(Task *task, const FpRequest *req, FpReply *reply) {
+    if (!keep_going(task)) return FP_CANCELLED;
+    if (req->action == FP_LOCK_SET && req->value) return FP_DENIED;
+    if (fp_requires_auth(req->action) && !authenticate(req)) return FP_DENIED;
     if (!keep_going(task)) return FP_CANCELLED;
     if (req->action == FP_STATUS) return status(reply);
     FpDb db;
     if (!fp_db_read(DB_PATH, owner, &db)) return metadata_error(reply);
     reply->flags |= db.flags;
+    if (req->action == FP_SUMMARY) {
+        reply->value = db.count;
+        return send_fingers(task, &db);
+    }
     if (req->action == FP_SUDO_CHECK)
         return (db.flags & FP_SUDO_ENABLED) && db.count && pam_installed() ? FP_SUCCESS : FP_DENIED;
     if (req->action == FP_SUDO_SET || req->action == FP_LOCK_SET) {
@@ -391,14 +453,8 @@ static FpCode perform(Task *task, const FpRequest *req, FpReply *reply) {
     reply->flags = db.flags | (reply->flags & (FP_PAM_INSTALLED | FP_LOCK_READY));
     switch (req->action) {
         case FP_LIST:
-            for (size_t i = 0; i < db.count; ++i) {
-                const FpRecord *record = &db.records[i];
-                FpReply frame = {.frame = FP_FINGER, .gid = record->id.gid, .fid = record->id.fid};
-                memcpy(frame.name, record->name, sizeof(frame.name));
-                if (!emit(task, frame)) return FP_CANCELLED;
-            }
             reply->value = (uint32_t)(actual - db.count);
-            return FP_SUCCESS;
+            return send_fingers(task, &db);
         case FP_VERIFY: return verify(task, &db, false, reply);
         case FP_SUDO_VERIFY: return verify(task, &db, true, reply);
         case FP_ENROLL: return enroll(task, req, &db, reply);
@@ -466,7 +522,7 @@ static void *serve(void *descriptor) {
             pthread_mutex_lock(&operation);
             active = NULL;
             pthread_mutex_unlock(&operation);
-            last_used = now_ms();
+            if (req.action != FP_SUMMARY) last_used = now_ms();
             pthread_mutex_unlock(&hardware);
         }
     }

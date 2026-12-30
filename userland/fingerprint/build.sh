@@ -10,7 +10,7 @@ cc=("${CC:-clang}" -target arm64e-apple-macos26.0 -isysroot "$sdk" -std=c17 -O2 
 if [[ $(uname) != Darwin ]]; then cc+=(--ld-path=/opt/apple-toolchain/bin/aarch64-apple-darwin-ld); fi
 ipc=(piano_ipc.c piano_ipc_policy.c)
 "${cc[@]}" piano_fpd.c piano_fp_client.c piano_gfpia.c piano_fp_db.c "${ipc[@]}" \
-    -lbsm -framework Security -framework IOKit -framework CoreFoundation -framework SystemConfiguration -o "$out/piano_fpd"
+    -lbsm -framework OpenDirectory -framework Security -framework IOKit -framework CoreFoundation -framework SystemConfiguration -o "$out/piano_fpd"
 "${cc[@]}" piano_fp_cli.c "${ipc[@]}" -o "$out/piano-fp-cli"
 "${cc[@]}" piano_lock_agent.c "${ipc[@]}" -framework IOKit -framework CoreFoundation \
     -framework CoreGraphics -o "$out/piano_lock_agent"

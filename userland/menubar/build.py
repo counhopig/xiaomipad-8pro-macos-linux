@@ -32,6 +32,9 @@ def build(work):
              '-Wall', '-Wextra', '-Werror', '-O2', '-fobjc-arc', '-fblocks',
              *branding, '-I', str(source)]
     objects = []
+    policy = work / 'menubar-ipc-policy.o'
+    subprocess.run([cc, *flags, '-c', str(source.parent / 'fingerprint/piano_ipc_policy.c'), '-o', str(policy)], check=True)
+    objects.append(str(policy))
     for name in SOURCES:
         obj = work / f'menubar-{name}.o'
         subprocess.run([cc, *flags, '-c', str(source / f'{name}.m'), '-o', str(obj)], check=True)
