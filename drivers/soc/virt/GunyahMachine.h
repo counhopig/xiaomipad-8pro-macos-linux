@@ -33,7 +33,10 @@ struct Runs {
   }
 };
 
+struct NamedRam;
 struct Machine {
+  NamedRam *named;
+  ipc_port_t imageEntry;
   static constexpr unsigned kVcpus = 8, kBells = 8;   // as many vCPUs as the SM8750 has CPUs; a bell for each device
   Machine *next;
   volatile uint8_t status;
@@ -53,6 +56,8 @@ struct Machine {
   uint32_t resumeMask;   // run() calls eligible for a wake, guarded by rm.state
 
   IOReturn allocate(uint64_t bytes, uint64_t sharedBytes);
+  IOReturn allocateRam(task_t task, uint64_t address, uint64_t bytes);
+  IOReturn allocateImage(uint64_t bytes);
   IOReturn give(unsigned which);
   IOReturn boot(uint64_t dtbOffset, uint64_t dtbBytes);
   IOReturn resources();

@@ -3,6 +3,12 @@
 #include "GunyahMachine.h"
 
 #include "Sm8750GunyahClient.h"
+#include <mach/mach_vm.h>
+
+extern "C" kern_return_t mach_memory_entry_populate_contiguous(ipc_port_t, memory_object_offset_t, vm_size_t, ppnum_t *);
+extern "C" void mach_memory_entry_port_release(ipc_port_t);
+extern "C" kern_return_t mach_vm_wire_level_monitor(int64_t);
+extern "C" bool gunyahEntryAlone(ipc_port_t);
 
 // osfmk/vm/cpm_internal.h and vm_page.h: contiguous wired pages that nothing maps, as a list.
 extern "C" kern_return_t cpm_allocate(vm_size_t size, struct vm_page **list, ppnum_t max, ppnum_t mask, boolean_t wire, int flags);
@@ -69,10 +75,91 @@ static IOBufferMemoryDescriptor *takeShared(uint64_t bytes)
   return own;
 }
 
+// Adapted from yzddmr6/onepluspad-2pro-macos a54d7fa5c46c27998badbf1126104b292f9e1877.
+// A named entry owns its wired pages. Only RAM is ever mapped outside the driver.
+struct NamedRam {
+  ipc_port_t entry;
+  uint64_t bytes;
+  IOMemoryDescriptor *pages;
+  thread_call_t timer;
+};
+
+// A client can close while a mapping (even a remap in another task) survives.
+// The private send right is never published. Once it is the only object reference,
+// no mapping can reappear. Poll at most once per second per closed machine.
+static void releaseRam(thread_call_param_t context, thread_call_param_t)
+{
+  auto *ram = static_cast<NamedRam *>(context);
+  if (ram->timer && !gunyahEntryAlone(ram->entry)) {
+    uint64_t deadline;
+    clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
+    thread_call_enter_delayed(ram->timer, deadline);
+    return;
+  }
+  if (ram->timer) thread_call_free(ram->timer);
+  if (ram->entry) mach_memory_entry_port_release(ram->entry);
+  __atomic_sub_fetch(&reservedBytes, ram->bytes, __ATOMIC_RELAXED);
+  IODelete(ram, NamedRam, 1);
+}
+
+static IOReturn populate(uint64_t bytes, uint64_t &charge, Runs &runs, ipc_port_t &entry, IOMemoryDescriptor *&pages)
+{
+  constexpr uint64_t smallest = 64 << 10;
+  if (!bytes || bytes % SM8750_GUNYAH_CHUNK || bytes / smallest > UINT32_MAX) return kIOReturnBadArgument;
+  if (!reserveMemory(&reservedBytes, max_mem, bytes, 0)) return kIOReturnNoResources;
+  charge = bytes;
+  memory_object_size_t made = bytes;
+  if (!runs.make(bytes / smallest) ||
+      mach_make_memory_entry_64(kernel_map, &made, 0, MAP_MEM_NAMED_CREATE | VM_PROT_READ | VM_PROT_WRITE, &entry,
+                                IPC_PORT_NULL) != KERN_SUCCESS || made != bytes) return kIOReturnNoMemory;
+  for (uint64_t block = SM8750_GUNYAH_CHUNK, done = 0; done < bytes;) {
+    if (mach_vm_wire_level_monitor((bytes - done) >> page_shift) != KERN_SUCCESS) return kIOReturnNoResources;
+    ppnum_t first;
+    const auto kr = mach_memory_entry_populate_contiguous(entry, done, block, &first);
+    if (kr == KERN_NO_SPACE && block > smallest) {
+      block /= 2;
+      continue;
+    }
+    if (kr != KERN_SUCCESS) return kr == KERN_ABORTED ? kIOReturnAborted : kIOReturnNoMemory;
+    runs.add(uint64_t(first) << page_shift, block);
+    done += block;
+  }
+  pages = IOMemoryDescriptor::withAddressRanges(reinterpret_cast<IOAddressRange *>(runs.list), runs.count,
+                                                IOOptionBits(kIODirectionInOut) | kIOMemoryMapperNone, nullptr);
+  return pages ? kIOReturnSuccess : kIOReturnNoMemory;
+}
+
+// As with allocate(), call takeDown on any failure. Never overwrite an owner's existing mapping.
+IOReturn Machine::allocateRam(task_t task, uint64_t address, uint64_t bytes)
+{
+  if (!task || task != current_task() || task == kernel_task || !address || address % SM8750_GUNYAH_CHUNK ||
+      address > UINT64_MAX - bytes || named || guestBytes) return kIOReturnBadArgument;
+  named = IONewZero(NamedRam, 1);
+  if (!named) return kIOReturnNoMemory;
+  const auto rc = populate(bytes, named->bytes, runs[1], named->entry, named->pages);
+  if (rc != kIOReturnSuccess) return rc;
+  named->timer = thread_call_allocate_with_options(releaseRam, named, THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
+  if (!named->timer) return kIOReturnNoMemory;
+  mach_vm_offset_t at = address;
+  constexpr auto rw = VM_PROT_READ | VM_PROT_WRITE;
+  if (mach_vm_map(get_task_map(task), &at, bytes, 0, VM_FLAGS_FIXED, named->entry, 0, false, rw, rw, VM_INHERIT_NONE)
+      == KERN_SUCCESS) return kIOReturnSuccess;
+  thread_call_free(named->timer);
+  named->timer = nullptr;
+  return kIOReturnVMError;
+}
+
+// The existing guest descriptor and DTB bounds now refer to the lent image only.
+IOReturn Machine::allocateImage(uint64_t bytes)
+{
+  if (!named || !named->timer || guestBytes) return kIOReturnBadArgument;
+  return populate(bytes, guestBytes, runs[0], imageEntry, guest);
+}
+
 IOReturn Machine::allocate(uint64_t bytes, uint64_t sharedBytes)
 {
   const uint64_t chunk = SM8750_GUNYAH_CHUNK;
-  if (!bytes || bytes % chunk || !sharedBytes || sharedBytes % chunk) return kIOReturnBadArgument;
+  if (named || !bytes || bytes % chunk || !sharedBytes || sharedBytes % chunk) return kIOReturnBadArgument;
   // The pages are wired without the system's limits: at most half of memory, for all machines together.
   if (!reserveMemory(&reservedBytes, max_mem, bytes, 0)) return kIOReturnNoResources;
   guestBytes = bytes;
@@ -115,7 +202,8 @@ IOReturn Machine::give(unsigned which)
   uint8_t *request = IONewData(uint8_t, kMaxRequest);
   if (!request) return kIOReturnNoMemory;
   uint32_t n = count < kMaxMemEntries ? count : kMaxMemEntries;
-  size_t bytes = encodeMemory(request, which ? SM8750_GUNYAH_SHARED_LABEL : 0, vmid, which ? kAclR | kAclW : kAclR | kAclW | kAclX,
+  const uint32_t label = named ? 0x52414du : SM8750_GUNYAH_SHARED_LABEL;   // RAM or legacy SHM1
+  size_t bytes = encodeMemory(request, which ? label : 0, vmid, which && !named ? kAclR | kAclW : kAclR | kAclW | kAclX,
                               which ? &host : nullptr, list, n, n != count);
   IOReturn rc = rm.transact(which ? kMemShare : kMemLend, request, bytes, &handles[which], sizeof handles[which]);
   owner[which] = afterLend(rc == kIOReturnSuccess, rc == kIOReturnIPCError);
@@ -160,19 +248,29 @@ IOReturn Machine::resources()
   return vcpuCount ? kIOReturnSuccess : kIOReturnNoResources;
 }
 
-IOReturn Machine::boot(uint64_t dtbOffset, uint64_t dtbBytes)
+static IOReturn flushPages(IOMemoryDescriptor *pages)
 {
-  if (!dtbBytes || dtbOffset > guestBytes || dtbBytes > guestBytes - dtbOffset) return kIOReturnBadArgument;
   // The guest starts with its MMU off: neither its reads nor its writes may meet lines this side left in the caches, the zeroes of
   // the allocation included. In pieces: from the size of the L2 cache on, IOKit flushes by set and way, which leaves the other CPUs'
   // caches alone, and it stops at 4 GiB.
-  for (uint64_t at = 0; at < guest->getLength(); at += SM8750_GUNYAH_CHUNK) {
-    const IOReturn flushed = guest->performOperation(kIOMemoryIncoherentIOFlush, at, SM8750_GUNYAH_CHUNK);
+  for (uint64_t at = 0; at < pages->getLength(); at += SM8750_GUNYAH_CHUNK) {
+    const IOReturn flushed = pages->performOperation(kIOMemoryIncoherentIOFlush, at, SM8750_GUNYAH_CHUNK);
     if (flushed != kIOReturnSuccess) return flushed;
   }
+  return kIOReturnSuccess;
+}
+
+IOReturn Machine::boot(uint64_t dtbOffset, uint64_t dtbBytes)
+{
+  if (!dtbBytes || dtbOffset > guestBytes || dtbBytes > guestBytes - dtbOffset) return kIOReturnBadArgument;
+  if (!guest) return kIOReturnNotReady;
+  IOReturn rc = named ? flushPages(named->pages) : kIOReturnSuccess;
+  if (rc == kIOReturnSuccess) rc = flushPages(guest);
+  if (rc != kIOReturnSuccess) return rc;
+  if (named) asm volatile("dsb ish\n ic ialluis\n dsb ish\n isb" ::: "memory");
   const uint32_t any = 0;
   uint32_t id = 0;
-  IOReturn rc = rm.transact(kVmAllocVmid, &any, sizeof any, &id, sizeof id);
+  rc = rm.transact(kVmAllocVmid, &any, sizeof any, &id, sizeof id);
   if (rc != kIOReturnSuccess) return rc;
   vmid = uint16_t(id);
   IOLockLock(rm.state);
@@ -268,6 +366,16 @@ bool Machine::takeDown()
     status = kNoState;
   }
   OSSafeReleaseNULL(guest);
+  if (imageEntry && owner[0] == Owner::host) mach_memory_entry_port_release(imageEntry);
+  if (named) {
+    OSSafeReleaseNULL(named->pages);
+    if (owner[1] == Owner::host) releaseRam(named, nullptr);
+    else {
+      // Quarantine the send right and charge, without starting a timer.
+      thread_call_free(named->timer);
+      IODelete(named, NamedRam, 1);
+    }
+  }
   for (uint32_t i = 0; owner[0] == Owner::host && i < blockCount; ++i)
     for (struct vm_page *page = blocks[i], *after; page; page = after) {
       after = vm_page_get_next(page);

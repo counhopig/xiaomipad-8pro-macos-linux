@@ -10,7 +10,7 @@ namespace gunyah {
 using IOReturn = int;
 using IOOptionBits = unsigned;
 constexpr int kIOReturnSuccess = 0, kIOReturnIOError = 1, kIOReturnIPCError = 2;
-constexpr uint64_t max_mem = 1024;
+static uint64_t max_mem = 1024;
 constexpr int kIODirectionInOut = 1, kIOMemoryPhysicallyContiguous = 2, kIOMemoryMapperNone = 4, kIOMemoryKernelUserShared = 8;
 constexpr int kernel_task = 0;
 #define OSDeclareFinalStructors(name)
@@ -19,7 +19,80 @@ constexpr int kernel_task = 0;
 #define IODelete(p, type, count) delete[] (p)
 #define IOLog(...) ((void)0)
 
+constexpr uint64_t chunk = SM8750_GUNYAH_CHUNK;
+constexpr int page_shift = 12, kIOMemoryIncoherentIOFlush = 1;
+enum { kIOReturnBadArgument = 3, kIOReturnNoMemory, kIOReturnNoResources, kIOReturnAborted, kIOReturnVMError };
+enum { KERN_SUCCESS, KERN_NO_SPACE, KERN_ABORTED };
+constexpr int VM_FLAGS_FIXED = 0, VM_PROT_READ = 1, VM_PROT_WRITE = 2, MAP_MEM_NAMED_CREATE = 4, VM_INHERIT_NONE = 5;
+constexpr int kernel_map = 0, IPC_PORT_NULL = 0, THREAD_CALL_PRIORITY_LOW = 1, THREAD_CALL_OPTIONS_ONCE = 2;
+constexpr int kMillisecondScale = 1000000;
+using task_t = int;
+using ipc_port_t = unsigned;
+using ppnum_t = unsigned;
+using memory_object_size_t = uint64_t;
+using mach_vm_offset_t = uint64_t;
+using thread_call_param_t = void *;
+using thread_call_t = void *;
+using IOAddressRange = MemEntry;
+#define IONew(t,n) new t[n]
+#define IONewZero(t,n) new t[n]()
+#define IONewData IONew
+#define IODeleteData IODelete
+
+static unsigned ports, released, attempts, checks, mappings, flushes;
+static bool collision, pressure, abortRun, fragmented;
+static void *pending;
+static task_t current_task() { return 1; }
+static int get_task_map(task_t t) { return t; }
+static int mach_make_memory_entry_64(int, uint64_t *, int, int flags, unsigned *port, int)
+{
+  assert(flags == (MAP_MEM_NAMED_CREATE | VM_PROT_READ | VM_PROT_WRITE));
+  *port = ++ports;
+  return 0;
+}
+static int mach_vm_wire_level_monitor(uint64_t pages)
+{
+  assert(pages && checks++ == attempts);
+  return pressure;
+}
+static int mach_memory_entry_populate_contiguous(unsigned, uint64_t done, uint64_t block, unsigned *first)
+{
+  ++attempts;
+  if (abortRun && done) return KERN_ABORTED;
+  if (block > (fragmented ? 65536 : chunk / 2)) return KERN_NO_SPACE;
+  *first = unsigned((done >> page_shift) * (fragmented ? 2 : 1));
+  return 0;
+}
+static int mach_vm_map(int map, uint64_t *at, uint64_t, int, int flags, unsigned, int, bool copy, int prot, int max, int inherit)
+{
+  assert(map == current_task() && *at == chunk && flags == VM_FLAGS_FIXED);
+  assert(!copy && prot == 3 && max == 3 && inherit == VM_INHERIT_NONE);
+  if (collision) return 1;
+  ++mappings;
+  return 0;
+}
+static void mach_memory_entry_port_release(unsigned port) { assert(port); ++released; }
+static bool gunyahEntryAlone(unsigned) { return mappings == 0; }
+static void *thread_call_allocate_with_options(void (*)(void *, void *), void *p, int, int) { return p; }
+static void thread_call_free(void *p) { assert(p && !pending); }
+static void clock_interval_to_deadline(int, int, uint64_t *d) { *d = 1; }
+static void thread_call_enter_delayed(void *p, uint64_t) { assert(!pending); pending = p; }
+
 struct IOBufferMemoryDescriptor {
+  uint64_t length = 0;
+  static IOBufferMemoryDescriptor *withAddressRanges(MemEntry *list, unsigned count, unsigned, void *)
+  {
+    auto *p = new IOBufferMemoryDescriptor;
+    for (unsigned i = 0; i < count; ++i) p->length += list[i].bytes;
+    return p;
+  }
+  uint64_t getLength() const { return length; }
+  int performOperation(int, uint64_t at, uint64_t bytes)
+  {
+    assert(bytes == chunk && at + bytes <= length);
+    ++flushes;
+    return 0;
+  }
   unsigned refs = 1;
   virtual ~IOBufferMemoryDescriptor() = default;
   virtual void free() { delete this; }
@@ -46,22 +119,9 @@ struct Line {
   unsigned generation = 0;
   void kick() { assert(locked && enabled[intid]); ++generation; }
 };
-struct Machine {
-  Machine *next;
-  uint16_t vmid, exitType;
-  void setStatus(uint8_t);
-  uint8_t status;
-  unsigned vcpuCount, blockCount, resumeMask;
-  struct { Line *line; } vcpus[1];
-  struct Runs { MemEntry *list; } runs[2];
-  vm_page **blocks;
-  IOBufferMemoryDescriptor *guest, *shared;
-  uint64_t guestBytes;
-  uint32_t handles[2];
-  Owner owner[2];
-  uint8_t waitWhile(uint8_t);
-  bool takeDown();
-};
+using IOMemoryDescriptor = IOBufferMemoryDescriptor;
+#include "machine.inc"
+#include "named.inc"
 struct Rm {
   Assembler assembler;
   uint32_t pending, error;
@@ -76,9 +136,20 @@ struct Rm {
   Machine *machines;
   int state, stopResult, reclaimResult;
   unsigned calls, waits;
-  int transact(unsigned op, const void *data, size_t bytes)
+  uint16_t self;
+  int shareResult;
+  int transact(unsigned op, const void *data, size_t bytes, uint32_t *handle = nullptr, size_t = 0)
   {
     ++calls;
+    if (op == kMemLend || op == kMemShare) {
+      uint32_t words[4];
+      memcpy(words, data, sizeof words);
+      assert(words[1] == (op == kMemShare ? 0x52414du : 0u));
+      assert((words[3] >> 16) == (kAclR | kAclW | kAclX));
+      *handle = 91;
+      return shareResult;
+    }
+    if (op == kMemAppend) return kIOReturnIOError;
     if (op == kVmStop) {
       assert(bytes == sizeof(StopRequest));
       const auto &stop = *static_cast<const StopRequest *>(data);
@@ -92,6 +163,7 @@ struct Rm {
   }
 };
 static Rm rm;
+#include "give.inc"
 #include "sleep.inc"
 using event_t = uintptr_t;
 static Machine *expected;
@@ -283,6 +355,65 @@ static void retainedMapping(bool reclaimFails)
   assert(!reservedBytes && reserveMemory(&reservedBytes, max_mem, 512, 0));
   reservedBytes = 0;
 }
+static void namedMemory()
+{
+  Machine m{};
+  max_mem = 128 * chunk;
+  assert(m.allocateRam(2, chunk, chunk) == kIOReturnBadArgument);
+  assert(m.allocateRam(1, chunk + 1, chunk) == kIOReturnBadArgument);
+  assert(m.allocateRam(1, chunk, chunk - 1) == kIOReturnBadArgument);
+  assert(m.takeDown() && !reservedBytes);
+  pressure = true;
+  assert(m.allocateRam(1, chunk, chunk) == kIOReturnNoResources);
+  assert(m.takeDown() && !reservedBytes && released == ports);
+  pressure = false;
+  checks = attempts = 0;
+  abortRun = true;
+  assert(m.allocateRam(1, chunk, chunk) == kIOReturnAborted && attempts == 3);
+  assert(m.takeDown() && !reservedBytes && released == ports && !mappings);
+  abortRun = false;
+  collision = true;
+  assert(m.allocateRam(1, chunk, chunk) == kIOReturnVMError);
+  assert(m.allocateImage(chunk) == kIOReturnBadArgument);
+  assert(m.takeDown() && !reservedBytes && released == ports && !mappings);
+  collision = false;
+
+  assert(!m.allocateRam(1, chunk, 2 * chunk));
+  assert(m.runs[1].count == 1 && m.runs[1].list[0].bytes == 2 * chunk);
+  assert(m.allocateImage(63 * chunk) == kIOReturnNoResources);
+  assert(!m.allocateImage(chunk));
+  assert(!flushPages(m.named->pages) && !flushPages(m.guest) && flushes == 3);
+  rm = {};
+  m.vmid = 7;
+  assert(!m.give(0) && !m.give(1) && rm.calls == 2);
+  assert(m.takeDown() && pending && reservedBytes == 2 * chunk && released + 1 == ports);
+  assert(!reserveMemory(&reservedBytes, max_mem, 63 * chunk, 0));
+  void *timer = pending;
+  pending = nullptr;
+  releaseRam(timer, nullptr);
+  assert(pending == timer && reservedBytes == 2 * chunk);
+  mappings = 0;
+  pending = nullptr;
+  releaseRam(timer, nullptr);
+  assert(!reservedBytes && released == ports);
+
+  fragmented = true;
+  for (int fault = 0; fault < 3; ++fault) {
+    rm = {};
+    assert(!m.allocateRam(1, chunk, 17 * chunk) && m.runs[1].count == 544);
+    m.vmid = 7;
+    mappings = 0;
+    rm.shareResult = fault == 1 ? kIOReturnIPCError : 0;
+    rm.reclaimResult = fault == 2 ? kIOReturnIOError : 0;
+    assert(m.give(1) == (fault == 1 ? kIOReturnIPCError : kIOReturnIOError));
+    assert(m.owner[1] == (fault == 1 ? Owner::unknown : Owner::rm));
+    assert(m.takeDown() == (fault == 0));
+    assert(rm.calls == (fault == 1 ? 2u : 4u));
+    assert(reservedBytes == (fault ? 17 * chunk : 0) && released + !!fault == ports);
+    reservedBytes = 0; // reset simulated quarantine
+    released = ports;
+  }
+}
 }  // namespace gunyah
 
 int main()
@@ -294,4 +425,5 @@ int main()
   failedStop(kIOReturnIPCError); // no usable reply
   retainedMapping(false);
   retainedMapping(true);
+  namedMemory();
 }
