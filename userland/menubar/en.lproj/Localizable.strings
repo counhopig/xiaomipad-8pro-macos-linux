@@ -223,3 +223,9 @@
 "switch.updateTitle" = "Restart to update to %@?";
 "switch.updateSteps" = "In the boot menu, choose “Install and update”, then “Check for update”. If the installer is missing, start macOS and follow the upgrade guide.";
 "switch.updateChanged" = "The update or boot target changed. Check again before restarting.";
+"osk.show" = "Show Keyboard";
+"osk.hide" = "Hide Keyboard";
+"osk.unavailable" = "Unavailable";
+"osk.protected" = "Switch Control";
+"osk.auto" = "Auto-show keyboard";
+"osk.hint" = "Show automatically without a physical keyboard. Turn off for menu bar only.";

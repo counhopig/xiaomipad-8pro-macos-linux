@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// piano-osk: event-driven LaunchAgent that shows macOS's native Accessibility
-// Keyboard when neither the magnetic keyboard cover nor an external physical
-// keyboard is attached, and hides it when a physical keyboard is attached.
-//
+// piano-osk owns keyboard visibility and the per-user AutoShow preference.
+// Unlocked Aqua accepts PianoStatus requests. LoginWindow and locked Aqua
+// always reopen without hardware. Unlock removes a lock-only keyboard.
 // Runs in both LoginWindow and Aqua sessions via org.piano.osk.plist. Event-driven, with zero polling:
 //   - PianoKeyboard's "piano-keyboard-attached" property (kIOMessageServicePropertyChange)
 //   - External keyboard IOHIDDevice arrival/termination (PrimaryUsage 0x01/0x06)
@@ -25,7 +24,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#import <CoreGraphics/CGSession.h>
 #include "OskPolicy.h"
+#import "OskMessages.h"
 
 _Static_assert(PIANO_OSK_HID_PAGE_GENERIC_DESKTOP == kHIDPage_GenericDesktop &&
                    PIANO_OSK_HID_USAGE_GD_KEYBOARD == kHIDUsage_GD_Keyboard,
@@ -72,6 +73,7 @@ static bool gStderr = false;
 static bool gRunning = false;
 static UaBackend gUa;
 static PianoOskPolicy gPolicy;
+static bool gLoginWindow;
 
 static IONotificationPortRef gPort = NULL;
 static io_iterator_t gCoverMatchIter = 0;
@@ -278,14 +280,30 @@ static void refreshCoverAttached(void) {
     }
 }
 
+static void publishState(void) {
+    if (gPolicy.protectedSession || !gRunning) return;
+    @autoreleasepool {
+        BOOL blocked = !gUa.switchControlEnabled || gUa.switchControlEnabled();
+        [NSDistributedNotificationCenter.defaultCenter postNotificationName:OSK_STATE object:nil
+            userInfo:@{@"shown": @(gUa.isEnabled() && gUa.isRunning()), @"auto": @(gPolicy.automatic),
+                       @"blocked": @(blocked)} deliverImmediately:YES];
+    }
+}
+
 static void reconcile(const char *trigger) {
     if (!gUa.ready) return;
     const bool enabled = gUa.isEnabled() != false;
     const bool running = gUa.isRunning() != false;
     const bool switchControlKnown = gUa.switchControlEnabled != NULL;
     const bool switchControl = switchControlKnown ? (gUa.switchControlEnabled() != false) : false;
+    const bool lockOnly = gPolicy.restoreHidden;
     const PianoOskDecision d = piano_osk_evaluate(&gPolicy, gCoverAttached, gExternalCount, enabled, running, switchControl, switchControlKnown);
 
+    // Record ownership before launching so an Aqua agent restart can undo only our show.
+    if (!gLoginWindow && lockOnly != gPolicy.restoreHidden) {
+        CFPreferencesSetAppValue(CFSTR("LockOnly"), gPolicy.restoreHidden ? kCFBooleanTrue : NULL, CFSTR(APP_ID));
+        CFPreferencesAppSynchronize(CFSTR(APP_ID));
+    }
     if (d.action == PIANO_OSK_SHOW) {
         gUa.setEnabled(true, false, true, true);
         const bool after = gUa.isEnabled() != false;
@@ -305,7 +323,43 @@ static void reconcile(const char *trigger) {
              trigger, gCoverAttached ? 1 : 0, gExternalCount, d.reason,
              switchControl ? 1 : 0, enabled ? 1 : 0);
     }
+    publishState();
 }
+
+// Check the session snapshot at startup and before accepting menu or unlock notifications.
+static bool screenLocked(void) {
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    return !session || [session[@"CGSSessionScreenIsLocked"] boolValue];
+}
+
+@interface KeyboardEvents : NSObject
+@end
+
+@implementation KeyboardEvents
++ (void)receive:(NSNotification *)note {
+    if ([note.name isEqual:OSK_REQUEST]) {
+        if (gPolicy.protectedSession || screenLocked()) return;
+        NSString *command = note.object;
+        if ([command isEqual:OSK_QUERY]) {
+            publishState();
+            return;
+        }
+        if ([command isEqual:OSK_SHOW]) gPolicy.request = PIANO_OSK_SHOW;
+        else if ([command isEqual:OSK_HIDE]) gPolicy.request = PIANO_OSK_HIDE;
+        else if ([command isEqual:OSK_AUTO] || [command isEqual:OSK_MANUAL]) {
+            gPolicy.automatic = [command isEqual:OSK_AUTO];
+            gPolicy.dismissed = false;
+            CFPreferencesSetAppValue(CFSTR("AutoShow"), gPolicy.automatic ? kCFBooleanTrue : kCFBooleanFalse,
+                                     CFSTR(APP_ID));
+            CFPreferencesAppSynchronize(CFSTR(APP_ID));
+            if (!gPolicy.automatic) gPolicy.request = PIANO_OSK_HIDE;
+        } else return;
+    } else {
+        gPolicy.protectedSession = [note.name isEqual:@"com.apple.screenIsLocked"] || screenLocked();
+    }
+    reconcile("session-event");
+}
+@end
 
 static void coverInterestCallback(void *ctx, io_service_t service, natural_t messageType, void *argument) {
     (void)ctx;
@@ -459,8 +513,7 @@ static void scanSnapshot(bool verboseProbe) {
     }
 
     if (verboseProbe) {
-        PianoOskPolicy preview;
-        piano_osk_init(&preview);
+        PianoOskPolicy preview = gPolicy;
         const bool enabled = gUa.ready ? (gUa.isEnabled() != false) : false;
         const bool running = gUa.ready && gUa.isRunning();
         const bool switchControlKnown = gUa.ready && gUa.switchControlEnabled != NULL;
@@ -489,6 +542,20 @@ int main(int argc, char **argv) {
         gLog = os_log_create(APP_ID, "daemon");
         loadUaBackend();
 
+        piano_osk_init(&gPolicy);
+        gLoginWindow = gUa.outsideLoginWindow ? !gUa.outsideLoginWindow() : geteuid() == 0;
+        if (!gLoginWindow) {
+            if (!doProbe && !doOnce) {
+                for (NSString *name in @[OSK_REQUEST, @"com.apple.screenIsLocked", @"com.apple.screenIsUnlocked"])
+                    [NSDistributedNotificationCenter.defaultCenter addObserver:KeyboardEvents.class
+                        selector:@selector(receive:) name:name object:nil
+                        suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+            }
+            piano_osk_resume(&gPolicy, screenLocked(),
+                CFPreferencesGetAppBooleanValue(CFSTR("AutoShow"), CFSTR(APP_ID), NULL),
+                CFPreferencesGetAppBooleanValue(CFSTR("LockOnly"), CFSTR(APP_ID), NULL));
+        } else gPolicy.protectedSession = true;
+
         if (doProbe) {
             scanSnapshot(true);
             return gUa.ready ? 0 : 1;
@@ -499,7 +566,6 @@ int main(int argc, char **argv) {
             return doOnce ? 1 : 0;
         }
 
-        piano_osk_init(&gPolicy);
         if (doOnce) {
             scanSnapshot(false);
             reconcile("startup");

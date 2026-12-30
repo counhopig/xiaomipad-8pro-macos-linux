@@ -223,3 +223,9 @@
 "switch.updateTitle" = "要重启并更新到 %@ 吗？";
 "switch.updateSteps" = "重启后，请在启动菜单中选择“安装与更新”，再点“检查新版本”。如果没有安装器，请启动 macOS 并查看升级说明。";
 "switch.updateChanged" = "更新版本或启动目标已变更，请重新检查后再重启。";
+"osk.show" = "显示屏幕键盘";
+"osk.hide" = "隐藏屏幕键盘";
+"osk.unavailable" = "屏幕键盘不可用";
+"osk.protected" = "切换控制保护中";
+"osk.auto" = "无实体键盘时自动显示";
+"osk.hint" = "关闭后仅通过菜单栏控制屏幕键盘。";

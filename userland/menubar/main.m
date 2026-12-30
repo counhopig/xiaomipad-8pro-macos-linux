@@ -11,6 +11,7 @@
 #import "RotationPreference.h"
 #import "StatusFormat.h"
 #import "StatusPopoverView.h"
+#import "../osk/OskMessages.h"
 #import "StatusPrefs.h"
 #import "SystemMetrics.h"
 #import "UpdateChecker.h"
@@ -879,9 +880,36 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     }
 }
 
+- (void)popoverRequestKeyboard:(NSString *)command {
+    if (!_popoverOpen || [self isSuspended]) return;
+    [NSDistributedNotificationCenter.defaultCenter postNotificationName:OSK_REQUEST object:command
+        userInfo:nil deliverImmediately:YES];
+}
+
+- (void)keyboardState:(NSNotification *)note {
+    NSDictionary *info = note.userInfo;
+    if (_popoverOpen && [info[@"shown"] isKindOfClass:NSNumber.class] &&
+        [info[@"auto"] isKindOfClass:NSNumber.class] && [info[@"blocked"] isKindOfClass:NSNumber.class])
+        [_popoverController updateKeyboard:(KeyboardState){true, [info[@"shown"] boolValue],
+            [info[@"auto"] boolValue], [info[@"blocked"] boolValue]}];
+}
+
+- (void)keyboardProcessChanged:(NSNotification *)note {
+    (void)note;
+    [self popoverRequestKeyboard:OSK_QUERY];
+}
+
 - (void)popoverWillShow:(NSNotification *)notification {
     (void)notification;
     _popoverOpen = YES;
+    [_popoverController updateKeyboard:(KeyboardState){0}];
+    [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(keyboardState:)
+        name:OSK_STATE object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+    // Assistive Control may still be starting when Universal Access writes the preference.
+    for (NSString *name in @[NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification])
+        [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(keyboardProcessChanged:)
+            name:name object:nil];
+    [self popoverRequestKeyboard:OSK_QUERY];
     // Avoid presenting a previous attachment or enabled controls while loading.
     _power = (PianoPowerSample){0};
     [self refreshPopoverTelemetry];
@@ -895,6 +923,9 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 - (void)popoverDidClose:(NSNotification *)notification {
     (void)notification;
     _popoverOpen = NO;
+    [NSDistributedNotificationCenter.defaultCenter removeObserver:self name:OSK_STATE object:nil];
+    for (NSString *name in @[NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification])
+        [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self name:name object:nil];
     _lastPopoverCloseTick = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     if (_popoverController.isCustomizeMode) {
         _popoverController.customizeMode = NO;

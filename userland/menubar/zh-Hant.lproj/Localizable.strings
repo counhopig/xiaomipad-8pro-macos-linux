@@ -223,3 +223,9 @@
 "switch.updateTitle" = "要重新啟動並更新到 %@ 嗎？";
 "switch.updateSteps" = "重新啟動後，請在啟動選單中選擇「安裝與更新」，再點「檢查新版本」。如果沒有安裝程式，請啟動 macOS 並檢視升級說明。";
 "switch.updateChanged" = "更新版本或啟動目標已變更，請重新檢查後再重新啟動。";
+"osk.show" = "顯示螢幕鍵盤";
+"osk.hide" = "隱藏螢幕鍵盤";
+"osk.unavailable" = "螢幕鍵盤無法使用";
+"osk.protected" = "切換控制保護中";
+"osk.auto" = "無實體鍵盤時自動顯示";
+"osk.hint" = "關閉後僅透過選單列控制螢幕鍵盤。";

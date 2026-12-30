@@ -62,6 +62,10 @@ class LocalizationTest(unittest.TestCase):
             with self.subTest(key=key):
                 for table in (zh, hant):
                     self.assertEqual(SPEC.findall(en[key]), SPEC.findall(table[key]))
+        for table in (en, zh, hant):
+            self.assertNotEqual(table['osk.show'], table['osk.hide'])
+            self.assertNotEqual(table['osk.protected'], table['osk.unavailable'])
+            self.assertTrue(table['osk.auto'] and table['osk.hint'])
         self.assertEqual(zh['panel.mem.kv.wired'], '固定内存')
         self.assertNotIn('Free', en['panel.mem.kv.availSwap'])
         self.assertNotIn(chr(96), en['changelog.upgradeHint'])

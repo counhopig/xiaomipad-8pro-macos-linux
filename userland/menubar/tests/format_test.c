@@ -739,6 +739,30 @@ static void test_controls_and_units(void) {
 }
 
 int main(void) {
+    for (unsigned bits = 0; bits < 16; ++bits) {
+        KeyboardState state = {bits & 1, bits & 2, bits & 4, bits & 8};
+        assert(keyboard_can_toggle(state) == ((bits & 9) == 1));
+        KeyboardPending pending = KeyboardIdle;
+        assert(keyboard_begin(state, &pending, KeyboardVisibility) == keyboard_can_toggle(state));
+        if (!keyboard_can_toggle(state)) continue;
+        for (int i = 0; i < 100; ++i) {
+            assert(!keyboard_begin(state, &pending, KeyboardVisibility));
+            assert(!keyboard_begin(state, &pending, KeyboardMode));
+            assert(keyboard_waiting(state, state, pending));
+        }
+        KeyboardState changed = state;
+        changed.shown = !state.shown;
+        assert(!keyboard_waiting(state, changed, pending));
+        assert(!keyboard_waiting(state, (KeyboardState){0}, pending));
+        changed.blocked = true;
+        assert(!keyboard_waiting(state, changed, pending));
+        pending = KeyboardIdle;
+        assert(keyboard_begin(state, &pending, KeyboardMode));
+        assert(keyboard_waiting(state, state, pending));
+        changed = state;
+        changed.automatic = !state.automatic;
+        assert(!keyboard_waiting(state, changed, pending));
+    }
     assert(piano_storage_gb(0) == 0);
     assert(piano_storage_gb(474500000000ULL) == 474.5);
     assert(piano_storage_gb(1ULL << 30) == 1.073741824);

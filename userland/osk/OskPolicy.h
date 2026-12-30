@@ -8,8 +8,7 @@
 extern "C" {
 #endif
 
-// Policy for automatically showing macOS's Accessibility Keyboard when neither
-// the magnetic cover nor an external physical keyboard is attached.
+// Policy for menu requests and automatic macOS Accessibility Keyboard transitions.
 enum PianoOskAction {
     PIANO_OSK_NONE = 0,
     PIANO_OSK_SHOW = 1,
@@ -17,6 +16,12 @@ enum PianoOskAction {
 };
 
 typedef struct {
+    bool automatic;
+    bool protectedSession; // LoginWindow or locked Aqua
+    bool dismissed;
+    bool restoreHidden;
+    bool coverHidePending;
+    enum PianoOskAction request;
     bool initialized;
     bool coverAttached;
     unsigned externalCount;
@@ -31,6 +36,14 @@ typedef struct {
 
 static inline void piano_osk_init(PianoOskPolicy *p) {
     memset(p, 0, sizeof(*p));
+}
+
+// A visible keyboard at restart may belong to the user or to the lock screen.
+static inline void piano_osk_resume(PianoOskPolicy *p, bool locked, bool automatic, bool lockOnly) {
+    p->protectedSession = locked;
+    p->automatic = automatic;
+    p->restoreHidden = lockOnly;
+    p->dismissed = automatic && lockOnly;
 }
 
 static inline bool piano_osk_streq(const char *a, const char *b) {
@@ -92,8 +105,8 @@ static inline bool piano_osk_is_external_keyboard(bool builtIn,
     return !piano_osk_streq(transport, "Virtual");
 }
 
-// Without a physical keyboard the on-screen keyboard is the only way to type, at the login window too, so it comes
-// back whenever it is closed. With one, it hides when the keyboard arrives and is otherwise the user's to open.
+// Menu Hide suspends auto-show until another physical keyboard transition.
+// LoginWindow and the lock screen have no popover, so always allow automatic input there.
 static inline PianoOskDecision piano_osk_evaluate(PianoOskPolicy *p,
                                                   bool coverAttached,
                                                   unsigned externalCount,
@@ -101,6 +114,7 @@ static inline PianoOskDecision piano_osk_evaluate(PianoOskPolicy *p,
                                                   bool running,
                                                   bool switchControlActive,
                                                   bool switchControlKnown) {
+    const bool attached = coverAttached && !p->coverAttached;
     p->coverAttached = coverAttached;
     p->externalCount = externalCount;
     const bool hasKeyboard = coverAttached || externalCount > 0;
@@ -110,6 +124,11 @@ static inline PianoOskDecision piano_osk_evaluate(PianoOskPolicy *p,
     p->initialized = true;
     p->lastHasKeyboard = hasKeyboard;
 
+    const enum PianoOskAction request = p->protectedSession ? PIANO_OSK_NONE : p->request;
+    p->request = PIANO_OSK_NONE;
+    if (attached || (wasInit && changed)) p->dismissed = false;
+    p->coverHidePending = coverAttached && (attached || p->coverHidePending);
+
     // Never interfere when Switch Control is active, or when Switch Control status is unknown
     // while Assistive Control is already running with the virtual keyboard preference off.
     if (switchControlActive || (!switchControlKnown && !oskEnabled && running)) {
@@ -117,24 +136,44 @@ static inline PianoOskDecision piano_osk_evaluate(PianoOskPolicy *p,
         return out;
     }
 
-    if (!hasKeyboard) {
+    const bool coverHide = p->coverHidePending;
+    if (switchControlKnown) p->coverHidePending = false;
+    if (request == PIANO_OSK_HIDE && !switchControlKnown) return out;
+    if (request != PIANO_OSK_NONE) {
+        p->restoreHidden = false;
+        p->dismissed = request == PIANO_OSK_HIDE;
+        out.action = request;
+        out.reason = "menu";
+        return out;
+    }
+
+    const bool restore = !p->protectedSession && p->restoreHidden;
+    if (restore && switchControlKnown) p->restoreHidden = false;
+    if (!hasKeyboard && (p->protectedSession || (p->automatic && !p->dismissed))) {
         // The preference may survive an Assistive Control exit.
         if (oskEnabled && running) {
             if (changed) out.reason = wasInit ? "already-shown" : "startup-already-shown";
             return out;
         }
+        if (p->protectedSession && (!p->automatic || p->dismissed)) p->restoreHidden = true;
         out.action = PIANO_OSK_SHOW;
         out.reason = !wasInit ? "startup-no-keyboard" : changed ? "keyboard-removed" : "closed-without-keyboard";
         return out;
     }
 
-    if (!changed) return out;
+    // Clear a seeded preference on manual startup and undo lock-only shows.
+    if (wasInit && !restore && !coverHide && !(changed && hasKeyboard)) return out;
+    if (!switchControlKnown) {
+        out.reason = "switch-control-unknown";
+        return out;
+    }
     if (!oskEnabled && !running) {
         out.reason = wasInit ? "already-hidden" : "startup-already-hidden";
         return out;
     }
     out.action = PIANO_OSK_HIDE;
-    out.reason = wasInit ? "keyboard-present" : "startup-keyboard-present";
+    out.reason = !hasKeyboard ? (restore ? "unlocked" : "startup-manual") :
+                 wasInit ? "keyboard-present" : "startup-keyboard-present";
     return out;
 }
 

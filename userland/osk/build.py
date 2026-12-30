@@ -26,7 +26,7 @@ def build(work):
     subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1',
                     '-syslibroot', sdk, '-o', target, obj,
                     '-framework', 'Foundation', '-framework', 'CoreFoundation',
-                    '-framework', 'IOKit', '-lobjc', '-lSystem'], check=True)
+                    '-framework', 'CoreGraphics', '-framework', 'IOKit', '-lobjc', '-lSystem'], check=True)
     subprocess.run([signer, 'sign', '--config-file', '/dev/null', '--binary-identifier',
                     'org.piano.osk', '--entitlements-xml-file', ent, target], check=True)
     target.chmod(0o755)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Tabbed Control Center and inline customization.
 #import <AppKit/AppKit.h>
+#import "StatusActions.h"
 #import "StatusFormat.h"
 #import "StatusPrefs.h"
 #import "SystemMetrics.h"
@@ -19,6 +20,7 @@ typedef NS_ENUM(NSInteger, PianoPopoverTab) {
 @protocol PianoStatusPopoverDelegate <NSObject>
 - (void)popoverDidUpdatePrefs:(PianoStatusPrefs)prefs;
 - (void)popoverDidResetDefaultPrefs;
+- (void)popoverRequestKeyboard:(NSString *)command;
 - (void)popoverRequestOpenProjectURL;
 - (void)popoverRequestShowChangelog;
 - (void)popoverRequestShowAdminMenuFromView:(NSView *)anchorView;
@@ -42,6 +44,7 @@ typedef NS_ENUM(NSInteger, PianoPopoverTab) {
                        commitShort:(nullable NSString *)commitShort
                              prefs:(PianoStatusPrefs)prefs;
 
+- (void)updateKeyboard:(KeyboardState)state;
 - (void)setPrefs:(PianoStatusPrefs)prefs;
 
 - (void)updateWithCpu:(PianoCpuSample)cpu

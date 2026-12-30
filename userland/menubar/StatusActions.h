@@ -6,6 +6,30 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+typedef struct {
+    bool available, shown, automatic, blocked;
+} KeyboardState;
+
+static inline bool keyboard_can_toggle(KeyboardState state) {
+    return state.available && !state.blocked;
+}
+
+// A reply can still report the old visibility while Assistive Control starts.
+// Ignore those snapshots until the requested change arrives or the popover resets.
+typedef enum { KeyboardIdle, KeyboardVisibility, KeyboardMode } KeyboardPending;
+
+static inline bool keyboard_begin(KeyboardState state, KeyboardPending *pending, KeyboardPending action) {
+    if (!keyboard_can_toggle(state) || *pending != KeyboardIdle) return false;
+    *pending = action;
+    return true;
+}
+
+static inline bool keyboard_waiting(KeyboardState old, KeyboardState next, KeyboardPending pending) {
+    if (!keyboard_can_toggle(next)) return false;
+    return (pending == KeyboardVisibility && old.shown == next.shown) ||
+           (pending == KeyboardMode && old.automatic == next.automatic);
+}
+
 /* The UI owns two independent generations (charge and boot). A queued
  * operation captures only an immutable ticket. The collector must validate
  * it after any blocking lookup and immediately before each side effect. */

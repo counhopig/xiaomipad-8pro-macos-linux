@@ -73,6 +73,7 @@ static void testStartupAndCoverTransitions() {
     // Boot with cover attached and seeded OSK enabled -> hides OSK immediately.
     PianoOskPolicy p;
     piano_osk_init(&p);
+    p.automatic = true;
     PianoOskDecision d = piano_osk_evaluate(&p, true, 0, true, true, false, true);
     assert(d.action == PIANO_OSK_HIDE && d.hasKeyboard);
     assert(std::strcmp(d.reason, "startup-keyboard-present") == 0);
@@ -102,12 +103,14 @@ static void testStartupAndCoverTransitions() {
 
     // Boot with no cover and OSK off -> shows OSK on startup.
     piano_osk_init(&p);
+    p.automatic = true;
     d = piano_osk_evaluate(&p, false, 0, false, false, false, true);
     assert(d.action == PIANO_OSK_SHOW && !d.hasKeyboard);
     assert(std::strcmp(d.reason, "startup-no-keyboard") == 0);
 
     // Boot with no cover and OSK already on -> leaves it alone.
     piano_osk_init(&p);
+    p.automatic = true;
     d = piano_osk_evaluate(&p, false, 0, true, true, false, true);
     assert(d.action == PIANO_OSK_NONE && !d.hasKeyboard);
     assert(std::strcmp(d.reason, "startup-already-shown") == 0);
@@ -116,6 +119,7 @@ static void testStartupAndCoverTransitions() {
 static void testExternalKeyboardInteraction() {
     PianoOskPolicy p;
     piano_osk_init(&p);
+    p.automatic = true;
 
     // Start detached with no external keyboard -> OSK shown.
     PianoOskDecision d = piano_osk_evaluate(&p, false, 0, false, false, false, true);
@@ -148,6 +152,7 @@ static void testSwitchControl() {
     // Switch Control must never be clobbered on startup, attach, or detach.
     PianoOskPolicy p;
     piano_osk_init(&p);
+    p.automatic = true;
     PianoOskDecision d = piano_osk_evaluate(&p, false, 0, false, false, true, true);
     assert(d.action == PIANO_OSK_NONE && std::strcmp(d.reason, "switch-control-active") == 0);
     d = piano_osk_evaluate(&p, true, 0, true, true, true, true);
@@ -160,18 +165,20 @@ static void testSwitchControl() {
     // If UASwitchControlIsEnabled is unavailable while Assistive Control runs with the OSK
     // preference off (the Switch Control signature), never stop or clobber Assistive Control.
     piano_osk_init(&p);
+    p.automatic = true;
     d = piano_osk_evaluate(&p, true, 0, false, true, false, false);
     assert(d.action == PIANO_OSK_NONE && std::strcmp(d.reason, "switch-control-unknown") == 0);
     d = piano_osk_evaluate(&p, false, 0, false, true, false, false);
     assert(d.action == PIANO_OSK_NONE && std::strcmp(d.reason, "switch-control-unknown") == 0);
     d = piano_osk_evaluate(&p, true, 0, false, true, false, false);
     assert(d.action == PIANO_OSK_NONE && std::strcmp(d.reason, "switch-control-unknown") == 0);
-    // When the OSK preference is explicitly on (stale or active), normal policy still runs.
+    // A stale preference can be restarted, but unknown Switch Control always prevents stopping.
     piano_osk_init(&p);
+    p.automatic = true;
     d = piano_osk_evaluate(&p, false, 0, true, false, false, false);
     assert(d.action == PIANO_OSK_SHOW && std::strcmp(d.reason, "startup-no-keyboard") == 0);
     d = piano_osk_evaluate(&p, true, 0, true, true, false, false);
-    assert(d.action == PIANO_OSK_HIDE && std::strcmp(d.reason, "keyboard-present") == 0);
+    assert(d.action == PIANO_OSK_NONE && std::strcmp(d.reason, "switch-control-unknown") == 0);
 }
 
 static void testProcessState() {
@@ -183,6 +190,8 @@ static void testProcessState() {
             for (bool control : {false, true}) {
                 for (int previous : {-1, 0, 1}) { // Startup, detached, attached.
                     PianoOskPolicy p{};
+                    p.automatic = true;
+                    p.coverAttached = previous == 1;
                     p.initialized = previous >= 0;
                     p.lastHasKeyboard = previous == 1;
                     const auto d = piano_osk_evaluate(&p, attached, 0, state & 2, state & 1, control, true);
@@ -196,7 +205,113 @@ static void testProcessState() {
     }
 }
 
+static void testMenuAndLock() {
+    PianoOskPolicy p{};
+    auto step = [&](bool cover, bool visible, PianoOskAction request = PIANO_OSK_NONE, unsigned external = 0) {
+        p.request = request;
+        auto d = piano_osk_evaluate(&p, cover, external, visible, visible, false, true);
+        assert(p.request == PIANO_OSK_NONE);
+        return d.action;
+    };
+    assert(step(false, false) == PIANO_OSK_NONE);
+    assert(step(false, false, PIANO_OSK_SHOW) == PIANO_OSK_SHOW);
+    assert(step(false, true) == PIANO_OSK_NONE);
+    assert(step(true, true) == PIANO_OSK_HIDE);
+    assert(step(false, false) == PIANO_OSK_NONE);
+    assert(step(false, false, PIANO_OSK_SHOW, 1) == PIANO_OSK_SHOW);
+    assert(step(true, true, PIANO_OSK_NONE, 1) == PIANO_OSK_HIDE);
+    assert(step(false, false) == PIANO_OSK_NONE);
+
+    p = {};
+    assert(step(false, true) == PIANO_OSK_HIDE); // Seeded on upgrade.
+    p.protectedSession = true;
+    assert(step(false, false, PIANO_OSK_HIDE) == PIANO_OSK_SHOW);
+    assert(step(false, true, PIANO_OSK_HIDE) == PIANO_OSK_NONE);
+    p.protectedSession = false;
+    assert(step(false, true) == PIANO_OSK_HIDE);
+    assert(step(false, false, PIANO_OSK_SHOW) == PIANO_OSK_SHOW);
+    p.protectedSession = true;
+    assert(step(false, true) == PIANO_OSK_NONE);
+    p.protectedSession = false;
+    assert(step(false, true) == PIANO_OSK_NONE); // Already visible before lock.
+
+    p = {};
+    p.protectedSession = true;
+    assert(step(false, false) == PIANO_OSK_SHOW); // LoginWindow.
+    assert(step(false, false) == PIANO_OSK_SHOW);
+    p = {};
+    p.automatic = true;
+    assert(step(false, false) == PIANO_OSK_SHOW);
+    assert(step(false, true, PIANO_OSK_HIDE) == PIANO_OSK_HIDE);
+    assert(step(false, false) == PIANO_OSK_NONE);
+    p.protectedSession = true;
+    assert(step(false, false) == PIANO_OSK_SHOW);
+    p.protectedSession = false;
+    assert(step(false, true) == PIANO_OSK_HIDE);
+    assert(step(false, false) == PIANO_OSK_NONE);
+    assert(step(true, false) == PIANO_OSK_NONE);
+    assert(step(false, false) == PIANO_OSK_SHOW);
+    assert(step(false, false) == PIANO_OSK_SHOW);
+}
+
+static void testNeverStopSwitchControl() {
+    for (bool automatic : {false, true})
+        for (bool known : {false, true})
+            for (bool active : {false, true})
+                for (bool locked : {false, true})
+                    for (auto request : {PIANO_OSK_NONE, PIANO_OSK_SHOW, PIANO_OSK_HIDE})
+                        for (unsigned bits = 0; bits < 8; ++bits) {
+                            if (known && !active) continue;
+                            PianoOskPolicy p{};
+                            p.automatic = automatic;
+                            p.protectedSession = locked;
+                            p.request = request;
+                            auto d = piano_osk_evaluate(&p, bits & 4, 0, bits & 2, bits & 1, active, known);
+                            assert(d.action != PIANO_OSK_HIDE);
+                            if (active) assert(d.action == PIANO_OSK_NONE);
+                        }
+}
+
+static void testLockedRestart() {
+    for (bool manualShow : {false, true}) {
+        PianoOskPolicy p{};
+        p.protectedSession = true;
+        auto action = [&](bool visible) {
+            return piano_osk_evaluate(&p, false, 0, visible, visible, false, true).action;
+        };
+        assert(action(manualShow) == (manualShow ? PIANO_OSK_NONE : PIANO_OSK_SHOW));
+        const bool lockOnly = p.restoreHidden;
+        assert(lockOnly != manualShow);
+        piano_osk_init(&p);
+        piano_osk_resume(&p, true, false, lockOnly);
+        assert(action(true) == PIANO_OSK_NONE);
+        p.protectedSession = false;
+        assert(action(true) == (manualShow ? PIANO_OSK_NONE : PIANO_OSK_HIDE));
+        assert(!p.restoreHidden);
+        assert(action(true) == PIANO_OSK_NONE);
+    }
+}
+
+static void testDeferredCoverHide() {
+    for (bool automatic : {false, true})
+        for (bool known : {false, true})
+            for (bool removed : {false, true}) {
+                PianoOskPolicy p{};
+                p.automatic = automatic;
+                piano_osk_evaluate(&p, false, 0, false, false, false, true);
+                for (int i = 0; i < 2; ++i)
+                    assert(piano_osk_evaluate(&p, true, 0, true, true, known, known).action == PIANO_OSK_NONE);
+                auto safe = [&] { return piano_osk_evaluate(&p, !removed, 0, true, true, false, true).action; };
+                assert(safe() == (removed ? PIANO_OSK_NONE : PIANO_OSK_HIDE));
+                assert(safe() == PIANO_OSK_NONE);
+            }
+}
+
 int main() {
+    testLockedRestart();
+    testDeferredCoverHide();
+    testMenuAndLock();
+    testNeverStopSwitchControl();
     testProcessState();
     testDeviceClassification();
     testLetters();

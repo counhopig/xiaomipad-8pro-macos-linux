@@ -2,6 +2,7 @@
 // Apple Control Center–style Bento popover implementation for PianoStatus.
 #import "StatusPopoverView.h"
 #import "PowerDisplayModel.h"
+#import "../osk/OskMessages.h"
 #import <QuartzCore/QuartzCore.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <math.h>
@@ -943,7 +944,10 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     NSButton *_restoreChargeDetail;
 
     // Overview
-    PianoFlippedView *_dashboardGroup;
+    PianoFlippedView *_dashboardGroup, *_keyboardRow;
+    NSButton *_keyboardButton, *_automaticKeyboard;
+    KeyboardState _keyboard;
+    KeyboardPending _keyboardPending;
     PianoBentoCardView *_emptyHintCard;
 
     PianoFlippedView *_computeRow;
@@ -1129,11 +1133,44 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     [_headerRow addSubview:_moreBtn];
 }
 
+- (void)updateKeyboard:(KeyboardState)state {
+    if (keyboard_waiting(_keyboard, state, _keyboardPending)) return;
+    _keyboardPending = KeyboardIdle;
+    _keyboard = state;
+    _keyboardButton.enabled = keyboard_can_toggle(state);
+    _keyboardButton.title = LPop(!state.available ? @"osk.unavailable" : state.blocked ? @"osk.protected" :
+                                 state.shown ? @"osk.hide" : @"osk.show");
+    _automaticKeyboard.enabled = _keyboardButton.enabled;
+    _automaticKeyboard.state = state.automatic ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
+- (void)keyboardClicked:(NSButton *)sender {
+    KeyboardPending action = sender == _keyboardButton ? KeyboardVisibility : KeyboardMode;
+    if (!keyboard_begin(_keyboard, &_keyboardPending, action)) return;
+    _keyboardButton.enabled = _automaticKeyboard.enabled = NO;
+    NSString *command = sender == _keyboardButton ? (_keyboard.shown ? OSK_HIDE : OSK_SHOW) :
+        (sender.state == NSControlStateValueOn ? OSK_AUTO : OSK_MANUAL);
+    [self.delegate popoverRequestKeyboard:command];
+}
+
 - (void)buildDashboardViews {
     _dashboardGroup = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(kPadX, 60.0, kInnerWidth, 340.0)];
     [_body addSubview:_dashboardGroup];
 
     __weak typeof(self) weakSelf = self;
+
+    _keyboardRow = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 28)];
+    _keyboardButton = [NSButton buttonWithTitle:@"" target:self action:@selector(keyboardClicked:)];
+    _keyboardButton.image = [NSImage imageWithSystemSymbolName:@"keyboard" accessibilityDescription:nil];
+    _keyboardButton.imagePosition = NSImageLeft;
+    _keyboardButton.frame = NSMakeRect(0, 0, kTileWidth, 28);
+    _automaticKeyboard = [self makePrefCheckbox:LPop(@"osk.auto") frame:NSMakeRect(171, 0, kTileWidth, 28)
+                                         action:@selector(keyboardClicked:)];
+    _automaticKeyboard.toolTip = LPop(@"osk.hint");
+    [_keyboardRow addSubview:_keyboardButton];
+    [_keyboardRow addSubview:_automaticKeyboard];
+    [_dashboardGroup addSubview:_keyboardRow];
+    [self updateKeyboard:(KeyboardState){0}];
 
     // Empty fallback card when user unchecks all panel modules.
     _emptyHintCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 58.0)];
@@ -1744,6 +1781,7 @@ static NSString *chargeSettingName(unsigned limit, BOOL manual) {
         BOOL overview = _selectedTab == PianoPopoverTabOverview;
         BOOL power = _selectedTab == PianoPopoverTabPower;
         BOOL hardware = _selectedTab == PianoPopoverTabHardware;
+        _keyboardRow.hidden = !overview;
         _computeRow.hidden = !overview || !_prefs.showPanelCompute;
         _netCard.hidden = !overview || !_prefs.showPanelNetwork;
         _powerCard.hidden = !overview || !_prefs.showPanelPower;
@@ -1773,7 +1811,7 @@ static NSString *chargeSettingName(unsigned limit, BOOL manual) {
         [_hwCard setFrameSize:NSMakeSize(kInnerWidth, _usbLabel.hidden ? 58 : 72)];
 
         bodyH = 0;
-        for (NSView *section in @[_computeRow, _netCard, _powerCard, _androidBtn, _emptyHintCard,
+        for (NSView *section in @[_keyboardRow, _computeRow, _netCard, _powerCard, _androidBtn, _emptyHintCard,
                                  _flowCard, _powerDetailGroup, _gfxCard, _computeCard, _hwCard]) {
             if (section.hidden) continue;
             if (bodyH) bodyH += 6;
