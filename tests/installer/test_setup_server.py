@@ -58,6 +58,153 @@ class Server(unittest.TestCase):
         self.assertEqual(self.sent[-1]['erase'], ['android_data'])
         self.assertEqual(self.sent[-1]['keep'], ['android_system'])
 
+    def test_wifi_back_after_interrupted_download_skips_confirmation(self):
+        self.confirm_screen()
+        server = self.server
+        server.scan = Mock(return_value=[])
+        server.make = Mock(side_effect=InterruptedError)
+        server.transaction()
+        self.assertEqual(server.screen, 'wifi')
+        self.assertFalse(self.sent[-1]['can_back'])
+        self.action('back')
+        self.assertEqual(server.screen, 'wifi')
+
+    def test_wifi_actions_after_interrupted_download(self):
+        for kind in ('wifi_scan', 'wifi_connect'):
+            for paused in (True, False):
+                with self.subTest(kind=kind, paused=paused):
+                    self.interrupted_wifi_action(kind, paused)
+
+    def interrupted_wifi_action(self, kind, paused):
+        server = self.server
+        server.send(server.welcome())
+        self.confirm_screen()
+        server.make = Mock()
+        server.make.return_value.run.side_effect = InterruptedError
+        # Exercise the real writer lock for both the worker scan and the next action.
+        result = json.dumps(dict(ssid='other')) if kind == 'wifi_scan' else RuntimeError('auth')
+        server.network_command = Mock(side_effect=[json.dumps(dict(ssid='home')), result])
+        published, release = threading.Event(), threading.Event()
+        send = server.send
+
+        def pause_after_send(message, **kwargs):
+            send(message, **kwargs)
+            if message['screen'] == 'wifi' and threading.current_thread() is server.worker:
+                published.set()
+                release.wait(5)
+
+        with patch.object(server, 'send', pause_after_send), patch.dict(os.environ), \
+                patch.object(setup.urllib.request, '_opener'):
+            self.action('confirm')
+            worker = server.worker
+            join = worker.join
+
+            def retire():
+                release.set()
+                join(2)
+                self.assertFalse(worker.is_alive())
+
+            try:
+                self.assertTrue(published.wait(2))
+                if not paused:
+                    retire()
+                before = len(self.sent)
+                # In the race case only dispatch joining the worker opens the barrier.
+                with patch.object(worker, 'join', retire):
+                    self.action(kind, ssid='home')
+            finally:
+                retire()
+        self.assertEqual(server.network_command.call_count, 2)
+        replies = self.sent[before:]
+        if kind == 'wifi_scan':
+            self.assertEqual(len(replies), 1)
+            self.assertEqual(replies[0]['networks'][0]['ssid'], 'other')
+        else:
+            self.assertEqual(len(replies), 2)
+            self.assertEqual(replies[0]['connecting'], 'home')
+            self.assertEqual(replies[1]['error'], 'auth')
+
+    def test_wifi_back_before_install_and_while_connecting(self):
+        self.confirm_screen()
+        self.action('back')
+        server = self.server
+        server.online = Mock(return_value=False)
+        server.scan = Mock(return_value=[])
+        self.action('default_account')
+        self.assertTrue(self.sent[-1]['can_back'])
+        server.send(server.wifi(connecting='home'))
+        before = len(self.sent)
+        for kind in ('back', 'wifi_scan', 'wifi_connect', 'mode', 'check_update'):
+            self.action(kind)
+        self.assertEqual(len(self.sent), before)
+        server.send(server.wifi(error='auth'))
+        self.action('back', screen='wifi')
+        self.action('back', screen='wifi')
+        self.assertEqual(server.screen, 'account')
+
+    def test_wifi_invalid_proxy_and_back_clear_old_route(self):
+        self.confirm_screen()
+        self.action('back')
+        server = self.server
+        server.send(server.wifi())
+        names = ('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY')
+        prior = urlunsplit(('http', 'old.invalid:80', '', '', ''))
+        for action in ('invalid', 'back'):
+            with self.subTest(action=action), patch.dict(os.environ, dict.fromkeys(names, prior)), \
+                    patch.object(setup.urllib.request, '_opener', object()):
+                if action == 'invalid':
+                    self.action('wifi_connect', ssid='home', proxy='bad')
+                    self.assertEqual(self.sent[-1]['error'], 'proxy')
+                else:
+                    self.action('back')
+                    with patch.object(server, 'online', return_value=True):
+                        self.action('default_account')
+                    self.assertEqual(server.screen, 'confirm')
+                self.assertFalse(set(names).intersection(os.environ))
+                self.assertIsNone(setup.urllib.request._opener)
+
+    def test_ignored_actions_do_not_cancel_release_check(self):
+        self.probe.modes.return_value = ['update-installer']
+        server = self.server
+        server.online = Mock(return_value=True)
+        server.latest_release = Mock(return_value=None)
+        with server.turn:
+            server.dispatch(dict(action='check_update'))
+            check = server.checking
+            for kind in ('wifi_connect', 'wifi_scan', 'default_account', 'confirm', 'mode', 'back', 'unknown'):
+                server.dispatch(dict(action=kind, value='install'))
+        check.join(5)
+        self.assertEqual(self.sent[-1]['update_check']['state'], 'up_to_date')
+
+    def test_wifi_proxy_only_committed_after_success(self):
+        self.enterContext(patch.object(setup.urllib.request, '_opener', None))
+        names = ('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY')
+        server = self.server
+        server.send(server.wifi())
+        server.confirm = Mock(return_value=dict(screen='confirm'))
+        url = urlunsplit(('http', 'new.invalid:8080', '', '', ''))
+        prior = urlunsplit(('http', 'old.invalid:80', '', '', ''))
+        for failure in ('dns', 'probe', None):
+            with self.subTest(failure=failure), patch.dict(os.environ, dict.fromkeys(names, prior)), \
+                    patch('subprocess.run') as run, patch.object(setup.socket, 'create_connection') as probe:
+                def join(*args, **kwargs):
+                    self.assertTrue(all(n not in os.environ for n in names))
+                    self.assertIsNone(setup.urllib.request._opener)
+                    return Mock(returncode=int(failure == 'dns'), stdout='dns')
+
+                run.side_effect = join
+                setup.urllib.request.install_opener(Mock())
+                if failure == 'probe':
+                    probe.side_effect = OSError
+                self.action('wifi_connect', ssid='home', proxy='new.invalid:8080')
+                self.assertEqual(self.sent[-1].get('error'), 'proxy' if failure == 'probe' else failure)
+                self.assertEqual([os.environ.get(n) for n in names], [None if failure else url] * 4)
+                self.assertEqual([run.call_args.kwargs['env'][n] for n in names], [url] * 4)
+                if not failure:
+                    self.action('back')
+                self.assertTrue(self.sent[-1]['can_back'])
+                self.assertIsNone(self.sent[-1]['connecting'])
+
     def test_confirm_requires_current_screen_and_consumes_once(self):
         self.action('confirm')
         self.assertIsNone(self.server.worker)
@@ -116,6 +263,18 @@ class Server(unittest.TestCase):
         with patch.object(self.server, 'active_step', return_value='download'):
             self.action('change_network')
         self.assertFalse(self.server.transferred('download', 1, 10))
+
+    def test_wifi_direct_retry_clears_proxy_and_unlocks_after_timeout(self):
+        self.server.send(self.server.wifi())
+        prior = urlunsplit(('http', 'old.invalid:80', '', '', ''))
+        with patch.dict(os.environ, https_proxy=prior), \
+                patch('subprocess.run', side_effect=subprocess.TimeoutExpired('installer-net', 100)):
+            self.action('wifi_connect', ssid='home', proxy='')
+            self.assertNotIn('https_proxy', os.environ)
+            self.assertEqual(self.sent[-1]['error'], 'timeout')
+            self.assertIsNone(self.sent[-1]['connecting'])
+            self.action('back')
+            self.assertEqual(self.server.screen, 'welcome')
 
     def test_psk_on_stdin_only_and_no_diagnostics(self):
         self.server.send(dict(screen='wifi', networks=[]))

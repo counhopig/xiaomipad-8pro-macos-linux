@@ -62,7 +62,8 @@ def main():
     boot = dict(systems=['macos', 'linux', 'android'], default='macos')
     checks = [m for m in samples if m.get('update_check')]
     environment = [m for m in samples if m.get('mode') == 'update-installer']
-    wifi = first['wifi']
+    wifi = dict(first['wifi'], can_back=True)
+    ready = dict(wifi, error=None)
     progress = first['progress']
     errors = [m for m in samples if m['screen'] == 'error']
     host_busy = first['host_busy']
@@ -102,11 +103,13 @@ def main():
         first['account'], key(2, 357), {'tap': [2136, 470]}, key(0, 340),
         {'tap': [2136, 670]}, key(0, 340), {'tap': '继续'},
         dict(first['account'], error='password'), {'tap': '使用默认账户'},
-        dict(wifi, error=None), {'tap': '刷新'}, {'tap': 'Home-5G'},
+        ready, {'tap': '刷新'}, ready, {'tap': 'Home-5G'},
         # a, shift, S, shift, s, backspace, d; in the proxy 1, symbols, :, 2; back in the password, backspace
         key(2, 357), key(3, 412), key(2, 692), key(3, 412), key(2, 692), key(3, 2980), key(2, 1026),
         PROXY, key(0, 340), key(4, 442), key(2, 3050), key(0, 641), {'tap': '显示'}, PASSWORD, key(3, 3050),
-        {'tap': '连接'}, dict(wifi, connecting='Home-5G', error=None), wifi, dict(wifi, error='dhcp'),
+        {'tap': '连接'}, {'tap': '连接'}, {'tap': '刷新'}, dict(wifi, connecting='Home-5G', error=None),
+        {'tap': '连接'}, {'tap': '刷新'}, {'tap': '咖啡馆 Wi‑Fi'}, key(3, 3050), {'tap': '返回'},
+        wifi, {'tap': '连接'}, dict(wifi, error='dhcp'), {'tap': '返回'},
         dict(wifi, error='timeout'), dict(wifi, error='dns'), dict(wifi, error='proxy'), dict(wifi, networks=[]),
         *reserved, first['confirm'], {'tap': '返回'}, {'press': '按住 2 秒开始'}, {'wait': 1000}, {'release': 1},
         {'press': '按住 2 秒开始'}, {'wait': 700}, {'touch': 0}, {'wait': 2200},
@@ -149,13 +152,40 @@ def main():
         {'action': 'layout', 'id': 'android-macos', 'region': 'zh_CN'}, {'action': 'layout', 'id': 'macos', 'region': 'zh_CN'},
         {'action': 'account', 'user': 'a', 'password': '1', 'confirm': '1'}, {'action': 'default_account'},
         {'action': 'wifi_scan'}, {'action': 'wifi_connect', 'ssid': 'Home-5G', 'psk': 'aS', 'proxy': '1:2'},
+        {'action': 'wifi_connect', 'ssid': 'Home-5G', 'psk': 'aS', 'proxy': '1:2'}, {'action': 'back', 'screen': 'wifi'},
         {'action': 'back'}, {'action': 'confirm'}, {'action': 'change_network'},
         {'action': 'reboot'}, {'action': 'reboot'}, {'action': 'mode', 'value': 'update'}, {'action': 'reboot'},
         {'action': 'reboot'},
         {'action': 'back'}, {'action': 'poweroff'},
     ]
+    selected = [ready, {'tap': 'Home-5G'}, key(2, 357), PROXY, key(0, 340)]
+    connect = {'tap': '连接'}
+    back = {'tap': '返回'}
+    refresh = {'tap': '刷新'}
+    scanning = [ready, {'tap': 'Home-5G'}, key(2, 357), refresh, refresh]
+    scan = dict(action='wifi_scan')
+    cases = [
+        ('scan then Connect', [*scanning, connect, ready, connect],
+         [scan, dict(action='wifi_connect', ssid='Home-5G', psk='a', proxy='')]),
+        ('scan then Back', [*scanning, back, ready, back], [scan, dict(action='back', screen='wifi')]),
+        ('scan recovery', [*scanning, {'touch': 0}, {'touch': 1}, refresh, connect, back, ready, refresh],
+         [scan, scan]),
+        ('double Back', [wifi, back, back], [dict(action='back', screen='wifi')]),
+        ('touch recovery', [*selected, connect, {'touch': 0}, {'touch': 1}, connect, back],
+         [dict(action='wifi_connect', ssid='Home-5G', psk='a', proxy='1')]),
+        ('empty reentry', [*selected, back, first['account'], dict(wifi, networks=[]), connect,
+                           wifi, {'tap': 'Home-5G'}, connect],
+         [dict(action='back', screen='wifi'), dict(action='wifi_connect', ssid='Home-5G', psk='', proxy='')]),
+    ]
+    failures = []
     for mode in ('--headless', '--headless-portrait'):
         command[1] = mode
+        for name, events, expected in cases:
+            run = subprocess.run(command, input='\n'.join(map(json.dumps, events)) + '\n',
+                                 text=True, capture_output=True, timeout=30)
+            actions = [json.loads(line) for line in run.stdout.splitlines()]
+            if run.returncode or actions != expected:
+                failures.append(f'{mode} {name}: {actions} {run.stderr}')
         cold_boot(command, welcome_installed, host_busy)
         backward, activate, forward = ({'key': n} for n in range(3))
         private = '/home/private/serial'
@@ -205,6 +235,7 @@ def main():
                                capture_output=True)
         if check.returncode != 3:
             sys.exit(f'{label} on the host_busy screen: exit {check.returncode}\n{check.stderr}')
+    assert not failures, '\n'.join(failures)
 
 
 if __name__ == '__main__':

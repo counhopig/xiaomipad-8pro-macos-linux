@@ -78,6 +78,7 @@ REBOOT_SECONDS = 10
 PROXY = re.compile(r'(?:http://)?([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\]):([0-9]{1,5})')
 # Linux sends a SYN at 0, 1 and 3 s (initial RTO 1 s, RFC 6298 2.1, doubled each time): three tries.
 PROXY_TIMEOUT = 5
+PROXY_ENV = ('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY')
 
 
 class Log(io.TextIOBase):
@@ -407,7 +408,8 @@ class Server(tablet.Events):
 
     def wifi(self, networks=None, connecting=None, error=None):
         previous = self.current() if self.current() and self.current()['screen'] == 'wifi' else {}
-        return dict(screen='wifi', networks=networks if networks is not None else previous.get('networks', []),
+        can_back = len(self.history) > (1 if previous else 0)
+        return dict(screen='wifi', can_back=can_back, networks=networks if networks is not None else previous.get('networks', []),
                     connecting=connecting, error=error, download_mib=self.download_bytes() >> 20)
 
     def online(self):
@@ -417,15 +419,15 @@ class Server(tablet.Events):
         except (RuntimeError, ValueError, AttributeError):
             return False
 
-    def installer_net(self, *args, request=None):
+    def installer_net(self, *args, request=None, env=None):
         # A cancelled worker already owns the device lock.
         if threading.current_thread() is self.worker:
-            return self.network_command(args, request)
+            return self.network_command(args, request, env)
         with writer():
-            return self.network_command(args, request)
+            return self.network_command(args, request, env)
 
-    def network_command(self, args, request):
-        result = subprocess.run([self.net, *args], input=json.dumps(request) if request is not None else '',
+    def network_command(self, args, request, env=None):
+        result = subprocess.run([self.net, *args], env=env, input=json.dumps(request) if request is not None else '',
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=100)
         if result.returncode:
             reason = result.stdout.strip()
@@ -444,19 +446,22 @@ class Server(tablet.Events):
         return networks
 
     def connect(self, ssid, psk, proxy):
+        self.use_proxy(None)
         typed, proxy = proxy.strip(), PROXY.fullmatch(proxy.strip())
         if typed and not (proxy and 1 <= int(proxy[2]) <= 65535):
             self.send(self.wifi(error='proxy'))
             return
-        self.use_proxy(f'http://{proxy[1]}:{int(proxy[2])}' if typed else None)
+        # Only installer-net may use the candidate until association and the TCP probe succeed.
+        url = f'http://{proxy[1]}:{int(proxy[2])}' if typed else None
+        env = os.environ.copy() | dict.fromkeys(PROXY_ENV, url) if url else None
         self.send(self.wifi(connecting=ssid))
         try:
-            self.installer_net('connect', request=dict(ssid=ssid, psk=psk))
+            self.installer_net('connect', request=dict(ssid=ssid, psk=psk), env=env)
         except RuntimeError as error:
             reason = str(error).split()[0] if str(error).split() else 'timeout'
             self.send(self.wifi(error=reason if reason in ('auth', 'dhcp', 'dns', 'timeout') else 'timeout'))
             return
-        except subprocess.TimeoutExpired:
+        except (OSError, subprocess.TimeoutExpired):
             self.send(self.wifi(error='timeout'))
             return
         if typed:
@@ -466,6 +471,7 @@ class Server(tablet.Events):
                 self.report('Proxy unreachable')
                 self.send(self.wifi(error='proxy'))
                 return
+            self.use_proxy(url)
         # Back from the next screen shows the list, not the connection that has finished.
         self.history[-1] = self.wifi()
         if self.mode == 'check-update':
@@ -476,7 +482,7 @@ class Server(tablet.Events):
 
     def use_proxy(self, url):
         """Requests of this process and of the programs it starts go through URL, or straight out when it is None."""
-        for name in ('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY'):
+        for name in PROXY_ENV:
             if url:
                 os.environ[name] = url
             else:
@@ -596,7 +602,8 @@ class Server(tablet.Events):
                 self.installer.run(confirmed=True)
         except InterruptedError:   # the download ended for change_network, and the disk is read-only again
             self.progress = None
-            self.history.pop()   # the confirmation, which follows the Wi-Fi screen
+            # Partitioning may already have started. Never revisit stale layouts or confirmation.
+            self.history.clear()
             self.send(self.wifi(networks=self.scan()))
             return
         except (Exception, SystemExit) as error:
@@ -642,10 +649,15 @@ class Server(tablet.Events):
     def dispatch(self, action):
         self.mark()
         kind = action.get('action')
-        if self.worker and self.worker.is_alive() and kind not in ('lang',):
-            if kind == 'change_network' and self.active_step() == 'download':
-                self.network_change.set()
-            return
+        if self.worker and self.worker.is_alive() and kind != 'lang':
+            if self.screen in ('wifi', 'error', 'done'):
+                # The worker publishes its final screen before releasing writer and finishing
+                # history/account updates. It never takes turn, so the first tap can wait here.
+                self.worker.join()
+            else:
+                if kind == 'change_network' and self.active_step() == 'download':
+                    self.network_change.set()
+                return
         screen = self.screen
         if screen in ('host_busy', 'read_only', 'android_backup') or self.stopping:
             return
@@ -655,10 +667,12 @@ class Server(tablet.Events):
             return
         if self.yield_to_host():
             return
-        if kind in ('wifi_connect', 'wifi_scan') and screen != 'wifi':
-            return  # queued input from the old screen must not cancel the new check
-        self.checking = None   # any other action leaves the welcome screen, or asks anew
+        if kind == 'back' and action.get('screen', screen) != screen:
+            return
+        if screen == 'wifi' and self.current().get('connecting'):
+            return
         if kind in ('check_update', 'change_network') and screen == 'welcome':
+            self.checking = None
             self.mode = 'check-update'
             self.target_release = None
             if kind == 'check_update' and self.online():
@@ -666,6 +680,7 @@ class Server(tablet.Events):
             else:
                 self.send(self.wifi(networks=self.scan()))
         elif kind == 'mode' and screen == 'welcome' and action.get('value') in self.probe.modes(self.esp):
+            self.checking = None
             self.mode = action['value']
             self.target_release = None
             self.account = {}
@@ -713,14 +728,18 @@ class Server(tablet.Events):
             self.screen = 'progress'  # consume the confirmation before starting a worker
             self.worker = threading.Thread(target=self.run)
             self.worker.start()
-        elif kind in ('back', 'retry') and screen != 'done':
+        elif kind in ('back', 'retry') and (screen == 'error' or (
+                screen in ('layouts', 'account', 'wifi', 'confirm') and len(self.history) > 1)):
             self.back()
         elif kind in ('reboot', 'poweroff') and screen in ('done', 'welcome', 'error'):
+            self.checking = None
             with writer():
                 self.stopping = True
                 self.reboot_command(kind)
 
     def back(self):
+        if self.screen == 'wifi':
+            self.use_proxy(None)
         if self.screen == 'error' or not self.history:
             self.progress = None
             self.history.clear()

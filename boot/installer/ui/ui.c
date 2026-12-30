@@ -389,7 +389,7 @@ static int shares, resizable, resizing;
 static int entered, entry, entry_whole;
 #define FIELD_MAX 128
 static char sel_ssid[128], tried_ssid[128], psk[FIELD_MAX], proxy[FIELD_MAX];
-static int psk_shown, kb_mode, typing_proxy;
+static int wifi_pending, psk_shown, kb_mode, typing_proxy;
 static lv_obj_t *ta, *proxy_ta, *kb, *focused_field;
 static lv_obj_t *username, *password, *repeat_password;
 static int countdown;
@@ -1053,10 +1053,46 @@ static void on_show(lv_event_t *e)
     redraw();
 }
 
+/* Lock taps and fallback keys immediately, including the interval before the server replies.
+ * The next screen rebuild restores normal input after success or failure. */
+static lv_obj_tree_walk_res_t lock_wifi(lv_obj_t *obj, void *unused)
+{
+    (void)unused;
+    if (obj != root && lv_obj_is_clickable(obj)) {
+        lv_obj_set_clickable(obj, false);
+        lv_obj_set_style_opa(obj, LV_OPA_40, 0);
+    }
+    return LV_OBJ_TREE_WALK_NEXT;
+}
+
+/* Scan replies carry no request ID. Keep only one Wi-Fi request in flight. */
+static int begin_wifi_request(void)
+{
+    if (wifi_pending)
+        return 0;
+    wifi_pending = 1;
+    lv_obj_tree_walk(root, lock_wifi, NULL);
+    return 1;
+}
+
+static void on_wifi_scan(lv_event_t *e)
+{
+    (void)e;
+    if (begin_wifi_request())
+        send_action("wifi_scan", NULL, NULL, NULL, NULL);
+}
+
+static void on_wifi_back(lv_event_t *e)
+{
+    (void)e;
+    if (begin_wifi_request())
+        send_action("back", "screen", "wifi", NULL, NULL);
+}
+
 static void on_connect(lv_event_t *e)
 {
     (void)e;
-    if (!sel_ssid[0])
+    if (!sel_ssid[0] || !begin_wifi_request())
         return;
     snprintf(tried_ssid, sizeof tried_ssid, "%s", sel_ssid);
     cJSON *m = cJSON_CreateObject();
@@ -1090,8 +1126,12 @@ static void build_wifi(const cJSON *m)
     snprintf(a, sizeof a, T(S_WIFI_NEED), size);
     l = text(root, a, F44, C_MUTED, 0);
     lv_obj_set_pos(l, M, 330);
-    lv_obj_t *scan = button(root, 300, 120, T(S_SCAN), 0, on_action, "wifi_scan");
+    lv_obj_t *scan = button(root, 300, 120, T(S_SCAN), 0, on_wifi_scan, NULL);
     lv_obj_set_pos(scan, M + 1500 - 300, 200);
+    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "can_back"))) {
+        lv_obj_t *back = button(root, 300, 120, T(S_BACK), 0, on_wifi_back, NULL);
+        lv_obj_align_to(back, scan, LV_ALIGN_OUT_LEFT_MID, -28, 0);
+    }
 
     lv_obj_t *list = box(root, M, 450, 1500, 760, C_IDLE, C_BDR, 2, 28);
     lv_obj_set_scrollable(list, true);
@@ -1143,8 +1183,10 @@ static void build_wifi(const cJSON *m)
 
     lv_obj_t *go = button(root, rw, 150, T(S_CONNECT), 1, on_connect, NULL);
     lv_obj_set_pos(go, rx, 910);
-    if (!sel_ssid[0] || connecting)
+    if (!sel_ssid[0]) {
+        lv_obj_set_clickable(go, false);
         lv_obj_set_style_bg_opa(go, LV_OPA_40, 0);
+    }
     if (connecting)
         snprintf(a, sizeof a, T(S_CONNECTING), connecting);
     else if (error && !strcmp(sel_ssid, tried_ssid))
@@ -1157,6 +1199,8 @@ static void build_wifi(const cJSON *m)
     lv_obj_set_pos(l, rx, 1070);
 
     keyboard();
+    if (wifi_pending || connecting)
+        lv_obj_tree_walk(root, lock_wifi, NULL);
 }
 
 static lv_obj_t *keys(const char *const *map, const lv_buttonmatrix_ctrl_t *ctrl, int x, int y, int w, int h, lv_event_cb_t cb)
@@ -1677,6 +1721,10 @@ void ui_show(cJSON *m)
         return;
     }
     int entering = strcmp(s, cur_screen) != 0;
+    /* Only server messages settle a request. Touch changes redraw the old message. */
+    wifi_pending = 0;
+    if (entering && !strcmp(s, "wifi") && !cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(m, "networks")))
+        sel_ssid[0] = tried_ssid[0] = psk[0] = proxy[0] = 0;
     if (!strcmp(s, "layouts")) {
         select_layout(m, jstr(m, "selected") ? jstr(m, "selected") : "");
         snprintf(sel_region, sizeof sel_region, "%s", jstr(m, "region") ? jstr(m, "region") : "");
