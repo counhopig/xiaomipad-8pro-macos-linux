@@ -12,8 +12,10 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
+#include <IOKit/network/IONetworkMedium.h>
 #include <LogLine.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
 #include <net/if.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
@@ -198,6 +200,18 @@ bool Sm8750AirLinkController::start(IOService *provider)
   if (!loop || !getWorkQueue() || !getIO80211CommandGate()) {
     IO80211Controller::stop(provider);
     return startFailed("missing-controller-resources");
+  }
+
+  // Advertise the same medium as the AWDL link reports. The shadow
+  // interface can still attach when the controller declines the dictionary.
+  static_assert(uint32_t(kIOMediumIEEE80211Auto) == sm8750_airlink::kMediaWifiAuto);
+  if (auto *media = OSDictionary::withCapacity(1)) {
+    if (auto *medium = IONetworkMedium::medium(IOMediumType(kIOMediumIEEE80211Auto), 0)) {
+      if (IONetworkMedium::addMedium(media, medium) && publishMediumDictionary(media))
+        (void)setSelectedMedium(medium);
+      medium->release();
+    }
+    media->release();
   }
 
   auto *infra = new Sm8750AirLinkInfra;
