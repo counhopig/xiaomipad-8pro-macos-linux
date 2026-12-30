@@ -153,7 +153,8 @@ struct UfsAsyncCompletion {
 // Port:
 //   void lockIrq(); void unlockIrq(); uint64_t now(); uint32_t readOcs(unsigned slot);
 //   void wakeDirect(unsigned slot, int status, uint32_t ocs, bool live);
-//   void scheduleDelivery(unsigned count);
+//   void scheduleDelivery(unsigned count);   wakes up to `count` threads in deliveryWait
+//   void prepareDeliveryWait(); void deliveryWait();   registers this thread for that wake (under lockIrq); sleeps until it
 //   void armTimeout(uint64_t deadline); void cancelTimeout(); void lockTimeout(); void unlockTimeout();
 //   void scheduleRecovery();            run the error handler (thread context); it ends with finishRecovery
 //   void prepareRequeue(unsigned slot); a taken-back command's OCS and response reset for its second ring (no lock held)
@@ -185,7 +186,6 @@ class UfsAsyncEngine {
   // What a locked section hands to the code after it: completions to deliver outside lockIrq.
   struct Deliveries {
     DirectWakeItem wakes[kUfsMaxSlots];
-    UfsAsyncCompletion calls[kUfsMaxSlots];
     unsigned wakeCount = 0, callCount = 0;
   };
 
@@ -203,6 +203,8 @@ class UfsAsyncEngine {
   int8_t entryToSlot[32];
   SlotState slots[kUfsMaxSlots];
   UfsAsyncCompletion ready[kReadyCap];
+  bool deliveryStopped = false;
+  unsigned deliveryWorkers = 0;
   unsigned readyHead = 0, readyTail = 0;
 
   uint32_t activeIrqMaskLocked () const
@@ -283,9 +285,7 @@ class UfsAsyncEngine {
   void deliver (Deliveries &d, unsigned cbCount)
   {
     for (unsigned i = 0; i < d.wakeCount; ++i) port.wakeDirect (d.wakes[i].slot, d.wakes[i].status, d.wakes[i].ocs, d.wakes[i].live);
-    for (unsigned i = 0; i < d.callCount; ++i)
-      if (d.calls[i].callback) d.calls[i].callback (d.calls[i].ctx, d.calls[i].status, d.calls[i].ocs, d.calls[i].live);
-    if (cbCount) port.scheduleDelivery (cbCount);
+    if (cbCount + d.callCount) port.scheduleDelivery (cbCount + d.callCount);
   }
 
   // A held command that will not be rung fails now.
@@ -295,7 +295,10 @@ class UfsAsyncEngine {
     slots[s].active = false;
     slots[s].held = false;
     if (st.directWait) d.wakes[d.wakeCount++] = { s, status, kUfsOcsInvalid, live };
-    else d.calls[d.callCount++] = { s, kUfsOcsInvalid, status, live, 0, st.callback, st.ctx };
+    else {
+      pushReadyLocked ({ s, kUfsOcsInvalid, status, live, 0, st.callback, st.ctx });
+      ++d.callCount;
+    }
   }
 
   bool submitInternal (unsigned slot, uint32_t entry, uint64_t deadline, bool directWait,
@@ -376,6 +379,7 @@ public:
     __atomic_store_n (&recovering, false, __ATOMIC_RELEASE);
     __atomic_store_n (&autoHibern8, false, __ATOMIC_RELEASE);
     __atomic_store_n (&manualHibern8, false, __ATOMIC_RELEASE);
+    deliveryStopped = false;
     readyHead = 0;
     readyTail = 0;
     for (unsigned i = 0; i < 32; ++i) entryToSlot[i] = -1;
@@ -524,6 +528,84 @@ public:
     return delivered;
   }
 
+  // Before publication there are no submissions or callbacks. Join partial starts before freeing locks.
+  template<class Spawn, class Enable, class Pause>
+  bool startDelivery (unsigned count, Spawn spawn, Enable enable, Pause pause)
+  {
+    for (unsigned i = 0; i < count; ++i) {
+      __atomic_add_fetch (&deliveryWorkers, 1u, __ATOMIC_RELAXED);
+      if (!spawn ()) {
+        __atomic_sub_fetch (&deliveryWorkers, 1u, __ATOMIC_RELEASE);
+        break;
+      }
+    }
+    if (__atomic_load_n (&deliveryWorkers, __ATOMIC_ACQUIRE) == count && enable ()) return true;
+    stopDelivery (count);
+    while (__atomic_load_n (&deliveryWorkers, __ATOMIC_ACQUIRE)) pause ();
+    return false;
+  }
+
+  void runDelivery ()
+  {
+    do { drainCompletions (); } while (waitForCompletions ());
+    __atomic_sub_fetch (&deliveryWorkers, 1u, __ATOMIC_RELEASE);
+  }
+
+  // Sleeps until completions are ready. The thread registers under the lock they are queued under, so none comes unseen between.
+  bool waitForCompletions ()
+  {
+    port.lockIrq ();
+    const bool empty = readyHead == readyTail;
+    const bool done = empty && deliveryStopped;
+    if (empty && !done) port.prepareDeliveryWait ();
+    port.unlockIrq ();
+    if (empty && !done) port.deliveryWait ();
+    return !done;
+  }
+
+  // Close admission before cancelling delayed calls. Each pending retry owns its
+  // slot until delivery, so together with IRQ completions at most maxSlots queue.
+  void closeSubmissions ()
+  {
+    port.lockIrq ();
+    __atomic_store_n (&down, true, __ATOMIC_RELEASE);
+    port.unlockIrq ();
+  }
+
+  template<class Arm>
+  bool armRetry (Arm arm)
+  {
+    port.lockIrq ();
+    const bool allowed = !down;
+    if (allowed) arm ();
+    port.unlockIrq ();
+    return allowed;
+  }
+
+  // The timer or its successful cancellation queues exactly once before stopDelivery.
+  void queueRetry (unsigned slot, UfsAsyncCallback cb, void *ctx)
+  {
+    port.lockIrq ();
+    pushReadyLocked ({ slot, kUfsOcsInvalid, down ? kUfsAsyncIoError : kUfsAsyncOk, false, 0, cb, ctx });
+    port.unlockIrq ();
+    port.scheduleDelivery (1);
+  }
+
+  // Pair with the wait registration so even a worker inside a callback sees stop before sleeping.
+  void stopDelivery (unsigned workers)
+  {
+    Deliveries d;
+    port.lockIrq ();
+    // Unpublished startup rollback leaves the polled transport usable.
+    __atomic_store_n (&recovering, false, __ATOMIC_RELEASE);
+    for (unsigned s = 0; s < maxSlots; ++s)
+      if (slots[s].active) failLocked (s, kUfsAsyncFatal, !slots[s].held || slots[s].takenBack, d);
+    deliveryStopped = true;
+    port.unlockIrq ();
+    deliver (d, 0);
+    port.scheduleDelivery (workers);
+  }
+
   // Timeout watchdog callback (lazy one-shot; never periodic polling). A command past its deadline starts a recovery (Linux: the
   // SCSI timeout, then ufshcd's host reset); the device-side task goes with the reset, so its tag and pages are reused only after it.
   unsigned checkTimeouts (uint64_t now)
@@ -607,7 +689,7 @@ public:
       port.unlockIrq ();
       return 0;
     }
-    if (!ok) {
+    if (!ok || down) {
       for (unsigned s = 0; s < maxSlots; ++s)
         if (slots[s].active && slots[s].held) failLocked (s, slots[s].takenBack ? slots[s].cause : kUfsAsyncFatal, slots[s].takenBack && !stopped, d);
       __atomic_store_n (&down, true, __ATOMIC_RELEASE);
@@ -621,17 +703,21 @@ public:
       if (!slots[s].active || !slots[s].held || !slots[s].takenBack) continue;
       if (slots[s].requeues >= kUfsRequeueMax) { failLocked (s, slots[s].cause, false, d); continue; }
       ++slots[s].requeues;
-      slots[s].takenBack = false;
       prep |= 1u << s;
     }
     port.unlockIrq ();
     for (unsigned s = 0; s < maxSlots; ++s)
       if (prep >> s & 1) port.prepareRequeue (s);
     port.lockIrq ();
+    if (down) {
+      port.unlockIrq ();
+      deliver (d, 0);
+      return 0;
+    }
     const uint64_t nowTick = port.now ();
     for (unsigned s = 0; s < maxSlots; ++s) {
       if (!slots[s].active || !slots[s].held) continue;
-      slots[s].held = false;
+      slots[s].held = slots[s].takenBack = false;
       slots[s].submitTick = nowTick;
       slots[s].deadline = nowTick + slots[s].timeoutTicks;
       entryToSlot[slots[s].entry] = static_cast<int8_t> (s);

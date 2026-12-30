@@ -5,7 +5,6 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOPlatformExpert.h>
-#include <libkern/crypto/sha2.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_map.h>
 /* Newer XNU keeps the kernel memory and map protection interfaces in these headers. */
@@ -413,7 +412,7 @@ static bool hostAsyncRecovering (void);
 static bool hostRecoverOwner (void);
 static bool hostRecoverFault (const char *reason);
 static bool hostRecoverRun (const char *reason);
-static void hostRequeueLater (unsigned slotIndex);
+static bool hostRequeueLater (unsigned slotIndex);
 static uint64_t hostMicros (uint64_t ticks)
 {
   uint64_t ns = 0;
@@ -448,8 +447,8 @@ static void hostPowerUnmaskIrq (void);
 
 // ---- Completion interrupt and async queue --------------------------------------------------------------------------
 // The controller's interrupt (GIC SPI 265, level high) with UTRCS and fatal error bits enabled (Linux ufshcd_intr /
-// ufshcd_transfer_req_compl). Completions are reaped in primary IRQ context and callbacks delivered on a deferred
-// thread_call; a fatal status or a missed deadline runs the error handler (hostRecoverRun) on its own thread_call.
+// ufshcd_transfer_req_compl). Completions are reaped in primary IRQ context and callbacks delivered on dedicated
+// threads; a fatal status or a missed deadline runs the error handler (hostRecoverRun) on its own thread_call.
 constexpr uint32_t kUfsIrq = kUfsSpi + 32;
 static volatile uint32_t gIrqCount = 0;
 static volatile uint32_t gUfsInIsr = 0;
@@ -460,9 +459,11 @@ extern "C" volatile uint32_t native_ufs_irq_mode = 0;
 
 static IOSimpleLock *gIrqLock = nullptr;
 static IOInterruptState gIrqSavedState = false;
-static constexpr unsigned kDeliveryWorkers = 4;
-static thread_call_t gDeliveryCalls[kDeliveryWorkers] = {};
-static volatile uint32_t gDeliveryNext = 0;
+// The delivery is the interrupt's second half, so its threads have a preemption thread's fixed priority: 93, BASEPRI_PREEMPT_HIGH.
+// The thread_call group of that priority runs one call at a time (thread_call.c), the parallel one waits its turn at 81.
+static constexpr unsigned kDeliveryThreads = 4;
+static constexpr integer_t kDeliveryImportance = 93 - 81;   // over the kernel task's BASEPRI_KERNEL
+static char gDelivery;                                      // what they wait on
 static thread_call_t gTimeoutCall = nullptr;
 static IOLock *gTimeoutLock = nullptr;
 static thread_call_t gRecoverCall = nullptr;
@@ -561,14 +562,14 @@ struct XnuUfsAsyncPort {
     thread_wakeup_prim (reinterpret_cast<event_t> (&w), TRUE, THREAD_AWAKENED);
   }
   void scheduleDelivery (unsigned count) {
-    if (!count) return;
-    const unsigned n = count < kDeliveryWorkers ? count : kDeliveryWorkers;
-    const uint32_t base = __atomic_fetch_add (&gDeliveryNext, n, __ATOMIC_RELAXED);
-    for (unsigned i = 0; i < n; ++i) {
-      thread_call_t call = gDeliveryCalls[(base + i) % kDeliveryWorkers];
-      if (call) thread_call_enter (call);
-    }
+    if (count >= kDeliveryThreads) thread_wakeup (reinterpret_cast<event_t> (&gDelivery));
+    else while (count--) thread_wakeup_one (reinterpret_cast<event_t> (&gDelivery));
   }
+  void prepareDeliveryWait () {
+    // Bound idle waits by Linux SD_TIMEOUT, the same interval as the SCSI watchdog.
+    assert_wait_timeout (reinterpret_cast<event_t> (&gDelivery), THREAD_UNINT, kUfsScsiTimeoutUs, kMicrosecondScale);
+  }
+  void deliveryWait () { thread_block (THREAD_CONTINUE_NULL); }
   void armTimeout (uint64_t deadline) {
     if (gTimeoutCall) thread_call_enter_delayed (gTimeoutCall, deadline);
   }
@@ -634,9 +635,28 @@ static uint32_t hostOutstandingMask (void)
   return gAsyncEngine.outstandingMask () | __atomic_load_n (&gPolledOutstanding, __ATOMIC_ACQUIRE);
 }
 
-static void hostDeliverCompletions (thread_call_param_t, thread_call_param_t)
+static void hostDeliveryThread (void *owner, wait_result_t)
 {
-  gAsyncEngine.drainCompletions ();
+  gAsyncEngine.runDelivery ();
+  static_cast<IOService *> (owner)->release ();
+  thread_terminate (current_thread ());
+}
+
+static bool hostSpawnDelivery (IOService *owner)
+{
+  thread_t thread = nullptr;
+  owner->retain ();
+  if (kernel_thread_start (hostDeliveryThread, owner, &thread) != KERN_SUCCESS) {
+    owner->release ();
+    return false;
+  }
+  thread_extended_policy_data_t fixed = { FALSE };
+  thread_precedence_policy_data_t precedence = { kDeliveryImportance };
+  thread_policy_set (thread, THREAD_EXTENDED_POLICY, reinterpret_cast<thread_policy_t> (&fixed), THREAD_EXTENDED_POLICY_COUNT);
+  thread_policy_set (thread, THREAD_PRECEDENCE_POLICY, reinterpret_cast<thread_policy_t> (&precedence), THREAD_PRECEDENCE_POLICY_COUNT);
+  thread_set_thread_name (thread, "NativeUfs delivery");
+  thread_deallocate (thread);
+  return true;
 }
 
 static void hostTimeoutWatchdog (thread_call_param_t, thread_call_param_t)
@@ -772,13 +792,14 @@ static bool hostRecoverFault (const char *reason)
 
 static void hostRequeueCall (thread_call_param_t slot, thread_call_param_t)
 {
-  hostStoreAsyncRetry (&gAsyncStoreReqs[reinterpret_cast<uintptr_t> (slot)]);
+  const unsigned i = reinterpret_cast<uintptr_t> (slot);
+  gAsyncEngine.queueRetry (i, hostStoreAsyncRetry, &gAsyncStoreReqs[i]);
 }
-static void hostRequeueLater (unsigned slotIndex)
+static bool hostRequeueLater (unsigned slotIndex)
 {
   uint64_t deadline = 0;
   clock_interval_to_deadline (kUfsQueueDelayMs, kMillisecondScale, &deadline);
-  thread_call_enter_delayed (gRequeueCalls[slotIndex], deadline);
+  return gAsyncEngine.armRetry ([&] { thread_call_enter_delayed (gRequeueCalls[slotIndex], deadline); });
 }
 
 // native-ufs-perf=1: the link as the boot firmware left it, once after the bring-up.
@@ -804,17 +825,11 @@ static uint64_t hostDmaAddress (const void *va)
 }
 extern "C" void native_ufs_set_zero_copy (int on) { gZeroCopy = on != 0; }
 
-static void hostEnableInterrupt (void)
+static bool hostTryInterrupt (IOService *owner)
 {
-  if (gIrqMode) return;
   if (!gIrqLock) gIrqLock = IOSimpleLockAlloc ();
   if (!gCpuQosLock) gCpuQosLock = IOSimpleLockAlloc ();
   if (!gCpuQosCall) gCpuQosCall = thread_call_allocate_with_priority (hostCpuQosTimerFn, nullptr, THREAD_CALL_PRIORITY_KERNEL);
-  for (unsigned i = 0; i < kDeliveryWorkers; ++i) {
-    if (!gDeliveryCalls[i]) {
-      gDeliveryCalls[i] = thread_call_allocate_with_priority (hostDeliverCompletions, nullptr, THREAD_CALL_PRIORITY_KERNEL);
-    }
-  }
   if (!gTimeoutCall) gTimeoutCall = thread_call_allocate_with_priority (hostTimeoutWatchdog, nullptr, THREAD_CALL_PRIORITY_KERNEL);
   if (!gTimeoutLock) gTimeoutLock = IOLockAlloc ();
   if (!gRecoverCall) gRecoverCall = thread_call_allocate_with_priority (hostRecoverCall, nullptr, THREAD_CALL_PRIORITY_KERNEL);
@@ -822,27 +837,48 @@ static void hostEnableInterrupt (void)
     if (!gRequeueCalls[i])
       gRequeueCalls[i] = thread_call_allocate_with_priority (hostRequeueCall, reinterpret_cast<thread_call_param_t> (i),
                                                              THREAD_CALL_PRIORITY_KERNEL);
-  if (!gIrqLock || !gTimeoutLock || !gCpuQosLock || !gCpuQosCall || !gTimeoutCall || !gRecoverCall) return;
+  if (!gIrqLock || !gTimeoutLock || !gCpuQosLock || !gCpuQosCall || !gTimeoutCall || !gRecoverCall) return false;
   for (unsigned i = 0; i < kSlots; ++i) {
-    if (!gRequeueCalls[i]) return;
-  }
-  for (unsigned i = 0; i < kDeliveryWorkers; ++i) {
-    if (!gDeliveryCalls[i]) return;
+    if (!gRequeueCalls[i]) return false;
   }
   gAsyncEngine.reset (gSlotPool.count);
-  uint32_t readback = 0;
-  uint64_t router = 0;
-  if (armcpu_spi_attach (kUfsIrq, false, hostInterrupt, nullptr, &readback, &router) != kIOReturnSuccess) return;
-  hostWrite (0x20, kUfsIrqUtrcs);
-  gUfsQueue.enableInterrupts ();
-  if (armcpu_spi_set_enabled (kUfsIrq, true) != kIOReturnSuccess) {
-    gUfsQueue.maskInterrupts ();
-    return;
-  }
+  __atomic_store_n (&gUfsIrqMasked, 1U, __ATOMIC_SEQ_CST);
+  auto enable = [] {
+    uint32_t readback = 0;
+    uint64_t router = 0;
+    if (armcpu_spi_attach (kUfsIrq, false, hostInterrupt, nullptr, &readback, &router) != kIOReturnSuccess) return false;
+    hostWrite (0x20, kUfsIrqUtrcs);
+    if (armcpu_spi_set_enabled (kUfsIrq, true) != kIOReturnSuccess) return false;
+    __atomic_store_n (&gUfsIrqMasked, 0U, __ATOMIC_SEQ_CST);
+    gUfsQueue.enableInterrupts ();
+    return true;
+  };
+  if (!gAsyncEngine.startDelivery (kDeliveryThreads, [owner] { return hostSpawnDelivery (owner); },
+                                   enable, [] { IOSleep (kUfsQueueDelayMs); })) return false;
   gIrqMode = true;
   native_ufs_irq_mode = 1;
-  IOLog ("NativeUfs: interrupt mode enabled (INTID %u, IE %08x, %u data slots + 1 recovery slot, %u delivery workers, cpu qos %u us)\n",
-         kUfsIrq, kUfsIrqEnableMask, gSlotPool.poolCount (), kDeliveryWorkers, kSm8750CpuQosLimitUs);
+  IOLog ("NativeUfs: interrupt mode enabled (INTID %u, IE %08x, %u data slots + 1 recovery slot, %u delivery threads, cpu qos %u us)\n",
+         kUfsIrq, kUfsIrqEnableMask, gSlotPool.poolCount (), kDeliveryThreads, kSm8750CpuQosLimitUs);
+  return true;
+}
+
+static void hostEnableInterrupt (IOService *owner)
+{
+  if (gIrqMode || hostTryInterrupt (owner)) return;
+  // Nothing has been submitted yet. Leave the polled path without partial IRQ resources.
+  for (auto &call : gRequeueCalls) {
+    if (call) thread_call_free (call);
+    call = nullptr;
+  }
+  if (gCpuQosCall) thread_call_free (gCpuQosCall);
+  if (gTimeoutCall) thread_call_free (gTimeoutCall);
+  if (gRecoverCall) thread_call_free (gRecoverCall);
+  gCpuQosCall = gTimeoutCall = gRecoverCall = nullptr;
+  if (gTimeoutLock) IOLockFree (gTimeoutLock);
+  if (gCpuQosLock) IOSimpleLockFree (gCpuQosLock);
+  if (gIrqLock) IOSimpleLockFree (gIrqLock);
+  gTimeoutLock = nullptr;
+  gCpuQosLock = gIrqLock = nullptr;
 }
 
 // The request list on a coherent cacheable page of its own (RootTransportLayout.h): every entry serves a slot, and region A's slots
@@ -1149,9 +1185,7 @@ static bool hostBringUp (const char **why)
       IOLog ("NativeUfs: link snapshot for the error handler: %u of %u local and %u of %u device attributes\n",
              unsigned (__builtin_popcount (gLinkSnapshot.localOk)), ufs_reset::kLocals, unsigned (__builtin_popcount (gLinkSnapshot.peerOk)),
              ufs_reset::kPeers);
-      hostEnableInterrupt ();
-      // Default 150 ms runtime Auto-Hibern8 (AHIT 0xc96, Linux drivers/ufs/core/ufshcd.c).
-      hostAutoHibernateStart ();
+      IOLog ("NativeUfs: WriteBooster: %u of 3 flags set\n", ufs_reset::enableWriteBooster (port));
       return true;
     }
     if (gHost.down) break;
@@ -1945,6 +1979,9 @@ bool NativeUfs::startRoot (IOService *provider)
     rootDiagnosticFailure ("IOService start failed");
     return false;
   }
+  // Probe the partition by polling. Start workers only after all fallible root setup.
+  hostEnableInterrupt (this);
+  hostAutoHibernateStart ();
   __atomic_store_n (&gLayoutReady, true, __ATOMIC_RELEASE);
   IOLog ("NativeUfs: system disk partition %s: LBA %llu..%llu\n", kMacosName, layout.macos.first, layout.macos.last);
   if (gPowerArg) joinPower ();   // UniXNU-piano: native-ufs-suspend=1
@@ -1954,6 +1991,7 @@ bool NativeUfs::startRoot (IOService *provider)
 void NativeUfs::stop (IOService *provider)
 {
   // Reject new submissions and fault tests before masking IRQs or draining async workers.
+  if (gIrqLock) gAsyncEngine.closeSubmissions ();
   if (gHost.lock) {
     IOLockLock (gHost.lock);
     gHost.down = true;
@@ -1972,10 +2010,12 @@ void NativeUfs::stop (IOService *provider)
   if (gTimeoutCall) thread_call_cancel_wait (gTimeoutCall);
   if (gCpuQosCall) thread_call_cancel_wait (gCpuQosCall);
   if (gRecoverCall) thread_call_cancel_wait (gRecoverCall);
-  for (unsigned i = 0; i < kDeliveryWorkers; ++i)
-    if (gDeliveryCalls[i]) thread_call_cancel_wait (gDeliveryCalls[i]);
   for (unsigned i = 0; i < kSlots; ++i)
-    if (gRequeueCalls[i]) thread_call_cancel_wait (gRequeueCalls[i]);
+    if (gRequeueCalls[i] && thread_call_cancel_wait (gRequeueCalls[i]))
+      gAsyncEngine.queueRetry (i, hostStoreAsyncRetry, &gAsyncStoreReqs[i]);
+  // No join here: a callback can itself trigger stop. Workers retain the service and
+  // drain the static queue independently. gHost.down prevents reset or lock reuse.
+  if (gIrqLock) gAsyncEngine.stopDelivery (kDeliveryThreads);
   if (fPowerJoined) {
     PMstop ();
     fPowerJoined = false;

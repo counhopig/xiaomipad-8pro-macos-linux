@@ -14,9 +14,11 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -132,6 +134,31 @@ struct FakePort {
     assert (irqOwner.load (std::memory_order_acquire) != std::this_thread::get_id ());
     ++deliveryScheduled;
     lastDeliveryCount = count;
+    std::lock_guard<std::mutex> hold (sleepMu);
+    for (DeliverySleeper *s : sleepers) {
+      if (!count) break;
+      if (s->registered) { s->registered = false; --count; }
+    }
+    sleepCv.notify_all ();
+  }
+  // assert_wait, thread_wakeup and thread_block: a wake between the first and the last is not lost, one before the first is.
+  struct DeliverySleeper { bool registered = false; };
+  std::vector<DeliverySleeper *> sleepers;
+  std::mutex sleepMu;
+  std::condition_variable sleepCv;
+  static inline thread_local DeliverySleeper *self = nullptr;
+  void prepareDeliveryWait ()
+  {
+    assert (irqOwner.load (std::memory_order_acquire) == std::this_thread::get_id ());
+    std::lock_guard<std::mutex> hold (sleepMu);
+    self->registered = true;
+  }
+  void deliveryWait ()
+  {
+    assert (irqOwner.load (std::memory_order_acquire) != std::this_thread::get_id ());
+    std::this_thread::yield ();
+    std::unique_lock<std::mutex> hold (sleepMu);
+    sleepCv.wait (hold, [] { return !self->registered; });
   }
   void armTimeout (uint64_t deadline)
   {
@@ -425,6 +452,7 @@ static void testDirectWaitWakeAndRecovery ()
     assert (port.directWakes[2].woken && port.directWakes[2].status == kUfsAsyncOk && !port.directWakes[2].live);
     assert (!cbRec.called);
     assert (engine.finishRecovery (false, true) == 0);
+    assert (engine.drainCompletions () == 1);
     assert (engine.isDown () && !engine.isRecovering ());
     assert (cbRec.called && cbRec.status == kUfsAsyncFatal && !cbRec.live);
     CompletionRecord after { 4 };
@@ -566,6 +594,7 @@ static void testTimeoutRecoveryAndRequeue ()
       mmio.db = 0;
       assert (engine.finishRecovery (true, true) == (round < kUfsRequeueMax ? 1U : 0U));
     }
+    assert (engine.drainCompletions () == 1);
     assert (r0.called && r0.status == kUfsAsyncTimeout && !r0.live);
     assert (port.prepared[0] == kUfsRequeueMax && !engine.isDown ());
     CompletionRecord again { 1 };
@@ -706,6 +735,7 @@ static void testDisarmSubmitRace ()
   assert (port.armedDeadline.load () != 0 && port.armedDeadline.load () <= 500);
   assert (engine.checkTimeouts (500) == 0 && engine.isRecovering () && port.recoveriesScheduled == 1);
   assert (engine.finishRecovery (false, false) == 0);
+  assert (engine.drainCompletions () == 2);
   assert (r1.called && r1.status == kUfsAsyncTimeout && r1.live);
   assert (r2.called && r2.status == kUfsAsyncTimeout && r2.live);
 }
@@ -732,6 +762,7 @@ static void testMixedDeadlineNoLaterOverwrite ()
   assert (port.armedDeadline.load () == 200);
   assert (engine.checkTimeouts (200) == 0 && engine.isRecovering ());
   assert (engine.finishRecovery (false, false) == 0);
+  assert (engine.drainCompletions () == 1);
   assert (port.directWakes[1].woken && port.directWakes[1].status == kUfsAsyncTimeout && port.directWakes[1].live);
   assert (r0.called && r0.status == kUfsAsyncTimeout && r0.live);
 }
@@ -760,9 +791,173 @@ static void testTimeoutStressConcurrency ()
     assert (port.armedDeadline.load () == 200);
     assert (engine.checkTimeouts (200) == 0 && engine.isRecovering ());
     assert (engine.finishRecovery (false, true) == 0);
+    assert (engine.drainCompletions () == 3);
     assert (r1.called && r1.status == kUfsAsyncTimeout && !r1.live);
     assert (r0.called && r2.called);
   }
+}
+
+// Model cancel_wait with the producer's return signal. Reentrant stop must
+// finish on the delivery worker while the callback still owns its context.
+static void testBlockedRecoveryAndRetry ()
+{
+  using namespace std::chrono_literals;
+  enum Path { Recovery, Retry, Cancel };
+  for (auto path : { Recovery, Retry, Cancel }) {
+    FakeMmio mmio;
+    FakePort port { mmio };
+    FakePort::DeliverySleeper sleeper;
+    port.sleepers.push_back (&sleeper);
+    UfsSdbQueue<FakeMmio> queue { mmio };
+    UfsAsyncEngine<UfsSdbQueue<FakeMmio>, FakePort> engine (queue, port);
+    engine.reset (32);
+    std::promise<void> entered, release, returned, stopped;
+    auto done = returned.get_future ().share ();
+    std::thread worker;
+    assert (engine.startDelivery (1, [&] {
+      worker = std::thread ([&] { FakePort::self = &sleeper; engine.runDelivery (); });
+      return true;
+    }, [] { return true; }, [] { assert (false); }));
+    std::function<void (int)> callback = [&] (int status) {
+      entered.set_value ();
+      assert (done.wait_for (5s) == std::future_status::ready);
+      assert (std::this_thread::get_id () == worker.get_id ());
+      assert (status == (path == Recovery ? kUfsAsyncFatal : path == Retry ? kUfsAsyncOk : kUfsAsyncIoError));
+      engine.closeSubmissions ();
+      engine.stopDelivery (1);
+      stopped.set_value ();
+      assert (release.get_future ().wait_for (5s) == std::future_status::ready);
+    };
+    auto invoke = [] (void *ctx, int status, uint32_t, bool live) {
+      assert (!live);
+      (*static_cast<std::function<void (int)> *> (ctx)) (status);
+    };
+    std::thread producer ([&] {
+      if (path == Recovery) {
+        assert (engine.submit (0, 0, 1000, invoke, &callback));
+        assert (engine.startRecovery ());
+        assert (engine.finishRecovery (false, true) == 0);
+      } else {
+        assert (engine.armRetry ([] {}));
+        if (path == Cancel) engine.closeSubmissions ();
+        engine.queueRetry (0, invoke, &callback);
+      }
+      returned.set_value ();
+    });
+    assert (entered.get_future ().wait_for (5s) == std::future_status::ready);
+    assert (done.wait_for (2s) == std::future_status::ready);
+    assert (stopped.get_future ().wait_for (5s) == std::future_status::ready);
+    assert (!engine.armRetry ([] { assert (false); }));
+    release.set_value ();
+    producer.join ();
+    worker.join ();
+  }
+}
+
+static void testDeliveryRollbackAndBlockedStop ()
+{
+  using namespace std::chrono_literals;
+  FakeMmio mmio;
+  FakePort port { mmio };
+  UfsSdbQueue<FakeMmio> queue { mmio };
+  UfsAsyncEngine<UfsSdbQueue<FakeMmio>, FakePort> engine (queue, port);
+  FakePort::DeliverySleeper sleepers[4];
+  for (auto &s : sleepers) port.sleepers.push_back (&s);
+  std::vector<std::thread> threads;
+  unsigned capacity = 0;
+  auto spawn = [&] {
+    if (threads.size () == capacity) return false;
+    threads.emplace_back ([&, slot = &sleepers[threads.size ()]] {
+      FakePort::self = slot;
+      engine.runDelivery ();
+    });
+    return true;
+  };
+  // Fail each creation in turn, then fail IRQ activation after all four were started.
+  for (; capacity <= 4; ++capacity) {
+    engine.reset (32);
+    const auto deadline = std::chrono::steady_clock::now () + 5s;
+    bool activated = false;
+    assert (!engine.startDelivery (4, spawn, [&] { activated = true; return false; }, [&] {
+      assert (std::chrono::steady_clock::now () < deadline);
+      std::this_thread::yield ();
+    }));
+    assert (!engine.isDown ());
+    assert (activated == (capacity == 4) && threads.size () == capacity);
+    assert (port.deliveryScheduled == capacity + 1 && port.lastDeliveryCount == 4);
+    for (auto &t : threads) t.join ();
+    threads.clear ();
+    for (auto &s : sleepers) assert (!s.registered);
+  }
+
+  engine.reset (32);
+  assert (engine.startDelivery (1, spawn, [] { return true; }, [] { assert (false); }));
+  struct Gate { std::promise<void> entered, release; } gate;
+  auto blocked = [] (void *ctx, int, uint32_t, bool) {
+    auto &g = *static_cast<Gate *> (ctx);
+    g.entered.set_value ();
+    assert (g.release.get_future ().wait_for (5s) == std::future_status::ready);
+  };
+  std::atomic<bool> drained { false };
+  auto second = [] (void *ctx, int, uint32_t, bool) { *static_cast<std::atomic<bool> *> (ctx) = true; };
+  queue.enableInterrupts ();
+  assert (engine.submit (0, 0, 1000000, blocked, &gate));
+  assert (engine.submit (1, 1, 1000000, second, &drained));
+  mmio.db = 0;
+  mmio.is |= kUfsIrqUtrcs;
+  assert (engine.handleInterrupt () == 2);
+  assert (gate.entered.get_future ().wait_for (5s) == std::future_status::ready);
+  CompletionRecord active { 2 }, held { 3 }, cancelled { 4 };
+  assert (engine.submit (2, 2, 1000000, recordCb, &active));
+  assert (engine.startRecovery ());
+  assert (engine.submit (3, 3, 1000000, recordCb, &held));
+  engine.closeSubmissions ();
+  engine.queueRetry (4, recordCb, &cancelled);
+  engine.stopDelivery (1);
+  assert (!engine.finishRecovery (true, true));
+  assert (!drained && !active.called && !held.called && !cancelled.called);
+  gate.release.set_value ();
+  threads.front ().join ();
+  assert (drained && active.called && active.live && held.called && !held.live);
+  assert (cancelled.called && !cancelled.live && cancelled.status == kUfsAsyncIoError);
+}
+
+// Four delivery threads and an interrupt that queues a completion between a thread's last look and its sleep: every one is delivered.
+static void testDeliveryThreadsMissNoWake ()
+{
+  FakeMmio mmio;
+  FakePort port { mmio };
+  UfsSdbQueue<FakeMmio> queue { mmio };
+  UfsAsyncEngine<UfsSdbQueue<FakeMmio>, FakePort> engine (queue, port);
+  engine.reset (32);
+  queue.enableInterrupts ();
+  std::atomic<unsigned> delivered { 0 };
+  FakePort::DeliverySleeper sleeper[4];
+  for (auto &s : sleeper) port.sleepers.push_back (&s);
+  std::vector<std::thread> threads;
+  for (auto &s : sleeper)
+    threads.emplace_back ([&, slot = &s] {
+      FakePort::self = slot;
+      do { engine.drainCompletions (); } while (engine.waitForCompletions ());
+    });
+  const auto count = [] (void *ctx, int status, uint32_t, bool) {
+    assert (status == kUfsAsyncOk);
+    static_cast<std::atomic<unsigned> *> (ctx)->fetch_add (1);
+  };
+  constexpr unsigned kRounds = 5000;
+  unsigned submitted = 0;
+  for (unsigned round = 0; round < kRounds; ++round) {
+    const unsigned n = 1 + round % 5;
+    for (unsigned s = 0; s < n; ++s) { port.ocs[s] = 0; assert (engine.submit (s, s, 1000000, count, &delivered)); }
+    submitted += n;
+    mmio.db.fetch_and (~((1U << n) - 1U));
+    mmio.is |= kUfsIrqUtrcs;
+    assert (engine.handleInterrupt () == n);
+    const auto limit = std::chrono::steady_clock::now () + std::chrono::seconds (10);
+    while (delivered != submitted) { assert (std::chrono::steady_clock::now () < limit); std::this_thread::yield (); }
+  }
+  engine.stopDelivery (4);
+  for (auto &t : threads) t.join ();
 }
 
 static void testCpuQosLifecycle ()
@@ -883,6 +1078,7 @@ static void testCpuQosEndDuringQuiesce ()
 
 int main ()
 {
+  testBlockedRecoveryAndRetry ();
   testCpuQosEndDuringResume ();
   testCpuQosEndDuringQuiesce ();
   testTransportLayoutPrdCapacity ();
@@ -897,6 +1093,8 @@ int main ()
   testMixedDeadlineNoLaterOverwrite ();
   testTimeoutStressConcurrency ();
   testRetryVerdict ();
+  testDeliveryRollbackAndBlockedStop ();
+  testDeliveryThreadsMissNoWake ();
   // Timeout reap-before-recover: completed doorbells are reaped once without resetting the controller.
   {
     // 1) Single completed doorbell past deadline, plus delayed IRQ must deliver exactly once.
@@ -938,6 +1136,7 @@ int main ()
     assert (doneRec.called && doneRec.status == kUfsAsyncOk);
     assert (!expRec.called);
     assert (engine.finishRecovery (false, true) == 0);
+    assert (engine.drainCompletions () == 1);
     assert (expRec.called && expRec.status == kUfsAsyncTimeout);
   }
   {

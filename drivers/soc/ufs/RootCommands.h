@@ -806,9 +806,10 @@ static bool hostStoreAsyncReissue (UfsAsyncStoreReq *req)
 }
 
 // A BUSY's queue delay has passed (hostRequeueLater).
-static void hostStoreAsyncRetry (UfsAsyncStoreReq *req)
+static void hostStoreAsyncRetry (void *ctx, int status, uint32_t, bool)
 {
-  if (!hostStoreAsyncReissue (req)) hostStoreAsyncFinish (req, kIOReturnIOError, false);
+  auto *req = static_cast<UfsAsyncStoreReq *> (ctx);
+  if (status != kUfsAsyncOk || hostAsyncDown () || !hostStoreAsyncReissue (req)) hostStoreAsyncFinish (req, kIOReturnIOError, false);
 }
 
 static void hostStoreAsyncComplete (void *rawCtx, int asyncStatus, uint32_t ocsVal, bool isLive)
@@ -825,7 +826,9 @@ static void hostStoreAsyncComplete (void *rawCtx, int asyncStatus, uint32_t ocsV
     // Not in the delivery thread: a BUSY waits for its queue delay on the slot's own thread call.
     switch (ufsRetryVerdict (status == kIOReturnNotReady && (scsi == 0x08 || scsi == 0x28), status == kIOReturnIOError, live,
                              req->errors, hostMicros (mach_absolute_time () - req->storeT0))) {
-      case UfsRetry::Busy: hostRequeueLater (req->slot.index); return;
+      case UfsRetry::Busy:
+        if (hostRequeueLater (req->slot.index)) return;
+        break;
       case UfsRetry::Again:
         ++req->errors;
         if (hostStoreAsyncReissue (req)) return;

@@ -114,7 +114,7 @@ bool hostAsyncDown () { return gAsyncDown; }
 bool hostAsyncRecovering () { return gRecovering; }
 bool hostRecoverOwner () { return gRecoverOwner; }
 bool hostRecoverFault (const char *) { return false; }
-void hostRequeueLater (unsigned) {}
+bool hostRequeueLater (unsigned) { return true; }
 void hostCpuQosBegin () {}
 void hostCpuQosEnd () {}
 void hostAccountStoreOp (bool, uint64_t) {}
@@ -299,6 +299,15 @@ void testPhysPagesBatchCoherentPath ()
   }
   assert (st.done == 3 && st.ok == 3 && gSlotPool.isIdle ());
   assert (hostRecoverySlot ().index == 3);
+  // The delayed retry may have been cancelled or already queued when admission closed.
+  for (int result : { kUfsAsyncIoError, kUfsAsyncOk }) {
+    assert (hostStoreSubmitAsync (true, true, 100, 1, buf, cb, &st) == kIOReturnSuccess);
+    gAsyncDown = true;
+    hostStoreAsyncRetry (gSubmitted.back ().ctx, result, kUfsOcsInvalid, false);
+    assert (gSlotPool.isIdle ());
+    gAsyncDown = false;
+  }
+  assert (st.done == 5 && st.ok == 3 && gSubmitted.size () == 3);
 
   hostSlotGeometryRegionA (1);
   assert (ufsSlot (0).utrd == gHost.virt);
@@ -308,7 +317,6 @@ void testPhysPagesBatchCoherentPath ()
   (void) &hostScsi;
   (void) &hostQueryRead;
   (void) &hostSyncCache;
-  (void) &hostStoreAsyncRetry;
   (void) &hostUnmap4k;
   (void) &hostScsiReadShort;
   (void) &hostRead4k;
