@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>org.piano.stylus</string>
+  <key>CFBundleName</key><string>Piano Stylus</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleExecutable</key><string>piano-stylus</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSUIElement</key><true/>
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>Connect to a Xiaomi Focus Pen to receive pressure and button input.</string>
+</dict></plist>

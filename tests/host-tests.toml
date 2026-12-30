@@ -2584,3 +2584,13 @@ run = "python3 drivers/soc/usb/host/tests/hid_priority.py"
 name = "kc-hook-types"
 paths = ["tools/build", "tools/build-support/kc/", "tests/build/test_hook_types.py"]
 run = "python3 tests/build/test_hook_types.py"
+
+[[test]]
+name = "piano-stylus-session"
+paths = ["userland/stylus/", "drivers/board/piano/touch/"]
+run = '''
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+  -Idrivers/board/piano/touch -Idrivers/common/include -Idrivers/common/irq -Iuserland/stylus \
+  userland/stylus/tests/session_host.cpp -o "$OUT/stylus_session"
+"$OUT/stylus_session"
+'''
