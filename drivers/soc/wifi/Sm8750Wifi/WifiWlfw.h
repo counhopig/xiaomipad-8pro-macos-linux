@@ -136,8 +136,8 @@ inline unsigned shadowList(uint32_t *out, unsigned capacity, const ShadowRing *r
       out[n++] = rings[i].base + rings[i].stride * r + (rings[i].destination ? kShadowHpToTp : 0);
   return n;
 }
-// The rings level 6 plans to create, as the chip's register map has them (WifiHw.h). Level 5 sends this list only with
-// sm8750-wifi-shadow=1: until level 6 creates the rings, a shadow register stands for nothing.
+// Firmware slot order from yzddmr6/onepluspad-2pro-macos#1114 (32acea606c3b629ed8d7d60beed6e9362aebc303).
+// The 29 UMAC pointers leave room for exactly the seven host CE pointers plus four spare slots.
 constexpr ShadowRing kShadowRingsPlanned[] = {
   {kUnitReo + kReo1RingHp, kReo2RingHp - kReo1RingHp, 8, true},    // the receive reorder's destination rings
   {kUnitReo + kReoSw0RingHp, 0, 1, true},                          // its exception ring
@@ -150,11 +150,16 @@ constexpr ShadowRing kShadowRingsPlanned[] = {
   {kUnitWbm + kWbmIdleLinkHp, 0, 1, false},
   {kUnitWbm + kWbmSwReleaseHp, 0, 1, false},
   {kUnitWbm + kWbm0ReleaseHp, kWbm1ReleaseHp - kWbm0ReleaseHp, 8, true},
-  {kUnitCe0Src + kCeDstRingHp, kUnitCe1Src - kUnitCe0Src, kCePipeCount, false},
-  {kUnitCe0Dst + kCeDstRingHp, kUnitCe1Dst - kUnitCe0Dst, kCePipeCount, false},
-  {kUnitCe0Dst + kCeDstStatusRingHp, kUnitCe1Dst - kUnitCe0Dst, kCePipeCount, true},
+  {kUnitCe0Src + 0 * kCeUnitStride + kCeDstRingHp, 0, 1, false},       // CE0 SRC (pipe 0, control out)
+  {kUnitCe0Dst + 1 * kCeUnitStride + kCeDstRingHp, 0, 1, false},       // CE1 DST (pipe 1, HTT in)
+  {kUnitCe0Dst + 1 * kCeUnitStride + kCeDstStatusRingHp, 0, 1, true},  // CE1 DST status
+  {kUnitCe0Dst + 2 * kCeUnitStride + kCeDstRingHp, 0, 1, false},       // CE2 DST (pipe 2, WMI/HTC in)
+  {kUnitCe0Dst + 2 * kCeUnitStride + kCeDstStatusRingHp, 0, 1, true},  // CE2 DST status
+  {kUnitCe0Src + 3 * kCeUnitStride + kCeDstRingHp, 0, 1, false},       // CE3 SRC (pipe 3, WMI out)
+  {kUnitCe0Src + 4 * kCeUnitStride + kCeDstRingHp, 0, 1, false},       // CE4 SRC (pipe 4, HTT out)
 };
 constexpr unsigned kShadowRingsPlannedCount = sizeof kShadowRingsPlanned / sizeof kShadowRingsPlanned[0];
+constexpr uint32_t kShadowPlannedCount = 36;
 
 // ------------------------------------------------------------------------------------------------------------- the client
 struct WlfwMemRegion {
@@ -774,7 +779,15 @@ inline int wlfwReceive(WlfwClient &c, const uint8_t *data, uint32_t length)
     wlfwEnter(c, kWlfwStepCfg);
     return c.step;
   case kWlfwStepCfg:
-    if (!resultOk(c, m)) return fail(c, kWlfwErrResult), c.step;
+    if (!resultOk(c, m)) {
+      // QMI rejects the whole request. Retry once without the optional shadow list (TLV 0x17).
+      if (c.step == kWlfwStepStopped) return c.step;
+      if (c.result != 1 || !c.shadowCount) return fail(c, kWlfwErrResult), c.step;
+      c.shadow = 0;
+      for (auto &offset : c.shadowRegisters) offset = 0;
+      wlfwEnter(c, kWlfwStepCfg);  // recomputes shadowCount before sending
+      return c.step;
+    }
     wlfwEnter(c, kWlfwStepMode);
     return c.step;
   case kWlfwStepMode:

@@ -44,7 +44,7 @@
 // step, default 10000), sm8750-wifi-iova=1 (give the endpoint's stream a translating context bank whose 32-bit window maps the DMA
 // window, instead of the bypass bank of level 3: the only way to hand this chip a 32-bit address, since piano's XNU memory is all
 // above 4 GiB), sm8750-wifi-mode=1 (level 5 also sends the firmware's options, the host's copy-engine configuration and the mode,
-// which is level 6's doorway), sm8750-wifi-shadow=1 (the shadow register list in that configuration),
+// which is level 6's doorway), sm8750-wifi-shadow=1 (redirect CE and DP doorbells through the firmware shadow list),
 // sm8750-wifi-wmitimeout=MS (the deadline of each level 6 step, default 10000), sm8750-wifi-scanwait=MS (how long the scan itself
 // may take, default 12000), sm8750-wifi-l6pre=N (the radio's set-up between the firmware's ready event and level 6's virtual
 // device, default 0x3f = 63: bit 0 the hardware mode, 1 the radio's six parameters, 2 the channel list of its regulatory event,
@@ -3040,6 +3040,7 @@ void level8Program(const char *where)
 {
   const uint32_t before = gArena.used;
   gDpPlanned = dpPlan(gDp, gArena, &gHtt);
+  if (gDpPlanned && gClient.shadowCount) dpBindShadow(gDp, gClient.shadowRegisters, gClient.shadowCount);
   gSyncNotes = 1;
   note("level 8: the data path's rings %s %s (%u bytes of the window; %u of %u used); programming blocks 0-%u, each line "
        "printed at once and %u ms before the block's first access",
@@ -3063,10 +3064,18 @@ void level8Program(const char *where)
   gSyncNotes = 0;
 }
 
-// One step of a machine that moves over the copy engine alone.
-void linkSleep(uint32_t seen)
+// ER0 still carries state and crash events after the CE handoff. One bounded snapshot per turn.
+bool missionDead()
 {
-  workSleep(seen, kStepMs, [] { return cePending(gCe); });
+  if (gChipDead) return true;
+  bool fatal = false;
+  pump(fatal);
+  return fatal;
+}
+
+void linkSleep(uint32_t seen, bool withMhi = false)
+{
+  workSleep(seen, kStepMs, [withMhi] { return cePending(gCe) || (withMhi && mhiEventPending(gContexts)); });
 }
 
 // The teardown: the scan stopped and the virtual device deleted, waited for (bounded), then the rings disabled.
@@ -3179,6 +3188,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   // boot 10c's placement (the tablet reset right after the firmware's mode, nothing of it printed).
   gDpPlanned = false;
   if (gArgs.level >= 8 && gHttPlanned && (gArgs.l8 & kL8Rings) && (gArgs.l8 & kL8AtLevel6)) level8Program("at level 6's start");
+  if (gClient.shadowCount) ceBindShadow(gCe, gClient.shadowRegisters, gClient.shadowCount);
   ceProgram(gCe, gChipIo, gMsiAddress);
   unsigned posted = 0;
   for (unsigned i = 0; i < kCeHostPipeCount; ++i) posted += cePostRx(gCe, gChipIo, i);
@@ -3243,16 +3253,15 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
     // Level 8's rings programmed at level 6's start (bit 5): released buffers are given back from here on; frames are counted
     // and dropped (nothing is associated yet).
     if (gDpPlanned && gDp.programmed) dpPoll(gDp, gChipIo, [](uint32_t, const uint8_t *, uint32_t, uint32_t) {});
-    if (mhiHealth(gMhiIo, gBoot.bhi).dead()) {   // MHI still carries the firmware's health while the copy engine runs
+    if (missionDead()) {   // MHI still carries the firmware's health while the copy engine runs
       note("level 6: the chip reported a system error or its crash dump environment during %s", linkStepName(step));
-      gChipDead = true;
       break;
     }
     if (nowMs() > overall || levelLate()) {
       note("level 6: the ladder as a whole ran out of time during %s", linkStepName(step));
       break;
     }
-    if (step != kLinkDone && step != kLinkStopped) linkSleep(seen);
+    if (step != kLinkDone && step != kLinkStopped) linkSleep(seen, true);
   }
   if (gDpPlanned && gDp.programmed)
     note("level 8 during level 6: received %u entries, released %u (%u posted again, %u not ours), exceptions %u; the "
@@ -3398,8 +3407,8 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
        gLink.commands, gLink.events, gLink.extEvents, gLink.mgmtFrames, gLink.scan.badFrames, gLink.scan.ignored,
        gLink.unexpected, gLink.badMessages, gLink.creditWaits, gCe.sent, gCe.bytesOut, gCe.received, gCe.bytesIn,
        gCe.completions, gCe.refused, gCe.dropped);
-  const bool handOff = gLink.step == kLinkHandOff;
-  const bool done = gLink.step == kLinkDone || handOff;
+  const bool handOff = !gChipDead && gLink.step == kLinkHandOff;
+  const bool done = !gChipDead && (gLink.step == kLinkDone || handOff);
   note("level 6: %s after %llu ms (step %d: %s%s%s)", done ? "the scan is done" : "stopped",
        (unsigned long long)(nowMs() - started), done ? gLink.step : gLink.failedStep,
        linkStepName(done ? gLink.step : gLink.failedStep), done ? "" : ", ", done ? "" : linkErrorName(gLink.error));
@@ -5496,7 +5505,7 @@ __attribute__((noinline)) void awdlShutdownBounded(IOService *owner, uint32_t ma
     const uint64_t deadline = nowMs() + maxMs;
     gAwdlBridge->beginShutdown(nowMs(), stepTimeoutMs);
     while (gAwdlBridge->state != AwdlState::Off && nowMs() < deadline) {
-      if (gLink.step == kLinkStopped || mhiHealth(gMhiIo, gBoot.bhi).dead()) break;
+      if (gLink.step == kLinkStopped || missionDead()) break;
       const uint32_t seen = gWork.now();
       const uint64_t now = nowMs();
       linkRun(gLink, now);
@@ -5506,7 +5515,7 @@ __attribute__((noinline)) void awdlShutdownBounded(IOService *owner, uint32_t ma
       }
       awdlTurn(owner, now);
       if (gAwdlBridge->state == AwdlState::Off) break;
-      linkSleep(seen);
+      linkSleep(seen, true);
     }
   }
   gAwdlBridge->setRadioReady(false, 0, 0);
@@ -6790,7 +6799,7 @@ void turnSleep(uint32_t seen, uint64_t mark, uint64_t until = 0)
   const uint64_t dues[] = {until, gL8.disconnectGraceUntil};
   for (const uint64_t due : dues)
     if (due > now && due - now < ms) ms = uint32_t(due - now);
-  workSleep(seen, ms, [] { return cePending(gCe) || (gL8.on && dpTrafficPending(gDp)); });
+  workSleep(seen, ms, [] { return cePending(gCe) || (gL8.on && dpTrafficPending(gDp)) || mhiEventPending(gContexts); });
 }
 
 // One turn of level 8 on the ladder's thread.
@@ -7471,10 +7480,7 @@ __attribute__((noinline)) const char *rejoinWait(IOService *owner, uint32_t wait
     countryTurn(owner, now, false);
     liveScanTurn(owner, now, false);   // (between joins: an ask ends at once)
     if (gArgs.level >= 8) level8Turn(now);
-    if (mhiHealth(gMhiIo, gBoot.bhi).dead()) {
-      gChipDead = true;
-      return "the chip died";
-    }
+    if (missionDead()) return "the chip died";
     turnSleep(seen, mark, until);
   }
   return nullptr;
@@ -7495,7 +7501,8 @@ int stopScan(uint32_t id)
     rc = n ? linkSendWmi(gLink, command, n) : -1;
     if (rc) break;
     linkRun(gLink, nowMs());
-    linkSleep(seen);
+    if (missionDead()) break;
+    linkSleep(seen, true);
   } while (nowMs() < until);
   return rc;
 }
@@ -7721,7 +7728,7 @@ int level7(IOService *owner)
     if (gArgs.level >= 8) level8Turn(now);
     if ((request.nativeOwner && gArgs.apple80211) || gLive.bgRide) bgScanTurn(owner, now, true, false, true);
     liveScanTurn(owner, now, true);
-    if (gLink.step == kLinkStopped || mhiHealth(gMhiIo, gBoot.bhi).dead()) { why = "the idle firmware stopped"; break; }
+    if (gLink.step == kLinkStopped || missionDead()) { why = "the idle firmware stopped"; break; }
     turnSleep(seen, mark);
   }
   if (stoppedOnRequest || why) break;
@@ -7897,11 +7904,10 @@ int level7(IOService *owner)
         break;
       }
     }
-    if (mhiHealth(gMhiIo, gBoot.bhi).dead()) {
+    if (missionDead()) {
       note("level 7: the chip reported a system error or its crash dump environment during %s (the last command went out at "
            "step %u)",
            staStepName(gSta.step), gSta.lastCommandStep);
-      gChipDead = true;
       why = "the chip died";
       break;
     }

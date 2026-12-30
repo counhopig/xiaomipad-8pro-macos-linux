@@ -586,8 +586,11 @@ inline bool mhiEventPending(const MhiContexts &c)
 {
   using namespace mhidetail;
   if (!c.va) return false;
-  for (unsigned r = 0; r < kMhiEventRings; ++r)
-    if (load64(mhiEventCtx(c, r) + 28) != c.acked[r]) return true;
+  for (unsigned r = 0; r < kMhiEventRings; ++r) {
+    // Only a producer pointer the bounded IPCR walk can consume should prevent sleep.
+    const uint64_t rp = load64(mhiEventCtx(c, r) + 28), offset = rp - c.eventBus[r];
+    if (rp != c.acked[r] && offset < c.eventBytes[r] && !(offset % kMhiElement)) return true;
+  }
   return false;
 }
 

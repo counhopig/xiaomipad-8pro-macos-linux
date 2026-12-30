@@ -370,6 +370,8 @@ struct Firmware {
   std::vector<uint32_t> shadow;
   unsigned pipes = 0, services = 0;
   uint32_t mode = 0xffffffffu;
+  bool refuseShadow = false, refuseCfg = false;
+  unsigned cfgRequests = 0, shadowRequests = 0;
   bool iniSeen = false, cfgSeen = false, ready = false, memReadySent = false;
   bool refuseBoard = false, refuseHostCap = false, answerPhyCap = true, refuseQdss = false, ignoreQdss = false;
   uint32_t lastFileId = 0;
@@ -754,6 +756,12 @@ struct Firmware {
         for (unsigned i = 0; i < count; ++i) shadow.push_back(uint32_t(qmiTake(shadowReader, 4)));
         CHECK(!shadowReader.bad && shadowReader.used == shadowReader.size);
       }
+      ++cfgRequests;
+      if (!shadowReader.bad) ++shadowRequests;
+      if (refuseCfg || (refuseShadow && !shadow.empty())) {
+        respond(m.transaction, m.message, 1, 0x10);
+        return;
+      }
       cfgSeen = true;
       respond(m.transaction, m.message, kQmiResultSuccess, 0);
       return;
@@ -1072,6 +1080,29 @@ static void testTransport()
   });
   CHECK(states == 1 && ees == 1 && h.transport.lastState == kStateM0 && h.transport.lastEe == kEeAmss);
   CHECK(h.transport.dropped == 1);
+  // ER0 holds 32 entries with one reserved. Wrap repeatedly and return each snapshot exactly once.
+  for (unsigned burst : {31u, 30u, 31u, 1u}) {
+    for (unsigned i = 0; i < burst; ++i)
+      h.side->event(0, 0, (i % 2 ? kStateM1 : kStateM0) << 24, kEvTypeStateChange << 16);
+    CHECK(mhiEventPending(h.contexts));
+    unsigned received = 0;
+    auto receive = [&](uint32_t kind, uint32_t, uint32_t code, uint32_t, uint8_t *) {
+      CHECK(kind == kIpcrState && code == (received % 2 ? kStateM1 : kStateM0));
+      ++received;
+    };
+    CHECK(ipcrPoll(h.transport, h.contexts, h.device.io(), receive) == burst);
+    CHECK(received == burst && !mhiEventPending(h.contexts));
+    CHECK(ipcrPoll(h.transport, h.contexts, h.device.io(), receive) == 0);
+    const uint64_t rp = get64(mhiEventCtx(h.contexts, 0) + 28);
+    CHECK(h.contexts.acked[0] == rp && h.transport.dropped == 1);
+    CHECK(h.device.reg64(h.device.erdb) == rp - kMhiElement +
+          (rp == h.contexts.eventBus[0] ? h.contexts.eventBytes[0] : 0));
+  }
+  // A malformed pointer cannot be consumed and must not keep the worker awake.
+  uint8_t *rp0 = mhiEventCtx(h.contexts, 0) + 28;
+  put64(rp0, h.contexts.acked[0] + 1);
+  CHECK(!mhiEventPending(h.contexts));
+  put64(rp0, h.contexts.acked[0]);
   // All four outbound buffers in flight: the fifth claim is refused, not queued.
   for (unsigned i = 0; i < kIpcrOutBuffers; ++i) {
     const int slot = ipcrClaimTx(h.transport);
@@ -1395,7 +1426,7 @@ static void testClient()
   // The configuration and the mode.
   CHECK(h.firmware.iniSeen && h.firmware.cfgSeen && h.firmware.ready);
   CHECK(h.firmware.pipes == kCePipeCount && h.firmware.services == kCeServiceCount);
-  CHECK(h.firmware.shadow.size() == h.client.shadowCount && h.client.shadowCount == kShadowRegisters);
+  CHECK(h.firmware.shadow.size() == h.client.shadowCount && h.client.shadowCount == kShadowPlannedCount);
   CHECK(h.firmware.mode == kFirmwareModeNormal);
   CHECK(h.client.unexpected == 0 && h.sendRefusals == 0);
   CHECK(h.client.requests == h.client.responses);
@@ -1551,8 +1582,35 @@ static void testFlowControl()
   }
 }
 
+static void testShadowRefusal(bool persistent)
+{
+  Host h;
+  h.bring();
+  h.firmware.refuseShadow = true;
+  h.firmware.refuseCfg = persistent;
+  CHECK(wlfwStart(h.client, ioOf(h), 1, 1));
+  const int step = h.run();
+  if (persistent) {
+    CHECK(step == kWlfwStepStopped && h.client.failedStep == kWlfwStepCfg);
+    CHECK(h.client.error == kWlfwErrResult && h.client.resultError == 0x10 && !h.client.waiting);
+    CHECK(!h.firmware.ready && h.firmware.cfgRequests == 2);
+  } else {
+    CHECK(step == kWlfwStepDone && h.firmware.ready && h.firmware.cfgRequests == 2);
+  }
+  CHECK(h.firmware.shadowRequests == 1 && h.firmware.shadow.empty());
+  CHECK(!h.client.shadow && !h.client.shadowCount);
+  for (auto offset : h.client.shadowRegisters) CHECK(!offset);
+}
+
 static void testClientGate()
 {
+  {
+    Host legacy;
+    legacy.bring();
+    CHECK(wlfwStart(legacy.client, ioOf(legacy), 1, 0));
+    CHECK(legacy.run() == kWlfwStepDone && legacy.firmware.cfgSeen);
+    CHECK(!legacy.client.shadowCount && legacy.firmware.shadow.empty());
+  }
   // Without sm8750-wifi-mode the client stops at the ready indication: nothing of the data path is configured.
   Host h;
   h.bring();
@@ -1683,19 +1741,42 @@ static void testShadowList()
 {
   uint32_t list[kShadowRegisters] = {};
   const unsigned n = shadowList(list, kShadowRegisters, kShadowRingsPlanned, kShadowRingsPlannedCount);
-  CHECK(n == kShadowRegisters);                       // the chip has 40 of them: the list fills up
+  CHECK(n == kShadowPlannedCount);                     // 29 non-CE + 7 host CE = 36 <= 40 (no truncation)
+  CHECK(n <= kShadowRegisters);
   CHECK(list[0] == kUnitReo + kReo1RingHp + kShadowHpToTp);        // a destination ring shadows its tail pointer
   CHECK(list[1] == kUnitReo + kReo2RingHp + kShadowHpToTp);
   CHECK(list[7] == kUnitReo + kReo1RingHp + 7 * (kReo2RingHp - kReo1RingHp) + kShadowHpToTp);
   CHECK(list[8] == kUnitReo + kReoSw0RingHp + kShadowHpToTp);
   CHECK(list[9] == kUnitReo + kSw2ReoHp);                          // a source ring shadows its head pointer
+  // Every host-owned CE ring (pipes 0..4) and every DP ring must appear in the list, all with shadow offsets < 0xfe0.
+  auto contains = [&](uint32_t target) {
+    for (unsigned i = 0; i < n; ++i)
+      if (list[i] == target) return true;
+    return false;
+  };
+  CHECK(contains(kUnitCe0Src + 0 * kCeUnitStride + kCeR2Hp));
+  CHECK(contains(kUnitCe0Dst + 1 * kCeUnitStride + kCeR2Hp));
+  CHECK(contains(kUnitCe0Dst + 1 * kCeUnitStride + kCeStatusR2Hp + kShadowHpToTp));
+  CHECK(contains(kUnitCe0Dst + 2 * kCeUnitStride + kCeR2Hp));
+  CHECK(contains(kUnitCe0Dst + 2 * kCeUnitStride + kCeStatusR2Hp + kShadowHpToTp));
+  CHECK(contains(kUnitCe0Src + 3 * kCeUnitStride + kCeR2Hp));
+  CHECK(contains(kUnitCe0Src + 4 * kCeUnitStride + kCeR2Hp));
+  CHECK(contains(kDpTcl1R2));
+  CHECK(contains(kDpWbm2Sw0R2 + kShadowHpToTp));
+  CHECK(contains(kDpReo2Sw1R2 + kShadowHpToTp));
+  CHECK(contains(kDpReo2Sw0R2 + kShadowHpToTp));
+  CHECK(contains(kDpWbm2Sw0R2 + 3 * kDpWbm2SwR2Stride + kShadowHpToTp));
+  CHECK(contains(kDpIdleLinkR2));
+  CHECK(contains(kDpSw2Wbm0R2));
+  CHECK(kShadowBase + 4u * (n - 1u) < 0xfe0u);
   // A smaller capacity stops the list where it runs out, and a ring list of none gives none.
   uint32_t few[4] = {};
   CHECK(shadowList(few, 4, kShadowRingsPlanned, kShadowRingsPlannedCount) == 4);
   CHECK(shadowList(list, kShadowRegisters, kShadowRingsPlanned, 0) == 0);
-  // Never more than the chip's own count, whatever the capacity says.
+  // Never more than the chip's own 40-register cap, whatever the capacity or input count says.
+  const ShadowRing overflow[] = {{kUnitReo + kReo1RingHp, 4, kShadowMax, false}};
   uint32_t many[kShadowMax] = {};
-  CHECK(shadowList(many, kShadowMax, kShadowRingsPlanned, kShadowRingsPlannedCount) == kShadowRegisters);
+  CHECK(shadowList(many, kShadowMax, overflow, 1) == kShadowRegisters);
 }
 
 // ===================================================================================== the 32-bit window for stream 0x1401
@@ -2139,6 +2220,8 @@ int main()
   testRddm();
   testRouter();
   testClient();
+  testShadowRefusal(false);
+  testShadowRefusal(true);
   testClientGate();
   testClientFaults();
   testFlowControl();
