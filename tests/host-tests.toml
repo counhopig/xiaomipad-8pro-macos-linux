@@ -1875,11 +1875,11 @@ c++ -std=c++17 -O1 -Wall -Wextra \
 
 [[test]]
 name = "ufs-async-queue"
-paths = ["drivers/soc/ufs/", "tools/build-support/drivers.py"]
+paths = ["drivers/soc/ufs/", "drivers/common/include/Sm8750CpuQos.h", "tools/build-support/drivers.py"]
 run = '''
 ! grep -q 'NATIVE_UFS_POLL_ONLY=1' tools/build-support/drivers.py || exit 1
 c++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -Idrivers/soc/ufs drivers/soc/ufs/tests/async_queue.cpp -o "$OUT/t"
+  -Idrivers/soc/ufs -Idrivers/common/include drivers/soc/ufs/tests/async_queue.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 

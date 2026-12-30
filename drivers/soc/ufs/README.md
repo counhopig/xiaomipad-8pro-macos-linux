@@ -25,7 +25,7 @@ SM8750 host controller and bounded macOS store for piano. Firmware consumers use
 ## Key Files
 
 - `NativeUfs.cpp`, `Piano.h` — main kext and board configuration.
-- `HostLifecycle.h`, `UfsReset.h`, `UfsSleepClocks.h`, `UfsAsyncQueue.h`, `UfsCpuQos.h` — lifecycle, power, and queue control.
+- `HostLifecycle.h`, `UfsReset.h`, `UfsSleepClocks.h`, `UfsAsyncQueue.h`, `Sm8750CpuQos.h` — lifecycle, power, and queue control.
 - `SmmuTakeover.h`, `RootLayout.h`, `RootTransportLayout.h`, `RootCommands.h`, `RootQueue.h`, `RootPower.h`, `RootUnmap.h`, `RootDiagnostics.h`, `TransferPoll.h` — root-store transport and SMMU handover.
 
 ## Host Tests

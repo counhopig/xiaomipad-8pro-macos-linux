@@ -281,6 +281,7 @@ void testDefaultEncodingAndStartup ()
   assert ((gHc.is & kUfsHibern8Status) == 0);
   assert (gEngine.isAutoHibern8 ());
   assert (gHc.ie == (kUfsIrqEnableMask | kUfsIrqHibern8));
+  assert (gRecoverFaultCalls == 0);
 
   // Missing CAP.AUTOH8 leaves AHIT=0 and UHES/UHXS unmonitored.
   resetFixture ();
