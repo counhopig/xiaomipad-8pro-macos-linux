@@ -6,6 +6,7 @@
 #define PIANO_BUTTONS_BUTTONS_H
 #include <stdint.h>
 #include "HidReports.h"
+#include "PowerKey.h"
 #include "Sm8750Irq.h"
 #include <PianoInputBoard.h>
 
@@ -64,6 +65,79 @@ struct Debounce {
   }
   // A key reads down, is held down, or a change is being debounced: sample every kPollMs.
   bool busy() const { return candidate || stable || armed != kKeysAll; }
+};
+
+// Adapted from yzddmr6/onepluspad-2pro-macos 99d2b9a1c38a434be5ad628b9edae93be050b299.
+// Piano's RESIN key is volume down (boards/piano/board.toml [input]), unlike Erhai.
+constexpr uint8_t kScreenshotKeys = kKeyPower | kKeyVolumeDown;
+constexpr uint32_t kComboMs = 150;  // Android KeyCombinationManager COMBINE_KEY_DELAY_MILLIS
+
+struct ComboStep {
+  uint8_t keys;
+  bool consumePower, screenshot;
+};
+
+class KeyCombo {
+ public:
+  // PowerKey keeps its original press time. Only a leading volume-down needs
+  // buffering: flush a tap on release or a hold when the pairing window closes.
+  ComboStep update(uint8_t down, bool enabled, bool valid, uint64_t ms)
+  {
+    ComboStep out{down, false, false};
+    const bool pair = down == kScreenshotKeys;
+    switch (state_) {
+    case State::idle:
+      if (!down) break;
+      since_ = ms;
+      if (!enabled || (down & kKeyVolumeUp)) state_ = State::pass;
+      else state_ = pair ? State::pair : down == kKeyPower ? State::power : State::volume;
+      break;
+    case State::volume:
+    case State::power:
+      if (enabled && pair && ms - since_ <= kComboMs) {
+        if (state_ == State::volume) since_ = ms;
+        state_ = State::pair;
+      } else if (!enabled || ms - since_ >= kComboMs || down != (state_ == State::power ? kKeyPower : kKeyVolumeDown)) {
+        if (valid && state_ == State::volume && !(down & kKeyVolumeDown)) pendingVolume_ = true;
+        state_ = State::pass;
+      }
+      break;
+    case State::pair:
+      if (!enabled || (down & kKeyVolumeUp)) state_ = State::pass;
+      else if (ms - since_ >= kLongPressMs) state_ = State::longPower;
+      else if (!pair) {
+        state_ = State::consumed;
+        // Debounce releases keys on a prolonged read fault. Do not turn
+        // that synthetic release into either a screenshot or a sleep request.
+        out.consumePower = true;
+        out.screenshot = valid;
+      }
+      break;
+    case State::longPower:
+    case State::consumed:
+    case State::pass:
+      break;
+    }
+    if (state_ == State::volume || state_ == State::pair || state_ == State::longPower) out.keys &= ~kKeyVolumeDown;
+    if (state_ == State::consumed) out.keys &= ~kScreenshotKeys;
+    if (!down) state_ = State::idle;
+    return out;
+  }
+
+  // A short tap has no held key to retry on the next sample. Keep the
+  // press until HID accepts it, then let normal report handling release it.
+  template <class Send>
+  bool flushVolume(uint8_t report, Send send)
+  {
+    if (pendingVolume_) pendingVolume_ = !send(uint8_t(report | kKeyVolumeDown));
+    return !pendingVolume_;
+  }
+
+ private:
+  bool pendingVolume_ = false;
+  enum class State : uint8_t { idle, volume, power, pair, longPower, consumed, pass };
+  State state_ = State::idle;
+  uint64_t since_ = 0;
 };
 
 // After a sample: how long to wait for the next one, unless an interrupt ends it. again: a report is still to be delivered.

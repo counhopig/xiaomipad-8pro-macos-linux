@@ -29,6 +29,7 @@
 #include "Buttons.h"
 #include "HidReports.h"
 #include "PowerKey.h"
+#include "Sm8750DisplayFollow.h"
 #include "Sm8750PmicIrq.h"
 #include <Sm8750PowerContract.h>
 
@@ -203,7 +204,10 @@ class PianoButtons : public IOService {
   uint32_t fReadErrors = 0, fEdges = 0, fReports = 0, fSendErrors = 0;
   // the power key with Sm8750Policy (PowerKey.h)
   PowerKey fPower;
-  IOService *fPolicy = nullptr;   // Sm8750Policy, looked up at each power key press until found, then kept
+  KeyCombo fCombo;
+  sm8750display::Follow fDisplay;
+  uint32_t fScreenshots = 0;
+  IOService *fPolicy = nullptr;   // Sm8750Policy, looked up at each press until found, then kept
   uint32_t fPolicyTaken = 0, fPolicyPassed = 0;
   // system sleep: the thread parks between kOff and kOn
   IOLock *fLock = nullptr;
@@ -251,8 +255,10 @@ bool PianoButtons::start(IOService *provider)
   stage(5, "key thread");
   fStartMs = nowMs();
   fLock = IOLockAlloc();
+  (void)fDisplay.start(nullptr, nullptr);
   thread_t thread = nullptr;
   if (!fLock || kernel_thread_start(keyThread, this, &thread) != KERN_SUCCESS) {
+    fDisplay.stop();
     stage(-5, "key thread: kernel_thread_start");
     return true;
   }
@@ -456,6 +462,7 @@ void PianoButtons::keyThread(void *self, wait_result_t)
     const uint32_t seen = input->fWake.now();
     if (input->park()) {   // woken from a system sleep: the keys read afresh, as at start
       input->fFilter = Debounce();
+      input->fCombo = KeyCombo();
       input->fPower.reset();
       input->fInterrupt = input->arm();
       note("wake %u: the keys are read afresh (a key down now is reported only after it has been up once)", input->fSleeps);
@@ -501,7 +508,9 @@ bool PianoButtons::sample()
   } else if (++fReadErrors <= 5 || fReadErrors % 1000 == 0) {
     note("read error %u: %s %s (status %08x); counted as all keys up", fReadErrors, which, resultName(result), status);
   }
-  const uint8_t down = fFilter.update(valid, valid ? decodeKeys(pon, gpio) : 0, nowMs());
+  const uint64_t at = nowMs();
+  const uint8_t down = fFilter.update(valid, valid ? decodeKeys(pon, gpio) : 0, at);
+  const bool first = down && !fDown;
   if (const uint8_t changed = down ^ fDown) {
     fDown = down;
     for (uint8_t bit = 1; bit & kKeysAll; bit = uint8_t(bit << 1)) {
@@ -511,22 +520,33 @@ bool PianoButtons::sample()
         note("key %s %s (PON [10] %02x, GPIO6 [10] %02x)", keyName(bit), down & bit ? "down" : "up", fPon, fGpio);
     }
   }
-  // The power key (PowerKey.h): with Sm8750Policy there at the press it is held back; a short press is Sm8750Policy's to take.
-  const bool power = down & kKeyPower;
+  // A wake press belongs to policy. A failed read must never trigger a screenshot.
+  const bool enabled = fDisplay.state() == sm8750display::kOn && (fPolicy || (first && policy()));
+  const ComboStep combo = fCombo.update(down, enabled, valid, at);
+  if (combo.consumePower) fPower.reset();
+  if (combo.screenshot) {
+    constexpr const char *key = "piano-buttons-screenshots";
+    setProperty(key, uint64_t(++fScreenshots), 32);
+    messageClients(kIOMessageServicePropertyChange, const_cast<char *>(key));
+  }
+  const bool power = combo.keys & kKeyPower;
   const bool hold = fPower.starts(power) && policy();
   uint32_t heldMs = 0;
-  const uint64_t at = nowMs();
   const uint32_t longs = fPower.longPresses();
   const PowerStep step = fPower.update(power, hold, at, &heldMs);
-  const uint8_t report = fPower.report(down, kKeysAll);
+  const uint8_t report = fPower.report(combo.keys, kKeysAll);
+  const bool flushed = fCombo.flushVolume(report, [this](uint8_t keys) {
+    send(keys);
+    return fSent == keys;
+  });
   if (step == PowerStep::ask) askPolicy(heldMs, report);
   else if (fPower.longPresses() != longs)
     note("power key: held %u ms: a long press, macOS's (HID Power usage down now, up at the release)", kLongPressMs);
   if (report != fSent) send(report);
-  return valid && report == fSent;
+  return valid && flushed && report == fSent;
 }
 
-// Sm8750Policy's service by class (no link dependency): looked up at a power key press until found, then kept (a kext of the
+// Sm8750Policy's service by class (no link dependency): looked up at a key press until found, then kept (a kext of the
 // collection never unloads). Absent (sm8750-policy=0: it does not probe), the power key is reported as it happens.
 IOService *PianoButtons::policy()
 {

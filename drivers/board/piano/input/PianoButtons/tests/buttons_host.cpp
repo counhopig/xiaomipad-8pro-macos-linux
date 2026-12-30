@@ -241,17 +241,34 @@ struct KeyRun {
   std::vector<Ask> asks;
   Debounce d;
   PowerKey k;
+  KeyCombo combo;
+  unsigned screenshots = 0;
+  bool lit = true;
   uint8_t sent = 0;
+  unsigned attempts = 0, reject = 0;
+  void send(uint8_t keys, uint64_t t)
+  {
+    if (++attempts == reject) return;
+    sent = keys;
+    reports.push_back({t, keys});
+  }
   bool policyThere = true, policyTakes = true;
   uint8_t mask = kKeysAll;
   void sample(uint8_t raw, uint64_t t)
   {
-    const uint8_t down = d.update(true, raw, t);
+    const ComboStep action = combo.update(d.update(true, raw, t), policyThere && lit, true, t);
+    if (action.consumePower) k.reset();
+    if (action.screenshot) ++screenshots;
+    const uint8_t down = action.keys;
     const bool power = down & kKeyPower;
     const bool hold = k.starts(power) && (mask & kKeyPower) && policyThere;
     uint32_t held = 0;
     const PowerStep step = k.update(power, hold, t, &held);
     const uint8_t report = k.report(down, mask);
+    combo.flushVolume(report, [&](uint8_t keys) {
+      send(keys, t);
+      return sent == keys;
+    });
     if (step == PowerStep::ask) {
       asks.push_back({t, held});
       if (!policyTakes) {
@@ -260,10 +277,7 @@ struct KeyRun {
         sent = report;
       }
     }
-    if (report != sent) {
-      reports.push_back({t, report});
-      sent = report;
-    }
+    if (report != sent) send(report, t);
   }
   // raw: the power key down from `from` for `length` ms (plus `other` held throughout), sampled every 10 ms until `until`
   void press(uint64_t from, uint64_t length, uint64_t until, uint8_t other = 0, uint64_t start = 0)
@@ -409,8 +423,65 @@ static void testDescriptor()
   CHECK(deviceInfo(Kind::buttons).descriptor == kButtonsDescriptor && deviceInfo(Kind::buttons).descriptorBytes == sizeof kButtonsDescriptor);
 }
 
+static void testScreenshot()
+{
+  CHECK(decodeKeys(0xc0, 1) == kScreenshotKeys);
+  for (auto first : {kKeyPower, kKeyVolumeDown}) {
+    for (auto last : {kKeyPower, kKeyVolumeDown}) {
+      for (unsigned gap : {0u, 10u, 140u, 150u, 160u}) {
+        KeyRun r;
+        for (unsigned t = 0; t < 900; t += kPollMs) {
+          r.sample(t < 100 ? 0 : t < 100 + gap ? first : t < 400 ? kScreenshotKeys : t < 700 ? last : 0, t);
+          CHECK(r.screenshots == unsigned(gap <= 150 && t >= 440));
+        }
+        CHECK(r.asks.size() == unsigned(gap > 150));
+        CHECK(r.reports.size() == (gap > 150 ? 2u : 0u));
+      }
+    }
+  }
+  KeyCombo faulty;
+  faulty.update(kScreenshotKeys, true, true, 10);
+  const ComboStep lost = faulty.update(0, true, false, 100);
+  CHECK(lost.consumePower && !lost.screenshot && !lost.keys);
+  KeyRun tap, other, sleep, absent, held;
+  sleep.lit = false;
+  absent.policyThere = false;
+  for (unsigned t = 0; t < 2200; t += kPollMs) {
+    uint8_t keys = t >= 100 && t < 200 ? kScreenshotKeys : 0;
+    tap.sample(keys & kKeyVolumeDown, t);
+    other.sample(keys ? kKeyPower | kKeyVolumeUp : 0, t);
+    sleep.sample(keys, t);
+    absent.sample(keys, t);
+    held.sample(t >= 100 && t < 1900 ? kScreenshotKeys : 0, t);
+  }
+  CHECK(!tap.screenshots && tap.reports.size() == 2 && tap.reports[0].first == 240 && tap.reports[0].second == kKeyVolumeDown);
+  CHECK(!other.screenshots && other.reports.size() == 2 && other.reports[0].first == 140 && other.asks.size() == 1);
+  CHECK(!sleep.screenshots && sleep.asks.size() == 1);
+  CHECK(!absent.screenshots && absent.reports.size() == 2 && absent.reports[0].second == kScreenshotKeys);
+  CHECK(!held.screenshots && held.asks.empty() && held.reports.size() == 2 && held.reports[0].first == 1640);
+}
+
+static void testVolumeRetry()
+{
+  for (unsigned edge : {1u, 2u}) {
+    KeyRun r;
+    r.reject = edge;
+    for (unsigned t = 0; t < 600; t += kPollMs)
+      r.sample(t >= 100 && t < 200 ? kKeyVolumeDown : 0, t);
+    std::printf("Rejected edge %u: %zu accepted reports\n", edge, r.reports.size());
+    CHECK(r.reports.size() == 2 && r.reports[0].second == kKeyVolumeDown && !r.reports[1].second);
+    CHECK(r.reports.size() == 2 && r.reports[0].first == (edge == 1 ? 250u : 240u) && r.reports[1].first == 250);
+    for (unsigned t = 600; t < 1000; t += kPollMs)
+      r.sample(t >= 700 && t < 800 ? kKeyVolumeDown : 0, t);
+    CHECK(r.reports.size() == 4 && r.reports[2].second == kKeyVolumeDown && !r.reports[3].second);
+    CHECK(r.attempts == 5 && !r.screenshots && r.asks.empty());
+  }
+}
+
 int main()
 {
+  testVolumeRetry();
+  testScreenshot();
   testSpmi();
   testDecode();
   testDebounce();

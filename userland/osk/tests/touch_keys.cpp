@@ -257,6 +257,13 @@ static void testRelease() {
 #include "osk_session.h"
 
 int main() {
+    const TouchReports shot = touch_screenshot();
+    assert(shot.count == 4);
+    for (unsigned i = 0; i < shot.count; ++i) {
+        const TouchReport &r = shot.report[i];
+        assert(!r.fn && r.modifiers == (i == 3 ? 0 : 0x0a));
+        for (unsigned j = 0; j < sizeof r.keys; ++j) assert(r.keys[j] == (i == 1 && j == 4 ? 1 : 0));
+    }
     testSessionFields();
     testPad();
     testInputBoundaries();

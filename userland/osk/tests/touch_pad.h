@@ -208,14 +208,12 @@ static void testInputBoundaries() {
                 reset(kInputResign);
                 reset(kInputWake);
                 reset(kInputActivate);
-                assert(!pad_allowed(true, true, true, true, blocked, PIANO_OSK_PINNED));
+                assert(!desktop_allowed(true, true, true, true, blocked));
                 reset(kInputUnlock);
                 assert(!blocked);
             }
         }
     }
-    for (auto mode : {PIANO_OSK_AUTO, PIANO_OSK_PINNED, PIANO_OSK_MANUAL, PIANO_OSK_ALWAYS})
-        for (unsigned flags = 0; flags < 32; ++flags)
-            assert(pad_allowed(flags & 1, flags & 2, flags & 4, flags & 8, flags & 16, mode) ==
-                   (flags == 15 && (mode == PIANO_OSK_PINNED || mode == PIANO_OSK_AUTO)));
+    for (unsigned flags = 0; flags < 32; ++flags)
+        assert(desktop_allowed(flags & 1, flags & 2, flags & 4, flags & 8, flags & 16) == (flags == 15));
 }

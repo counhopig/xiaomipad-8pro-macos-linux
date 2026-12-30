@@ -3,8 +3,8 @@
 #include "TouchPad.h"
 #include "OskPolicy.h"
 
-static inline bool pad_allowed(bool sameUser, bool console, bool loggedIn, bool unlocked, bool blocked, enum PianoOskMode mode) {
-    return sameUser && console && loggedIn && unlocked && !blocked && (mode == PIANO_OSK_PINNED || mode == PIANO_OSK_AUTO);
+static inline bool desktop_allowed(bool sameUser, bool console, bool loggedIn, bool unlocked, bool blocked) {
+    return sameUser && console && loggedIn && unlocked && !blocked;
 }
 
 typedef enum {

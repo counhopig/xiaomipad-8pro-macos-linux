@@ -141,9 +141,17 @@ typedef struct {
 
 // The reports of one touch, in order: a modifier and a key never change in the same one.
 typedef struct {
-    TouchReport report[3];
+    TouchReport report[4];
     unsigned count;
 } TouchReports;
+
+// USB HID page 7: left Shift and Command, then 3, then release in reverse order.
+static inline TouchReports touch_screenshot(void) {
+    TouchReports out = {{{0, 0, {0}}}, 4};
+    out.report[0].modifiers = out.report[1].modifiers = out.report[2].modifiers = 0x0a;
+    out.report[1].keys[0x20 / 8] = 1u << (0x20 % 8);
+    return out;
+}
 
 static inline uint8_t touch_modifier(unsigned key) {
     const uint8_t usage = kTouchKeys[key].usage;

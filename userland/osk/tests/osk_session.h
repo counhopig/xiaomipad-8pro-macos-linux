@@ -66,5 +66,8 @@ static void testSessionFields() {
             for (auto bad : {kCFBooleanFalse, &uid, &text}) reject(key, bad);
         for (auto bad : {kCFBooleanTrue, &zero, &text}) reject(lock, bad);
     }
+    assert(desktop_session_allowed(&valid, &user, false));
+    assert(!desktop_session_allowed(&valid, &user, true));
+    assert(!pad_session_allowed(&valid, &user, false, PIANO_OSK_MANUAL));
     assert(!pad_session_allowed(&valid, &user, false, PIANO_OSK_ALWAYS));
 }

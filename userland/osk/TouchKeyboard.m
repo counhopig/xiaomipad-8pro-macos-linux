@@ -13,6 +13,7 @@
 #include <notify.h>
 #import <CoreGraphics/CGSession.h>
 #import <IOKit/IOKitLib.h>
+#import <IOKit/IOMessage.h>
 #include "PadDevice.h"
 #include "OskSession.h"
 #include "TouchLayout.h"
@@ -294,6 +295,8 @@ static Keyboard *keyboard;
     unsigned blocked;
     IONotificationPortRef arrivals;
     io_iterator_t keyboards;
+    io_object_t buttonInterest;
+    uint32_t screenshots;
     NSTimeInterval since[kTouchKeyCount];
     BOOL capsLock;
     NSArray<NSString *> *legends;
@@ -341,6 +344,7 @@ static Keyboard *keyboard;
         [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(sessionChanged:) name:name object:nil
                                                 suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
     [self watchKeyboards];
+    if (desktop && arrivals) [self watchButtons];
     [workspace addObserver:self selector:@selector(tellSeen) name:NSWorkspaceScreensDidWakeNotification object:nil];
     // AppKit holds these back from an application that is not active, and this one never is.
     [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(relabel)
@@ -407,6 +411,33 @@ static void keyboardAdded(void *context, io_iterator_t iterator) {
         added = YES;
     }
     if (added) [(__bridge Keyboard *)context resetInput:kInputAttached];
+}
+
+static uint32_t screenshotCount(io_service_t buttons) {
+    NSNumber *count = CFBridgingRelease(IORegistryEntryCreateCFProperty(buttons, CFSTR("piano-buttons-screenshots"), NULL, 0));
+    return count.unsignedIntValue;
+}
+
+static void buttonsChanged(void *context, io_service_t service, natural_t type, void *argument) {
+    (void)argument;
+    if (type != kIOMessageServicePropertyChange) return;
+    Keyboard *owner = (__bridge Keyboard *)context;
+    const uint32_t count = screenshotCount(service);
+    if (!count || count == owner->screenshots) return;
+    owner->screenshots = count;  // Discard locked or inactive events, even across unlock.
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    if (!desktop_session_allowed((__bridge CFDictionaryRef)session, (__bridge CFNumberRef)@(getuid()), owner->blocked)) return;
+    // Leave a live trackpad and the keyboard's visibility alone.
+    if (!owner.padActive) [owner letGo:kInputCancel];
+    [owner send:touch_screenshot()];
+}
+
+- (void)watchButtons {
+    io_service_t buttons = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoButtons"));
+    if (!buttons) return;
+    screenshots = screenshotCount(buttons);
+    IOServiceAddInterestNotification(arrivals, buttons, kIOGeneralInterest, buttonsChanged, (__bridge void *)self, &buttonInterest);
+    IOObjectRelease(buttons);
 }
 
 - (void)watchKeyboards {
