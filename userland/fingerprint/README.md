@@ -58,6 +58,16 @@ relative to the asset directory are
 - `data/vendor_de/0/fpdata/{gf_calibration,gf_fdt_base,gf_module_info_0,gf_otp_info}.so`
 - `persist/data/fingerprint_version` (4 bytes)
 
+For split PIL files from your own firmware, create the destination directory
+first and run the following offline from this directory. Keep the adjacent
+`.bNN` files under their original names. Use a complete image directly.
+如果自有固件为 PIL 分片，请保留同目录下的 `.bNN` 原名，先创建目标目录，
+再从本目录离线运行以下命令。已有完整镜像可直接使用。
+
+```sh
+./assemble-mdt.py /path/to/split/gfpia.mdt /path/to/assets/firmware/gfpia.mdt
+```
+
 Run `perl validate-assets.pl /path/to/assets` offline. It prints the 16 relative
 paths after structural checks. Confirm device and firmware provenance separately.
 Keep staging private and immutable throughout installation. Reinstall requires

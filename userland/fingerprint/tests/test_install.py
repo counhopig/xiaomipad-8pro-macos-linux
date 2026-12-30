@@ -205,9 +205,10 @@ def test(work, recovery=False):
     assert pam.with_name('screensaver_new').read_bytes() == b'unchanged'
 
 
-with tempfile.TemporaryDirectory() as directory:
-    test(Path(directory))
-    recovery = Path(directory) / 'recovery'
-    recovery.mkdir()
-    test(recovery, recovery=True)
-print('PASS test_install')
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as directory:
+        test(Path(directory))
+        recovery = Path(directory) / 'recovery'
+        recovery.mkdir()
+        test(recovery, recovery=True)
+    print('PASS test_install')

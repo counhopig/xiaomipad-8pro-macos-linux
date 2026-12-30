@@ -19,3 +19,4 @@ python3 tests/test_install.py
 sed -n '/^static FpCode send_fingers(/,/^}/p; /^static FpCode perform(/,/^}/p' piano_fpd.c > "$out/dispatcher.inc"
 clang -std=gnu17 "${flags[@]}" -I"$out" tests/test_management.c "$out"/*.o -o "$out/test_management"
 "$out/test_management"
+python3 -B tests/test_assemble_mdt.py
