@@ -21,6 +21,30 @@ inline bool ucCommandAccepted(uint32_t command)
   return command == kUcGetCmd || command == kUcSetCmd;
 }
 
+// Darwin Apple80211 values checked against WifiApple80211.h in the client.
+// Keep the standalone descriptor test independent of generated board headers.
+constexpr int kUcUnsupported = 102, kUcPowerOff = 82, kUcNotAssociated = 2, kUcEndOfResults = 5;
+constexpr uint32_t kUcScanResult = 11;
+
+inline bool ucShouldLogSelector(bool first, bool request, bool get, uint32_t type, int result)
+{
+  if (first) return true;
+  if (!result) return false;
+  if (!request) return true;
+  if (result == kUcUnsupported || result == kUcPowerOff) return false;
+  if (get && result == kUcNotAssociated) return false;
+  return !(get && type == kUcScanResult && result == kUcEndOfResults);
+}
+
+// ucRequest returns a SET length/value pair (8 bytes) or no SET output.
+// Never reread a mutable OOL descriptor after dispatch. An ambiguous reply
+// keeps its diagnostic unless we have the inline command.
+inline bool ucIsGet(uint32_t inlineCommand, uint32_t answered)
+{
+  if (inlineCommand) return inlineCommand == kUcGetCmd;
+  return answered != 0 && answered != 2 * sizeof(uint32_t);
+}
+
 // Apple80211IOCTLSetWrapper copies a SET payload into the IOUserClient's
 // kernel input structure immediately after the command/length words.  The
 // selector's `data` word at offset 0x08 is therefore the first eight payload

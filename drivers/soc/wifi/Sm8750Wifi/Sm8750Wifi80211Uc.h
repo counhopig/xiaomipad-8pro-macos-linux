@@ -175,6 +175,10 @@ IOReturn Sm8750Wifi80211Uc::externalMethod(uint32_t selector, IOExternalMethodAr
   IOReturn result = kIOReturnUnsupported;
   uint32_t answered = 0;   // bytes of the structure output written
   uint32_t requestType = ~0u;
+  static_assert(kUcUnsupported == kErrUnsupported && kUcPowerOff == kErrPowerOff &&
+                kUcNotAssociated == kErrNotAssociated && kUcEndOfResults == kErrEndOfResults &&
+                kUcScanResult == kScanResult);
+  uint32_t inlineCommand = 0;
   switch (selector) {
   case kUcSelRequest:
   case kUcSelRequestBig:
@@ -182,6 +186,8 @@ IOReturn Sm8750Wifi80211Uc::externalMethod(uint32_t selector, IOExternalMethodAr
     // owner prepares input/output around the whole request before any
     // readBytes/writeBytes (Sm8750Wifi80211.h::ucRequest), then completes them
     // on every return path; this dispatch itself only selects the request.
+    if (!args->structureInputDescriptor && args->structureInput && inBytes >= kUcCmdAt + sizeof inlineCommand)
+      memcpy(&inlineCommand, static_cast<const uint8_t *>(args->structureInput) + kUcCmdAt, sizeof inlineCommand);
     result = fOwner->ucRequest(args, selector == kUcSelRequestBig, answered, requestType);
     break;
   case kUcSelUseIouc:
@@ -208,7 +214,8 @@ IOReturn Sm8750Wifi80211Uc::externalMethod(uint32_t selector, IOExternalMethodAr
   }
   const bool first = selector < kUcSelMax && !(fSeen & (1u << selector));
   if (selector < kUcSelMax) fSeen |= 1u << selector;
-  if (first || result != kIOReturnSuccess)
+  const bool request = selector == kUcSelRequest || selector == kUcSelRequestBig;
+  if (ucShouldLogSelector(first, request, ucIsGet(inlineCommand, answered), requestType, result))
     fOwner->noteSelector(selector, inBytes, inDescriptorBytes, outBytes, outDescriptorBytes, args->scalarInputCount,
                          args->scalarOutputCount, requestType, answered, result, fCalls);
   return result;

@@ -66,6 +66,25 @@ int main()
   using sm8750wifi::a80211::readDescriptor;
   using sm8750wifi::a80211::ucCommandAccepted;
   using sm8750wifi::a80211::writeDescriptor;
+  using sm8750wifi::a80211::ucIsGet;
+  using sm8750wifi::a80211::ucShouldLogSelector;
+
+  // Inline commands take precedence. OOL SET replies are empty or a pair.
+  assert(ucIsGet(kUcGetCmd, 8) && !ucIsGet(kUcSetCmd, 8));
+  assert(!ucIsGet(0, 0) && !ucIsGet(0, 8) && ucIsGet(0, 2280));
+  assert(ucShouldLogSelector(true, true, true, 11, 5));
+  assert(!ucShouldLogSelector(false, true, true, 11, 0));
+  for (bool get : {false, true}) {
+    assert(!ucShouldLogSelector(false, true, get, 11, 102));  // unsupported
+    assert(!ucShouldLogSelector(false, true, get, 11, 82));   // power off
+    assert(ucShouldLogSelector(false, true, get, 1, 2) == !get);
+    assert(ucShouldLogSelector(false, true, get, 11, 5) == !get);
+    assert(ucShouldLogSelector(false, true, get, 1, 5));     // not SCAN_RESULT
+    assert(ucShouldLogSelector(false, false, get, 11, 102)); // not a request
+    for (int error : {13, 14, 22, -1})
+      for (unsigned i = 0; i < 64; ++i)
+        assert(ucShouldLogSelector(false, true, get, 11, error));
+  }
   constexpr uint32_t requestBytes = 0x3c30;
   constexpr uint32_t replyBytes = 0x2720;
 
