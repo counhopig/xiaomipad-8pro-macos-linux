@@ -100,3 +100,42 @@ static inline int piano_boot_request_fastboot(ClearRequest &&clearRequest,
     }
     return err;
 }
+
+// k27 0063 reports reason errors before the health deadline field.
+static inline bool bootGuardHealthy(const char *line)
+{
+    constexpr char healthy[] = "healthy; restart reason normal; health at ";
+    for (size_t i = 0; i < sizeof(healthy) - 1; ++i)
+        if (line[i] != healthy[i]) return false;
+    return line[sizeof(healthy) - 1] >= '1' && line[sizeof(healthy) - 1] <= '9';
+}
+
+struct BootStatus {
+    stage0_guard guard;
+    unsigned selector;
+    uint8_t trial;
+};
+
+// The normal boot decoder treats torn pairs as empty. For telemetry only
+// the canonical clear (0,0) and a nonzero value with its inverse are valid.
+static inline bool readBootStatus(const stage0_sdam_io &io, uint8_t trialOffset, BootStatus &out)
+{
+    if (!stage0_sdam_io_valid(&io) || !io.read8 ||
+        !piano_boot_sdam_trial_offset_valid(trialOffset, io.base)) return false;
+    auto pair = [&](uint8_t reg, uint8_t *p) {
+        if (io.read8(io.ctx, reg, p) || io.read8(io.ctx, reg + 1, p + 1)) return false;
+        return p[0] ? stage0_pair_decode(p[0], p[1], nullptr) != 0 : p[1] == 0;
+    };
+    uint8_t raw[STAGE0_SDAM_BYTES], token[STAGE0_SDAM_TRIAL_BYTES];
+    for (unsigned i = 0; i < sizeof(raw); i += 2)
+        if (!pair(io.base + i, raw + i)) return false;
+    if (!pair(trialOffset, token) ||
+        (token[0] && !stage0_sdam_trial_valid_nonce(token[0] & STAGE0_SDAM_TRIAL_NONCE_MASK)) ||
+        (raw[0] && !stage0_id_is_request_target(raw[0])) ||
+        raw[STAGE0_SDAM_LAUNCHER_OFFSET] > STAGE0_ATTEMPT_CAP ||
+        raw[STAGE0_SDAM_LINUX_OFFSET] > STAGE0_ATTEMPT_CAP) return false;
+    stage0_sdam_decode_guard(raw + STAGE0_SDAM_GUARD_OFFSET, &out.guard);
+    out.selector = raw[0];
+    out.trial = token[0];
+    return true;
+}

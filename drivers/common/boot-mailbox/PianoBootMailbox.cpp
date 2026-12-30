@@ -39,6 +39,7 @@
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSString.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/libkern.h>
 
 #include "../../../boot/stage0/handoff.h"
@@ -129,6 +130,7 @@ public:
     void free() override;
     IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
     void systemWillShutdown(IOOptionBits specifier) override;
+    bool serializeProperties(OSSerialize *stream) const override;
     IOReturn setProperties(OSObject *properties) override;
 };
 
@@ -266,6 +268,54 @@ int PianoBootMailbox::writeRestartReasonLocked(uint8_t reason)
 {
     return sm8750_sdam_update8(kRestartReasonPpid, kRestartReasonReg, 0xfeu,
                                piano_boot_encode_restart_reason(0u, reason));
+}
+
+// ioreg and IORegistryEntryCreateCFProperties serialize the whole entry.
+// Add a per-read snapshot only to the copy. Never cache a healthy result.
+bool PianoBootMailbox::serializeProperties(OSSerialize *stream) const
+{
+    if (!fLock || !fSdamTrialOffset) return IOService::serializeProperties(stream);
+    // k27 0063 defines the guard string and its 384-byte output buffer.
+    char line[384] = {};
+    size_t len = sizeof(line);
+    if (kernel_sysctlbyname("machdep.piano_boot_guard", line, &len, nullptr, 0) ||
+        !len || len > sizeof(line) || line[len - 1]) return IOService::serializeProperties(stream);
+    const bool ok = bootGuardHealthy(line);
+
+    BootStatus status = {};
+    const stage0_sdam_io io = { sdamRead8, nullptr, const_cast<PianoBootMailbox *>(this), fSdamOffset };
+    IOLockLock(fLock);
+    const bool valid = readBootStatus(io, fSdamTrialOffset, status);
+    const bool fastboot = fFastbootPending;
+    auto *props = dictionaryWithProperties();
+    IOLockUnlock(fLock);
+    if (!props) return false;
+    auto *ota = valid ? OSDictionary::withCapacity(10) : nullptr;
+    if (ota) {
+        auto number = [&](const char *key, unsigned value) {
+            auto *n = OSNumber::withNumber(value, 32);
+            if (!n) return false;
+            bool added = ota->setObject(key, n);
+            n->release();
+            return added;
+        };
+        auto flag = [&](const char *key, bool value) {
+            return ota->setObject(key, value ? kOSBooleanTrue : kOSBooleanFalse);
+        };
+        const auto &g = status.guard;
+        // BootHandoff.h increments both on primary. A second primary
+        // attempt also reaches the PREV threshold. Neither proves usedPrev.
+        if (number("attempts", g.macos > g.boot_bin ? g.macos : g.boot_bin) &&
+            number("macos_attempts", g.macos) && number("bundle_attempts", g.boot_bin) &&
+            number("selector", status.selector) && flag("fastboot", fastboot) &&
+            flag("guard_healthy", ok) && flag("prev_latched", g.boot_bin >= STAGE0_MAX_ATTEMPTS) &&
+            flag("trial", status.trial != 0) && flag("trial_acked", status.trial & STAGE0_SDAM_TRIAL_ACK_FLAG))
+            props->setObject("ota-status", ota);
+        ota->release();
+    }
+    bool result = props->serialize(stream);
+    props->release();
+    return result;
 }
 
 void PianoBootMailbox::publishPendingLocked()

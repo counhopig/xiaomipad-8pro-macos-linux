@@ -50,7 +50,7 @@ static void usage(FILE *out)
 {
 #ifdef __APPLE__
     fprintf(out, "usage:\n  boot-switch next <macos|linux|android|menu> [--no-reboot]\n"
-                 "  boot-switch clear-attempts\n");
+                 "  boot-switch --ota-status\n  boot-switch clear-attempts\n");
 #else
     fprintf(out, "usage:\n  boot-switch list [--config FILE]\n"
                  "  boot-switch default <macos|linux|android> [--config FILE]\n"
@@ -576,6 +576,62 @@ static int trigger_os_reboot(void)
 
 #ifdef __APPLE__
 
+static int ota_number(CFDictionaryRef d, CFStringRef key, int *out)
+{
+    CFNumberRef n = CFDictionaryGetValue(d, key);
+    return n && CFGetTypeID(n) == CFNumberGetTypeID() && !CFNumberIsFloatType(n) &&
+           CFNumberGetValue(n, kCFNumberIntType, out) && *out >= 0 && *out <= (int)STAGE0_ATTEMPT_CAP;
+}
+
+static int ota_bool(CFDictionaryRef d, CFStringRef key)
+{
+    CFTypeRef value = CFDictionaryGetValue(d, key);
+    return value == kCFBooleanTrue ? 1 : value == kCFBooleanFalse ? 0 : -1;
+}
+
+static int print_ota_status(CFDictionaryRef d)
+{
+    if (!d || CFGetTypeID(d) != CFDictionaryGetTypeID()) return 1;
+    int attempts, macos, bundle, selector;
+    int healthy = ota_bool(d, CFSTR("guard_healthy"));
+    int trial = ota_bool(d, CFSTR("trial"));
+    int acked = ota_bool(d, CFSTR("trial_acked"));
+    int prev = ota_bool(d, CFSTR("prev_latched"));
+    int fastboot = ota_bool(d, CFSTR("fastboot"));
+    if (healthy < 0 || trial < 0 || acked < 0 || prev < 0 || fastboot < 0 ||
+        !ota_number(d, CFSTR("attempts"), &attempts) ||
+        !ota_number(d, CFSTR("macos_attempts"), &macos) ||
+        !ota_number(d, CFSTR("bundle_attempts"), &bundle) ||
+        !ota_number(d, CFSTR("selector"), &selector) ||
+        (selector && !stage0_id_is_request_target(selector)) ||
+        attempts != (macos > bundle ? macos : bundle) ||
+        prev != (bundle >= (int)STAGE0_MAX_ATTEMPTS) ||
+        (acked && !trial)) return 1;
+
+    const char *const boolean[] = { "false", "true" };
+    return printf("{\"guard_healthy\":%s,\"attempts\":%d,\"macos_attempts\":%d,"
+                  "\"bundle_attempts\":%d,\"prev_latched\":%s,\"active_bundle\":null,"
+                  "\"trial\":%s,\"trial_acked\":%s,\"selector\":%d,\"fastboot\":%s,"
+                  "\"write_provider\":\"unsupported\"}\n",
+                  boolean[healthy], attempts, macos, bundle, boolean[prev], boolean[trial],
+                  boolean[acked], selector, boolean[fastboot]) < 0;
+}
+
+static int macos_ota_status(void)
+{
+    io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoBootMailbox"));
+    CFMutableDictionaryRef props = NULL;
+    int rc = 1;
+    if (s) {
+        if (IORegistryEntryCreateCFProperties(s, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS && props)
+            rc = print_ota_status(CFDictionaryGetValue(props, CFSTR("ota-status")));
+        if (props) CFRelease(props);
+        IOObjectRelease(s);
+    }
+    if (rc) fprintf(stderr, "boot-switch: missing or invalid PianoBootMailbox ota-status\n");
+    return rc;
+}
+
 static int macos_kext_op(const char *key, CFTypeRef val)
 {
     io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoBootMailbox"));
@@ -610,6 +666,9 @@ static int trigger_os_reboot(void)
 
 int main(int argc, char **argv)
 {
+#ifdef __APPLE__
+    if (argc == 2 && strcmp(argv[1], "--ota-status") == 0) return macos_ota_status();
+#endif
     struct cli_opts opts;
     if (parse_cli(argc, argv, &opts) != 0) {
         usage(stderr);

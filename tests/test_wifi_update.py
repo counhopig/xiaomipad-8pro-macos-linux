@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
 import runpy
 import subprocess
 import tempfile
@@ -153,6 +154,35 @@ class Device(unittest.TestCase):
         self.assertIsNone(status['guard_healthy'])
         self.assertIsNone(status['battery'])
         self.assertEqual(status['write_provider'], 'unsupported')
+
+    def test_mailbox_ioreg_snapshot(self):
+        # Even a healthy guard cannot attest to which bundle was loaded.
+        sample = dict(guard_healthy=True, attempts=0, macos_attempts=0, bundle_attempts=0,
+                      prev_latched=False, trial=False, trial_acked=False, selector=0, fastboot=False)
+        power = dict(CurrentCapacity=80, MaxCapacity=100,
+                     PowerTelemetryData=dict(AppleRawExternalConnected=False))
+        for change in ({}, dict(guard_healthy=False), dict(attempts=1, macos_attempts=1),
+                       dict(attempts=2, bundle_attempts=2, prev_latched=True),
+                       dict(trial=True), dict(trial=True, trial_acked=True),
+                       dict(selector=2), dict(fastboot=True), None):
+            with self.subTest(change=change):
+                guard = {} if change is None else {**sample, **change}
+                mailbox = [] if change is None else [{'ota-status': guard}]
+                outputs = [plistlib.dumps(mailbox), plistlib.dumps([power])]
+                with patch('subprocess.check_output', side_effect=outputs) as command, patch.object(
+                        Path, 'read_text', return_value='2.4.0\ncommit=' + MANIFEST['commit']):
+                    state = API['main'](['status'])
+                self.assertEqual([c.args[0] for c in command.call_args_list],
+                                 [['/usr/sbin/ioreg', '-arc', name, '-d', '1']
+                                  for name in ('PianoBootMailbox', 'AppleSmartBattery')])
+                for key in ('guard_healthy', 'attempts', 'trial'):
+                    self.assertEqual(state[key], guard.get(key))
+                for key in ('known_good', 'recovery_ready', 'root_code_sha256', 'generation'):
+                    self.assertIsNone(state[key])
+                self.assertEqual(state['battery'], 80)
+                self.assertEqual(state['write_provider'], 'unsupported')
+                with self.assertRaises(ValueError):
+                    API['check'](state, MANIFEST)
 
     def test_sources(self):
         nodes = {'PianoBootMailbox': {'ota-status': STATUS}, 'AppleSmartBattery': {

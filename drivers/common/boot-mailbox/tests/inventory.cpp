@@ -2,12 +2,62 @@
 // Host unit tests for PianoBootMailbox installed-OS decoding, property
 // derivation (have-android, have-linux) and request-next gating.
 #include <assert.h>
+#include <initializer_list>
 #include <stdint.h>
 
 #include "../BootInventory.h"
 
 int main(void)
 {
+    assert(bootGuardHealthy("healthy; restart reason normal; health at 180 s (decided at 180 s)"));
+    assert(!bootGuardHealthy("armed; restart reason normal; health at 180 s"));
+    assert(!bootGuardHealthy("healthy; restart reason bootloader; health at 180 s"));
+    assert(!bootGuardHealthy("healthy; restart reason normal (SDAM write error 1); health at 180 s"));
+    assert(!bootGuardHealthy("off"));
+    assert(!bootGuardHealthy("healthy; restart reason normal; health at "));
+
+    struct Fixture {
+        uint8_t data[128];
+        int failed;
+    } fixture = {{}, -1};
+    stage0_sdam_io io = {
+        [](void *ctx, uint8_t reg, uint8_t *value) {
+            auto *f = static_cast<Fixture *>(ctx);
+            if (reg == f->failed) return -1;
+            *value = f->data[reg];
+            return 0;
+        }, nullptr, &fixture, 0x50
+    };
+    BootStatus sample = {};
+    assert(!readBootStatus(io, 0, sample));
+    assert(!readBootStatus(io, 0x50, sample));
+    assert(readBootStatus(io, 0x45, sample));
+    assert(!sample.selector && !sample.trial && !sample.guard.macos && !sample.guard.boot_bin);
+    for (int reg : {0x45, 0x46, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57}) {
+        fixture.failed = reg;
+        assert(!readBootStatus(io, 0x45, sample));
+        fixture.failed = -1;
+        fixture.data[reg] = 1;
+        assert(!readBootStatus(io, 0x45, sample));
+        fixture.data[reg] = 0;
+    }
+    stage0_pair_encode(STAGE0_ID_MENU, fixture.data + 0x50);
+    stage0_pair_encode(0x23, fixture.data + 0x54);
+    stage0_pair_encode(1, fixture.data + 0x45);
+    assert(readBootStatus(io, 0x45, sample));
+    assert(sample.selector == STAGE0_ID_MENU && sample.trial == 1);
+    assert(sample.guard.macos == 3 && sample.guard.boot_bin == 2);
+    stage0_pair_encode(0x81, fixture.data + 0x45);
+    assert(readBootStatus(io, 0x45, sample) && sample.trial == 0x81);
+    stage0_pair_encode(0x80, fixture.data + 0x45);
+    assert(!readBootStatus(io, 0x45, sample));
+    stage0_pair_encode(1, fixture.data + 0x45);
+    stage0_pair_encode(5, fixture.data + 0x50);
+    assert(!readBootStatus(io, 0x45, sample));
+    stage0_pair_encode(STAGE0_ID_MACOS, fixture.data + 0x50);
+    stage0_pair_encode(16, fixture.data + 0x52);
+    assert(!readBootStatus(io, 0x45, sample));
+
     uint32_t mask = 0xFFFFFFFFu;
 
     /* Invalid lengths and null pointers decode to 0 and return false. */

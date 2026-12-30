@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Host unit tests for tools/boot-switch (config.py delegation, lsblk ESP gate, request write/readback and clear-attempts)."""
+import json
 import os
 from pathlib import Path
 import struct
@@ -95,6 +96,85 @@ int main(int argc, char **argv)
 
 
 class BootSwitchTests(unittest.TestCase):
+    def test_macos_ota_status(self):
+        # Compile the Darwin command path on Linux. Any attempt to use the
+        # existing write API aborts, including for malformed command lines.
+        for name in ('CoreFoundation/CoreFoundation.h', 'IOKit/IOKitLib.h'):
+            header = self.work / name
+            header.parent.mkdir(exist_ok=True)
+            header.write_text('')
+        stub = self.work / 'darwin.c'
+        stub.write_text(r"""
+#include <stdlib.h>
+#include <string.h>
+typedef const void *CFTypeRef, *CFStringRef, *CFDictionaryRef, *CFMutableDictionaryRef, *CFNumberRef;
+typedef int io_service_t, kern_return_t;
+enum { kIOMainPortDefault, kIOReturnNotPrivileged, kCFNumberIntType };
+#define KERN_SUCCESS 0
+#define CFSTR(s) (s)
+#define kCFAllocatorDefault NULL
+#define kCFStringEncodingUTF8 0
+static int yes, no, dict, number, zero;
+#define kCFBooleanTrue (&yes)
+#define kCFBooleanFalse (&no)
+#define CFRelease(p) ((void)(p))
+#define IOObjectRelease(p) ((void)(p))
+#define IOServiceMatching(name) (name)
+#define IOServiceGetMatchingService(port, name) (!getenv("NO_SERVICE"))
+#define CFStringCreateWithCString(a, s, enc) (s)
+#define CFDictionaryCreateMutable(...) NULL
+#define CFDictionarySetValue(d, k, v) ((void)(v))
+#define IORegistryEntrySetCFProperties(...) (abort(), 1)
+#define CFDictionaryGetTypeID() 1
+#define CFNumberGetTypeID() 2
+#define CFNumberIsFloatType(n) 0
+#define CFNumberGetValue(n, type, out) (*(out) = *(const int *)(n), 1)
+static int CFGetTypeID(CFTypeRef v) {
+    return v == &dict ? 1 : v == &number || v == &zero ? 2 : 3;
+}
+static int IORegistryEntryCreateCFProperties(int s, CFMutableDictionaryRef *d, void *a, int flags) {
+    (void)s; (void)a; (void)flags;
+    *d = &dict;
+    number = getenv("COUNT") ? atoi(getenv("COUNT")) : 0;
+    return getenv("ERROR") != NULL;
+}
+static CFTypeRef CFDictionaryGetValue(CFDictionaryRef d, CFStringRef key) {
+    (void)d;
+    if (getenv("MISSING") && !strcmp(key, getenv("MISSING"))) return NULL;
+    if (!strcmp(key, "ota-status")) return &dict;
+    if (!strcmp(key, "guard_healthy")) return getenv("BAD_TYPE") ? &zero : &yes;
+    if (!strcmp(key, "bundle_attempts") || !strcmp(key, "attempts")) return &number;
+    if (!strcmp(key, "macos_attempts") || !strcmp(key, "selector")) return &zero;
+    if (!strcmp(key, "prev_latched") && number >= 2) return &yes;
+    return &no;
+}
+#include "boot-switch.c"
+""")
+        exe = self.work / 'darwin'
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-D_GNU_SOURCE', '-D__APPLE__',
+                        '-U__linux__', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                        '-fno-sanitize-recover=all', '-I', self.work, '-I', REPO / 'tools/boot-switch',
+                        stub, '-o', exe], check=True)
+
+        def run(*extra, **env):
+            return subprocess.run([exe, '--ota-status', *extra], env={**os.environ, **env},
+                                  capture_output=True, text=True)
+
+        for count in (0, 1, 2, 15):
+            result = run(COUNT=str(count))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), dict(guard_healthy=True, attempts=count,
+                             macos_attempts=0, bundle_attempts=count, prev_latched=count >= 2,
+                             active_bundle=None, trial=False, trial_acked=False, selector=0,
+                             fastboot=False, write_provider='unsupported'))
+        for env in (dict(NO_SERVICE='1'), dict(ERROR='1'), dict(MISSING='ota-status'),
+                    dict(MISSING='trial'), dict(MISSING='selector'), dict(BAD_TYPE='1'),
+                    dict(COUNT='16'), dict(COUNT='-1')):
+            result = run(**env)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertFalse(result.stdout)
+        self.assertEqual(run('clear-attempts').returncode, 2)
+
     @classmethod
     def setUpClass(cls):
         cls._tmp = tempfile.TemporaryDirectory()
