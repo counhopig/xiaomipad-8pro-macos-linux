@@ -84,6 +84,7 @@ inline uint64_t hostNowUs()
 void reset(bool forceBusy = false, bool largeBs = false, bool nativeErr = false, bool main10 = false)
 {
   std::lock_guard<std::mutex> lk(gNativeMtx);
+  gClosedCount = 0;
   gNativeReady = true;
   gBlockPrepare = gPreparing = false;
   gPrepareCalls = 0;
@@ -438,6 +439,9 @@ struct Transport {
   HostCallbacks cb;
   unsigned epbaReplies = 0, efdsReplies = 0, eemtFinalCount = 0, eemtFragCount = 0;
   bool gotEstaOk = false, gotEcfrOk = false, gotEinvOk = false;
+  bool refuseInvalidateOnce = false, truncateSample = false;
+  std::chrono::steady_clock::time_point blockedUntil{};
+  unsigned einvReplies = 0, failedAdmissions = 0;
   int lastErr = 0;
 
   static bool sendCb(void *ctx, const uint8_t *bytes, uint32_t len)
@@ -448,8 +452,18 @@ struct Transport {
     assert(header(copy.data(), uint32_t(copy.size()), h));
     {
       std::lock_guard<std::mutex> lk(t->mtx);
+      if (h.type == cc("Eemt") && t->truncateSample && t->eemtFragCount && len > 1024) return false;
+      if (h.type == cc("einv") && std::chrono::steady_clock::now() < t->blockedUntil) return false;
+      if (h.type == cc("einv") && t->refuseInvalidateOnce) {
+        t->refuseInvalidateOnce = false;
+        return false;
+      }
       t->msgs.push_back(OutMsg{copy});
-      if (h.type == cc("esta") && h.flags == FlagReply) {
+      if (h.type == cc("efrm") && h.flags == FlagReply) {
+        int32_t err;
+        assert(paramS32(bytes, len, cc(",err"), err));
+        if (err) ++t->failedAdmissions;
+      } else if (h.type == cc("esta") && h.flags == FlagReply) {
         int32_t e = -1; paramS32(copy.data(), uint32_t(copy.size()), cc(",err"), e);
         t->lastErr = e;
         if (e == 0) t->gotEstaOk = true;
@@ -460,6 +474,7 @@ struct Transport {
       } else if (h.type == cc("einv") && h.flags == FlagReply) {
         int32_t e = -1; paramS32(copy.data(), uint32_t(copy.size()), cc(",err"), e);
         t->lastErr = e;
+        ++t->einvReplies;
         if (e == 0) t->gotEinvOk = true;
       } else if (h.type == cc("Eemt") && h.flags == FlagFragment) {
         ++t->eemtFragCount;
@@ -768,6 +783,8 @@ void runFullSession(bool largeFragmented, bool hevc = false, bool main10 = false
     uint8_t buf[128]; Writer w(buf, sizeof buf);
     w.header(cc("einv"), FlagRequest, uuid, req++);
     assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    std::unique_lock<std::mutex> lk(t.mtx);
+    assert(t.cv.wait_for(lk, std::chrono::seconds(3), [&] { return t.einvReplies; }));
     assert(t.gotEinvOk);
   }
   {
@@ -913,7 +930,6 @@ void testHardwareBusyFallback()
   t.cb = HostCallbacks{&t, Transport::sendCb, host_stub::kClientTask, 4321};
   const uint8_t uuid[16] = {9,8,7,6,5,4,3,2,1};
   uint64_t req = 1;
-  size_t cursor = 0;
 
   // +enc -> esta must reserve VPU early and return kVTVideoEncoderNotAvailableNowErr (-12915) when busy,
   // allowing VideoToolbox to fall back to software during VTCompressionSessionCreate.
@@ -1259,6 +1275,377 @@ void testPipelinedTwoSlotWaitAndMixedRange(bool main10 = false)
   host_stub::checkSurfaceUse();
 }
 
+enum class Finish { Ack, Timeout, Destroy, Epba, Duplicate, QueueFull, Truncated };
+void testInvalidateWithInFlightAndHeldFrames(Finish finish)
+{
+  host_stub::reset(false, finish == Finish::Truncated);
+  {
+    std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
+    host_stub::gRawSlotLimit = 4;
+    host_stub::gHoldRawOnSubmit = true;
+  }
+  Transport t;
+  t.truncateSample = finish == Finish::Truncated;
+  t.cb = HostCallbacks{&t, Transport::sendCb, host_stub::kClientTask, 6101};
+  const uint8_t uuid[16] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+  uint64_t req = 1;
+  size_t cursor = 0;
+
+  auto sendFrame = [&](int f) {
+    uint8_t buf[512]; Writer w(buf, sizeof buf);
+    w.header(cc("efrm"), FlagRequest, uuid, req++);
+    w.s64(cc(",frm"), 1000 + f);
+    uint8_t pts[24] = {}, dur[24] = {};
+    put64(pts, uint64_t(f * 3000)); put32(pts + 8, 90000); put32(pts + 12, 1);
+    put64(dur, 3000); put32(dur + 8, 90000); put32(dur + 12, 1);
+    w.raw(cc(",pts"), cc("=tim"), pts, 24);
+    w.raw(cc(",dur"), cc("=tim"), dur, 24);
+    uint8_t inUuid[16] = {0xaa, uint8_t(f + 1)};
+    w.uuid(cc(",uui"), inUuid);
+    const uint32_t sid = host_stub::gFakeSurface.id;
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), &sid, 1) == 0);
+  };
+
+  {
+    uint8_t buf[256]; Writer w(buf, sizeof buf); Plist p;
+    w.header(cc("+enc"), FlagRequest, uuid, req++);
+    w.plist(cc(",cid"), p, p.string(kAvcEncoderId));
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+  }
+  if (finish == Finish::Duplicate || finish == Finish::QueueFull) {
+    uint8_t buf[128]; Writer inv(buf, sizeof buf);
+    inv.header(cc("einv"), FlagRequest, uuid, 100);
+    auto invalidate = [&] {
+      assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, inv.size(), nullptr, 0) == 0);
+    };
+    if (finish == Finish::QueueFull)
+      t.blockedUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(2200);
+    invalidate();
+    if (finish == Finish::Duplicate) invalidate();
+    std::unique_lock<std::mutex> lk(t.mtx);
+    assert(t.cv.wait_for(lk, std::chrono::seconds(4), [&] { return t.gotEinvOk; }));
+    lk.unlock();
+    if (finish == Finish::Duplicate) invalidate();
+    sm8750_video_vtenc_destroy(&t.sessionSlot);
+    assert(t.einvReplies == 1);
+    return;
+  }
+  {
+    uint8_t buf[128]; Writer w(buf, sizeof buf);
+    w.header(cc("esta"), FlagRequest, uuid, req++);
+    uint8_t dim[8]; put32(dim, 320); put32(dim + 4, 240);
+    w.raw(cc(",vdi"), cc("=wxh"), dim, 8);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    if (finish == Finish::Epba) {
+      Writer inv(buf, sizeof buf);
+      inv.header(cc("einv"), FlagRequest, uuid, req++);
+      assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, inv.size(), nullptr, 0) == 0);
+      {
+        std::lock_guard<std::mutex> lk(t.mtx);
+        assert(!t.einvReplies);
+      }
+      t.pumpGuestReplies(cursor);
+      std::unique_lock<std::mutex> lk(t.mtx);
+      assert(t.cv.wait_for(lk, std::chrono::seconds(2), [&] { return t.einvReplies; }));
+      assert(t.gotEinvOk && !t.gotEstaOk && t.epbaReplies == 1);
+      lk.unlock();
+      sm8750_video_vtenc_destroy(&t.sessionSlot);
+      assert(host_stub::gClosedCount == 1);
+      return;
+    }
+    t.pumpGuestReplies(cursor);
+    assert(t.gotEstaOk);
+  }
+  {
+    uint8_t buf[128]; Writer w(buf, sizeof buf);
+    w.header(cc("epfr"), FlagRequest, uuid, req++);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+  }
+
+  for (int f = 0; f < 5; ++f) sendFrame(f);
+  const auto lim = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < lim) {
+    {
+      std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
+      if (host_stub::gHeldRawQueue.size() == 4) break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  {
+    std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
+    assert(host_stub::gHeldRawQueue.size() == 4);
+  }
+
+  // Complete frame 0 and answer Efds, then leave its Eemt unanswered when einv arrives.
+  host_stub::completeNextHeldRaw();
+  size_t eemtCursor = cursor;
+  while (std::chrono::steady_clock::now() < lim) {
+    std::vector<uint8_t> m;
+    {
+      std::lock_guard<std::mutex> lk(t.mtx);
+      if (cursor < t.msgs.size()) m = t.msgs[cursor].bytes;
+    }
+    if (m.empty()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      continue;
+    }
+    Header h;
+    assert(header(m.data(), uint32_t(m.size()), h));
+    if (finish == Finish::Truncated && h.flags == FlagFragment && h.type == cc("Eemt")) {
+      uint8_t buf[128]; Writer inv(buf, sizeof buf);
+      inv.header(cc("einv"), FlagRequest, uuid, req++);
+      assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, inv.size(), nullptr, 0) == 0);
+      // Allow short drops and acknowledge them so an ACK timeout cannot mask a false success.
+      const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+      for (;;) {
+        t.pumpGuestReplies(cursor);
+        std::unique_lock<std::mutex> lk(t.mtx);
+        if (t.einvReplies) break;
+        assert(t.cv.wait_until(lk, end, [&] { return t.einvReplies || t.msgs.size() > cursor; }));
+      }
+      sm8750_video_vtenc_destroy(&t.sessionSlot);
+      assert(t.einvReplies == 1 && t.lastErr < 0 && t.failedAdmissions == 1);
+      assert(t.eemtFragCount == 1 && !t.eemtFinalCount);
+      return;
+    }
+    if (h.flags == FlagHostRequest && h.type == cc("Eemt")) {
+      eemtCursor = cursor;
+      break;
+    }
+    ++cursor;
+    if (h.flags == FlagHostRequest && (h.type == cc("Epba") || h.type == cc("Efds"))) {
+      uint8_t rep[128]; Writer w(rep, sizeof rep);
+      w.header(h.type, FlagGuestReply, h.uuid, h.request);
+      w.s32(cc(",err"), 0);
+      assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, rep, w.size(), nullptr, 0) == 0);
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lk(t.mtx);
+    assert(t.eemtFinalCount == 1);
+  }
+
+  // A pending CompleteFrames may fail on invalidation, never succeed early.
+  {
+    uint8_t buf[128]; Writer w(buf, sizeof buf);
+    w.header(cc("ecfr"), FlagRequest, uuid, req++);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    std::lock_guard<std::mutex> lk(t.mtx);
+    assert(!t.gotEcfrOk);
+  }
+  // Invalidate with 1 unanswered Eemt, 3 frames in flight, and 1 frame held in Admitting.
+  t.refuseInvalidateOnce = finish == Finish::Ack;
+  uint64_t einvReq = req++;
+  {
+    uint8_t buf[128]; Writer w(buf, sizeof buf);
+    w.header(cc("einv"), FlagRequest, uuid, einvReq);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+  }
+
+  if (finish == Finish::Destroy) {
+    const auto start = std::chrono::steady_clock::now();
+    sm8750_video_vtenc_destroy(&t.sessionSlot);
+    assert(!t.sessionSlot && !t.gotEinvOk);
+    assert(std::chrono::steady_clock::now() - start < std::chrono::seconds(1));
+    return;
+  }
+  if (finish == Finish::Timeout) {
+    std::unique_lock<std::mutex> lk(t.mtx);
+    assert(t.cv.wait_for(lk, std::chrono::seconds(4), [&] { return t.einvReplies; }));
+    assert(t.einvReplies == 1 && t.lastErr < 0 && t.eemtFinalCount == 5);
+    lk.unlock();
+    sm8750_video_vtenc_destroy(&t.sessionSlot);
+    return;
+  }
+
+  // Wait until the held 5th frame is admitted and all 4 remaining frames emit dropped Eemt.
+  while (std::chrono::steady_clock::now() < lim) {
+    {
+      std::lock_guard<std::mutex> lk(t.mtx);
+      if (t.eemtFinalCount >= 5) break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  // einv must NOT reply until all owed Eemt guest replies arrive.
+  {
+    std::lock_guard<std::mutex> lk(t.mtx);
+    assert(!t.gotEinvOk);
+    assert(t.eemtFinalCount == 5);
+  }
+  unsigned efrmReplies = 0;
+  std::vector<int64_t> eemtTokens;
+  {
+    std::lock_guard<std::mutex> lk(t.mtx);
+    for (const auto &m : t.msgs) {
+      Header h;
+      assert(header(m.bytes.data(), uint32_t(m.bytes.size()), h));
+      if (h.type == cc("efrm") && h.flags == FlagReply) {
+        int32_t err = -1, inf = 0;
+        assert(paramS32(m.bytes.data(), uint32_t(m.bytes.size()), cc(",err"), err) && err == 0);
+        assert(paramS32(m.bytes.data(), uint32_t(m.bytes.size()), cc(",inf"), inf) && inf == 1);
+        ++efrmReplies;
+      } else if (h.type == cc("Eemt") && h.flags == FlagHostRequest) {
+        int64_t tok = -1; int32_t err = -1, efl = -1;
+        assert(paramS64(m.bytes.data(), uint32_t(m.bytes.size()), cc(",frm"), tok));
+        assert(paramS32(m.bytes.data(), uint32_t(m.bytes.size()), cc(",err"), err) && err == 0);
+        assert(paramS32(m.bytes.data(), uint32_t(m.bytes.size()), cc(",efl"), efl));
+        assert(efl == (tok == 1000 ? 1 : 3));
+        eemtTokens.push_back(tok);
+      }
+    }
+  }
+  assert(efrmReplies == 5);
+  std::sort(eemtTokens.begin(), eemtTokens.end());
+  assert((eemtTokens == std::vector<int64_t>{1000, 1001, 1002, 1003, 1004}));
+
+  // Answer every owed Eemt reply; each FlagGuestReply must return 0 and einv completes only after the last.
+  size_t replyCursor = eemtCursor;
+  unsigned answered = 0;
+  for (;;) {
+    std::vector<uint8_t> m;
+    {
+      std::lock_guard<std::mutex> lk(t.mtx);
+      if (replyCursor >= t.msgs.size()) break;
+      m = t.msgs[replyCursor++].bytes;
+    }
+    Header h;
+    assert(header(m.data(), uint32_t(m.size()), h));
+    if (h.flags == FlagHostRequest && h.type == cc("Eemt")) {
+      {
+        std::lock_guard<std::mutex> lk(t.mtx);
+        assert(!t.gotEinvOk);
+      }
+      uint8_t rep[128]; Writer w(rep, sizeof rep);
+      w.header(h.type, FlagGuestReply, h.uuid, h.request);
+      w.s32(cc(",err"), 0);
+      assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, rep, w.size() - 1, nullptr, 0) == -1);
+      assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, rep, w.size(), nullptr, 0) == 0);
+      assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, rep, w.size(), nullptr, 0) == -1);
+      ++answered;
+    }
+  }
+  {
+    std::unique_lock<std::mutex> lk(t.mtx);
+    assert(t.cv.wait_for(lk, std::chrono::seconds(2), [&] { return t.einvReplies; }));
+    assert(answered == 5 && t.gotEinvOk && t.einvReplies == 1 && !t.gotEcfrOk);
+  }
+  sm8750_video_vtenc_destroy(&t.sessionSlot);
+}
+
+void testErrorPathOwedReplyAndNoDuplicateEemt()
+{
+  host_stub::reset();
+  Transport t;
+  t.cb = HostCallbacks{&t, Transport::sendCb, host_stub::kClientTask, 6102};
+  const uint8_t uuid[16] = {0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99};
+  uint64_t req = 1;
+  size_t cursor = 0;
+
+  {
+    uint8_t buf[256]; Writer w(buf, sizeof buf); Plist p;
+    w.header(cc("+enc"), FlagRequest, uuid, req++);
+    w.plist(cc(",cid"), p, p.string(kAvcEncoderId));
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+  }
+  {
+    uint8_t buf[128]; Writer w(buf, sizeof buf);
+    w.header(cc("esta"), FlagRequest, uuid, req++);
+    uint8_t dim[8]; put32(dim, 320); put32(dim + 4, 240);
+    w.raw(cc(",vdi"), cc("=wxh"), dim, 8);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    t.pumpGuestReplies(cursor);
+    assert(t.gotEstaOk);
+  }
+  {
+    uint8_t buf[128]; Writer w(buf, sizeof buf);
+    w.header(cc("epfr"), FlagRequest, uuid, req++);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+  }
+  {
+    uint8_t buf[512]; Writer w(buf, sizeof buf);
+    w.header(cc("efrm"), FlagRequest, uuid, req++);
+    w.s64(cc(",frm"), 1000);
+    uint8_t pts[24] = {}, dur[24] = {};
+    put64(dur, 3000); put32(dur + 8, 90000); put32(dur + 12, 1);
+    w.raw(cc(",pts"), cc("=tim"), pts, 24);
+    w.raw(cc(",dur"), cc("=tim"), dur, 24);
+    uint8_t inUuid[16] = {0xbb, 1};
+    w.uuid(cc(",uui"), inUuid);
+    const uint32_t sid = host_stub::gFakeSurface.id;
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), &sid, 1) == 0);
+  }
+
+  // Answer Efds, then stop right at Eemt so the worker blocks in waitGuestReply.
+  const auto lim = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  size_t eemtCursor = cursor;
+  while (std::chrono::steady_clock::now() < lim) {
+    std::vector<uint8_t> m;
+    {
+      std::lock_guard<std::mutex> lk(t.mtx);
+      if (cursor < t.msgs.size()) m = t.msgs[cursor].bytes;
+    }
+    if (m.empty()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      continue;
+    }
+    Header h;
+    assert(header(m.data(), uint32_t(m.size()), h));
+    if (h.flags == FlagHostRequest && h.type == cc("Eemt")) {
+      eemtCursor = cursor;
+      break;
+    }
+    ++cursor;
+    if (h.flags == FlagHostRequest && (h.type == cc("Epba") || h.type == cc("Efds"))) {
+      uint8_t rep[128]; Writer w(rep, sizeof rep);
+      w.header(h.type, FlagGuestReply, h.uuid, h.request);
+      w.s32(cc(",err"), 0);
+      assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, rep, w.size(), nullptr, 0) == 0);
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lk(t.mtx);
+    assert(t.eemtFinalCount == 1);
+  }
+  // Inject a native HFI error while waitGuestReply is waiting for Eemt's guest reply.
+  {
+    std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
+    host_stub::gInjectNativeError = true;
+    ++host_stub::gEventSeq;
+  }
+  sm8750_video_native_wake();
+  // Send ecfr so we observe worker exit via its error reply without tearing down the session.
+  {
+    uint8_t buf[128]; Writer w(buf, sizeof buf);
+    w.header(cc("ecfr"), FlagRequest, uuid, req++);
+    uint8_t inv[24] = {};
+    w.raw(cc(",pts"), cc("=tim"), inv, 24);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+  }
+  int ecfrErr = 0;
+  while (!ecfrErr && std::chrono::steady_clock::now() < lim) {
+    {
+      std::lock_guard<std::mutex> lk(t.mtx);
+      if (t.lastErr < 0) ecfrErr = t.lastErr;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  assert(ecfrErr < 0);
+  // Worker must NOT have emitted a duplicate Eemt for token 1000, and the owed Eemt reply must be accepted.
+  {
+    std::lock_guard<std::mutex> lk(t.mtx);
+    assert(t.eemtFinalCount == 1);
+  }
+  // A bogus non-Efds/Eemt reply must be rejected without draining unanswered.
+  {
+    uint8_t bad[128]; Writer w(bad, sizeof bad);
+    w.header(cc("Xbad"), FlagGuestReply, uuid, 999);
+    w.s32(cc(",err"), 0);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, bad, w.size(), nullptr, 0) == -1);
+  }
+  t.pumpGuestReplies(eemtCursor);
+  sm8750_video_vtenc_destroy(&t.sessionSlot);
+}
+
 int main()
 {
   runFullSession(false, false);
@@ -1275,6 +1662,15 @@ int main()
   testFrameSizes();
   testForeignSurfaceRefused();
   testSurfaceLockFailureRefused();
+  testInvalidateWithInFlightAndHeldFrames(Finish::Duplicate);
+  testInvalidateWithInFlightAndHeldFrames(Finish::Truncated);
+  testInvalidateWithInFlightAndHeldFrames(Finish::QueueFull);
+  testInvalidateWithInFlightAndHeldFrames(Finish::Epba);
+
+  testInvalidateWithInFlightAndHeldFrames(Finish::Ack);
+  testInvalidateWithInFlightAndHeldFrames(Finish::Timeout);
+  testInvalidateWithInFlightAndHeldFrames(Finish::Destroy);
+  testErrorPathOwedReplyAndNoDuplicateEemt();
   sm8750video::vtsurface::releaseSurfaceRoot();
   std::printf("vt_enc_host_session: ALL PASS (AVC+HEVC8+HEVC10 unfragmented + >16KiB fragmented + busy-fallback"
               " + frame sizes + foreign surface refused)\n");

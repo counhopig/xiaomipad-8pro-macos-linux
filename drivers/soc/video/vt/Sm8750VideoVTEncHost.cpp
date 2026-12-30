@@ -70,6 +70,8 @@ struct FrameSlot {
   uint64_t efrmDeadline = 0;
   uint64_t serial = 0;
   bool fullRange = false;
+  bool emitted = false;
+  uint64_t dropRequest = 0;
   sm8750video::session::EncFrame frame;
   enc::PictureReport pictures;
 };
@@ -95,6 +97,8 @@ struct EncHostSession {
   bool efdsDone = false;        // Guest CMFormatDescription created
   bool stopping = false;
   bool invalidating = false;
+  bool destroying = false;
+  uint64_t invalidateRequest = 0;
   bool workerRunning = false;
   bool busyWake = false;
   bool hfiFullRange = false;
@@ -157,7 +161,7 @@ void noteFailure(EncHostSession *s, uint32_t stage, int err)
   if (!s) return;
   bool first = false;
   IOLockLock(s->lock);
-  if (!s->firstError) { s->firstError = err; first = true; }
+  if (!s->stopping && !s->firstError) { s->firstError = err; first = true; }
   IOLockUnlock(s->lock);
   sm8750_video_native_wake();
   if (first)
@@ -280,14 +284,14 @@ FrameSlot *oldestInState(EncHostSession *s, FrameSlot::State want)
   return best;
 }
 
-bool answerEfrmAdmission(EncHostSession *s, FrameSlot &f, uint64_t reqId)
+bool answerEfrmAdmission(EncHostSession *s, FrameSlot &f, uint64_t reqId, int err = 0)
 {
-  if (s->stopping || s->invalidating || s->firstError || f.state != FrameSlot::Admitting) return false;
+  if (f.state != FrameSlot::Admitting) return false;
   uint8_t b[128];
   Writer w(b, sizeof b);
   w.header(cc("efrm"), FlagReply, s->uuid, reqId);
-  w.s32(cc(",err"), 0);
-  w.u32(cc(",inf"), 1u); // kVTEncodeInfo_Asynchronous
+  w.s32(cc(",err"), err);
+  w.u32(cc(",inf"), err ? 0u : 1u); // kVTEncodeInfo_Asynchronous
   const bool sent = sendWriter(s->cb, w, b);
   if (sent) {
     f.state = FrameSlot::Queued;
@@ -336,14 +340,14 @@ bool waitGuestReply(EncHostSession *s, uint64_t reqId, uint32_t type, int &reply
   }
 }
 
-bool sendWithBackpressure(EncHostSession *s, const uint8_t *bytes, uint32_t len)
+bool sendWithBackpressure(EncHostSession *s, const uint8_t *bytes, uint32_t len, bool started = false)
 {
   const uint64_t end = nowMs() + kQueueRetryWaitMs;
   for (;;) {
-    if (sendRaw(s->cb, bytes, len)) return true;
     IOLockLock(s->lock);
-    const bool stop = s->stopping || s->invalidating || s->firstError;
+    const bool stop = s->destroying || (!started && (s->stopping || s->firstError));
     IOLockUnlock(s->lock);
+    if (!stop && sendRaw(s->cb, bytes, len)) return true;
     if (stop || nowMs() >= end) return false;
     // Retry while Guest dequeue thread drains IOSharedDataQueue (QueueBytes=256 KiB).
     IOSleep(kWorkerPollMs);
@@ -396,6 +400,7 @@ void encWorker(void *arg, wait_result_t)
 {
   EncHostSession *s = static_cast<EncHostSession *>(arg);
   thread_set_thread_name(current_thread(), "sm8750-video-enc");
+  bool truncated = false;
 
   for (;;) {
     const uint32_t seen = sm8750_video_native_event_seq();
@@ -473,7 +478,13 @@ void encWorker(void *arg, wait_result_t)
           const bool admitted = !s->stopping && !s->invalidating && !s->firstError &&
                                 s->guest.begin(reqId, cc("Efds"), nowMs());
           IOLockUnlock(s->lock);
-          if (!admitted || !sendWithBackpressure(s, s->chunkBuf, efdsLen)) { noteFailure(s, 47, kEncodeMalfunction); break; }
+          if (!admitted || !sendWithBackpressure(s, s->chunkBuf, efdsLen)) {
+            IOLockLock(s->lock);
+            s->guest.clear();
+            IOLockUnlock(s->lock);
+            noteFailure(s, 47, kEncodeMalfunction);
+            break;
+          }
 
           int repErr = kEncodeMalfunction;
           if (!waitGuestReply(s, reqId, cc("Efds"), repErr) || repErr) {
@@ -497,10 +508,30 @@ void encWorker(void *arg, wait_result_t)
         IOLockUnlock(s->lock);
         if (!admitted) { noteFailure(s, 50, kEncodeMalfunction); break; }
 
+        // A fragmented message must finish before any cleanup messages.
+        uint32_t delivered = 0;
         const bool sent = enc::emitEemt(
           s->uuid, eemtReq, copy.token, 0, 1u, copy.inputUuid,
           s->sbufScratch, sbufLen, s->chunkBuf,
-          [&](const uint8_t *bytes, uint32_t len, bool) { return sendWithBackpressure(s, bytes, len); });
+          [&](const uint8_t *bytes, uint32_t len, bool final) {
+            Param slice;
+            if (!param(bytes, len, cc(",sbf"), slice) || slice.type != cc("=sbf") ||
+                !slice.size || slice.size > sbufLen - delivered ||
+                final != (slice.size == sbufLen - delivered)) return false;
+            if (!sendWithBackpressure(s, bytes, len, delivered != 0)) return false;
+            delivered += slice.size;
+            return true;
+          });
+        IOLockLock(s->lock);
+        if (sent) {
+          if (FrameSlot *frame = findSlotByToken(s, copy.token)) frame->emitted = true;
+        } else {
+          s->guest.clear();
+          // A standalone drop cannot terminate the guest's partial sample.
+          truncated = delivered != 0;
+          if (truncated) s->closeError = kEncodeMalfunction;
+        }
+        IOLockUnlock(s->lock);
         if (!sent) { noteFailure(s, 51, kEncodeMalfunction); break; }
 
         int repErr = kEncodeMalfunction;
@@ -601,51 +632,59 @@ void encWorker(void *arg, wait_result_t)
 
   // Fail-closed cleanup on exit.
   IOLockLock(s->lock);
-  const bool invalidated = s->invalidating;
   const int err = s->firstError ? s->firstError : kEncodeMalfunction;
+  const int dropErr = s->invalidating && !s->firstError ? 0 : err;
   s->stopping = true;
-  s->guest.cancel();
+
+  // A full shared queue can refuse the held admissions and drops behind
+  // a large sample. Share one retry budget and release the lock between
+  // attempts so replies and destroy can still enter.
+  auto sendUntil = [&](uint64_t end, auto send) {
+    while (!s->destroying) {
+      if (send()) return true;
+      if (nowMs() >= end) break;
+      IOLockUnlock(s->lock);
+      IOSleep(kWorkerPollMs);
+      IOLockLock(s->lock);
+    }
+    return false;
+  };
+  const uint64_t sendDeadline = nowMs() + kQueueRetryWaitMs;
   const bool finishPending = s->completeWanted;
   const uint64_t finishReq = s->completeRequest;
   s->completeWanted = false;
   for (auto &f : s->slots) {
-    if (f.state == FrameSlot::Admitting && f.efrmReq) {
-      Header h;
-      h.type = cc("efrm");
-      h.request = f.efrmReq;
-      memcpy(h.uuid, s->uuid, 16);
-      f.state = FrameSlot::Free;
-      f.efrmReq = 0;
-      if (s->pendingCount) --s->pendingCount;
-      IOLockUnlock(s->lock);
-      sendStatus(s->cb, h, err);
-      IOLockLock(s->lock);
-    } else if (f.state != FrameSlot::Free) {
-      const FrameSlot drop = f;
-      f.state = FrameSlot::Free;
-      if (s->pendingCount) --s->pendingCount;
-      if (!invalidated) {
-        IOLockUnlock(s->lock);
-        (void)enc::emitEemt(
-          s->uuid, s->nextRequest++, drop.token, err, 3u, drop.inputUuid,
-          nullptr, 0, s->chunkBuf,
-          [&](const uint8_t *bytes, uint32_t len, bool) { return sendRaw(s->cb, bytes, len); });
-        IOLockLock(s->lock);
-      }
-    }
+    if (f.state == FrameSlot::Free) continue;
+    const bool admitted = f.state != FrameSlot::Admitting ||
+                          sendUntil(sendDeadline, [&] {
+                            return answerEfrmAdmission(s, f, f.efrmReq, truncated ? kEncodeMalfunction : 0);
+                          });
+    f.state = FrameSlot::Free;
+    if (s->pendingCount) --s->pendingCount;
+    if (s->destroying || truncated || f.emitted) continue;
+    if (!admitted) { s->closeError = kEncodeMalfunction; continue; }
+    const uint64_t id = s->nextRequest++;
+    if (enc::emitEemt(s->uuid, id, f.token, dropErr, 3u, f.inputUuid, nullptr, 0, s->chunkBuf,
+                      [&](const uint8_t *bytes, uint32_t len, bool) {
+                        return sendUntil(sendDeadline, [&] { return sendRaw(s->cb, bytes, len); });
+                      }))
+      f.dropRequest = id;
+    else
+      s->closeError = kEncodeMalfunction;
   }
-  IOLockUnlock(s->lock);
-
   if (finishPending) {
     Header h;
     h.type = cc("ecfr");
     h.request = finishReq;
     memcpy(h.uuid, s->uuid, 16);
-    sendStatus(s->cb, h, err);
+    if (!sendUntil(sendDeadline, [&] { return sendStatus(s->cb, h, err); }))
+      s->closeError = kEncodeMalfunction;
   }
+  IOLockUnlock(s->lock);
   if (s->native) {
     sm8750_video_native_enc_cancel(s->native);
-    s->closeError = sm8750_video_native_enc_close(s->native);
+    const int rc = sm8750_video_native_enc_close(s->native);
+    if (rc) s->closeError = rc;
     IOLog("Sm8750VideoVTEnc: worker close session %08x status %d frames-in %u frames-out %u\n",
           s->native, s->closeError, s->framesIn, s->framesOut);
     s->native = 0;
@@ -653,8 +692,42 @@ void encWorker(void *arg, wait_result_t)
   if (s->avccScratch) { IOFree(s->avccScratch, s->avccScratchCap); s->avccScratch = nullptr; }
   if (s->sbufScratch) { IOFree(s->sbufScratch, s->sbufScratchCap); s->sbufScratch = nullptr; }
 
+  // Keep the worker (and hence the session) alive while the selector drains
+  // the original request and the per-frame drops in any order. One deadline
+  // covers the entire batch. Destroy cancels the wait before joining us.
+  const uint64_t deadline = nowMs() + kGuestReplyWaitMs;
   IOLockLock(s->lock);
+  for (;;) {
+    const uint32_t seen = sm8750_video_native_event_seq();
+    bool pending = s->estaPending || (s->guest.type && !s->guest.replied);
+    for (const auto &f : s->slots) pending |= f.dropRequest != 0;
+    if (!pending || s->destroying) break;
+    if (nowMs() >= deadline) { s->closeError = kEncodeMalfunction; break; }
+    IOLockUnlock(s->lock);
+    sm8750_video_native_wait(seen, deadline * 1000ull);
+    IOLockLock(s->lock);
+  }
+  s->guest.cancel();
+  s->estaPending = false;
+  for (auto &f : s->slots) f.dropRequest = 0;
   s->nativePrepared = false;
+  if (s->invalidating && !s->destroying) {
+    Header h;
+    h.type = cc("einv");
+    h.request = s->invalidateRequest;
+    memcpy(h.uuid, s->uuid, 16);
+    const int status = s->closeError ? kEncodeMalfunction : 0;
+    // There is no later selector call guaranteed to retry this reply.
+    // Keep ownership until enqueue or destroy, backing off after the queue budget.
+    const uint64_t end = nowMs() + kQueueRetryWaitMs;
+    while (!s->destroying && !sendStatus(s->cb, h, status)) {
+      const uint32_t seen = sm8750_video_native_event_seq();
+      const uint64_t now = nowMs();
+      IOLockUnlock(s->lock);
+      sm8750_video_native_wait(seen, (now + (now < end ? kWorkerPollMs : kHoldReplyMs)) * 1000ull);
+      IOLockLock(s->lock);
+    }
+  }
   s->workerRunning = false;
   IOLockWakeup(s->lock, &s->workerRunning, false);
   IOLockUnlock(s->lock);
@@ -665,7 +738,7 @@ void teardownEncSession(EncHostSession *s)
 {
   if (!s) return;
   IOLockLock(s->lock);
-  s->invalidating = true;
+  s->destroying = true;
   s->stopping = true;
   IOLockWakeup(s->lock, &s->busyWake, false);
   sm8750_video_native_wake();
@@ -782,10 +855,18 @@ int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
   if (h.flags == FlagGuestReply) {
     if (!s || memcmp(s->uuid, h.uuid, 16) != 0) return -1;
     int32_t err = 0;
-    paramS32(m, n, cc(",err"), err);
+    const bool hasStatus = paramS32(m, n, cc(",err"), err);
+    // An Eemt ACK carries a single 16-byte parameter header and 32-bit status.
+    if (h.type == cc("Eemt") && (!hasStatus || n != HeaderBytes + 16 + sizeof(err))) return -1;
     if (h.type == cc("Epba")) {
       uint32_t dropSid = 0;
       IOLockLock(s->lock);
+      if (s->invalidating && s->estaPending && s->epbaRequest == h.request) {
+        s->estaPending = false;
+        IOLockUnlock(s->lock);
+        sm8750_video_native_wake();
+        return 0;
+      }
       const bool match = s->estaPending && s->epbaRequest == h.request && !s->stopping;
       const uint64_t estaReq = s->estaRequest;
       if (match) {
@@ -809,10 +890,16 @@ int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
       return 0;
     }
     IOLockLock(s->lock);
-    const bool expected = s->guest.matches(h.request, h.type) && !s->guest.expired(nowMs()) && !s->stopping;
+    bool expected = (s->stopping || !s->guest.expired(nowMs())) && s->guest.reply(h.request, h.type);
     if (expected) {
       s->guestReplyErr = err;
-      s->guest.reply(h.request, h.type);
+    } else if (h.type == cc("Eemt") && h.request) {
+      for (auto &f : s->slots) {
+        if (f.dropRequest != h.request) continue;
+        f.dropRequest = 0;
+        expected = true;
+        break;
+      }
     }
     IOLockUnlock(s->lock);
     if (expected) sm8750_video_native_wake();
@@ -1080,6 +1167,10 @@ int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
       slot->efrmDeadline = nowMs() + kHoldReplyMs;
     } else {
       sent = answerEfrmAdmission(s, *slot, h.request);
+      if (!sent) {
+        slot->state = FrameSlot::Free;
+        --s->pendingCount;
+      }
     }
     IOLockUnlock(s->lock);
     sm8750_video_native_wake();
@@ -1115,10 +1206,28 @@ int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
     sm8750_video_native_wake();
     break;
   }
-  case cc("einv"):
-    teardownEncSession(s);
-    sendStatus(*cb, h, s->closeError ? kEncodeMalfunction : 0);
+  case cc("einv"): {
+    IOLockLock(s->lock);
+    if (s->invalidating) {
+      const bool duplicate = h.request == s->invalidateRequest;
+      IOLockUnlock(s->lock);
+      if (!duplicate) sendStatus(*cb, h, kBadState);
+      break;
+    }
+    s->invalidating = true;
+    s->invalidateRequest = h.request;
+    s->stopping = true;
+    const bool running = s->workerRunning;
+    IOLockUnlock(s->lock);
+    if (running) {
+      sm8750_video_native_wake();
+    } else if (!startEncWorker(s)) {
+      // Even before the first frame Epba may need asynchronous draining.
+      teardownEncSession(s);
+      if (!sendStatus(*cb, h, kEncodeMalfunction)) return kEncodeMalfunction;
+    }
     break;
+  }
   case cc("-enc"):
     sm8750_video_vtenc_destroy(sessionSlot);
     break;

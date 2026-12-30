@@ -87,7 +87,8 @@ inline kern_return_t kernel_thread_start(thread_continue_t fn, void *arg, thread
   return KERN_SUCCESS;
 }
 
-struct OSObject {
+class OSObject {
+public:
   virtual ~OSObject() = default;
   void retain() {}
   void release() { delete this; }
