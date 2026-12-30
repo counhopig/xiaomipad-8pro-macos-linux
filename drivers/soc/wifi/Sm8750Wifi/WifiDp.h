@@ -94,6 +94,24 @@ struct DpMpduMeta {
   uint8_t addr3[6] = {};
 };
 
+// The ring and AWDL classifier must agree on which 802.3 lengths can continue an aggregate.
+constexpr uint8_t kAwdlAppleSnap[8] = {0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2, 0x08, 0x00};
+constexpr uint32_t kAwdlDataHdrBytes = 8;
+constexpr uint32_t kAwdlSnapAndDataBytes = sizeof(kAwdlAppleSnap) + kAwdlDataHdrBytes;  // 16
+constexpr uint32_t kAwdlMaxPayloadBytes = 1500;
+
+inline bool awdlValidSubframeLength(uint32_t declared, uint32_t available)
+{
+  return declared >= kAwdlSnapAndDataBytes && declared <= available &&
+         declared <= kAwdlSnapAndDataBytes + kAwdlMaxPayloadBytes;
+}
+
+// An AWDL header can span polls on REO2SW1, but never authorizes an en0 subframe.
+struct DpAwdlAmsdu {
+  DpMpduMeta mpdu;
+  bool active = false;
+};
+
 // What the descriptor says about a received MSDU, for AWDL's classifier and en0's isolation check while AWDL receives.
 struct DpRxMeta {
   uint16_t peerId = 0xffffu;
@@ -158,6 +176,7 @@ struct Dp {
   HttRx *rx = nullptr;             // the refill ring the receive buffers go back into
   bool planned = false, programmed = false, txReady = false, rxInContinuation = false, rxAmsduActive = false;
   DpMpduMeta rxAmsduMpdu;
+  DpAwdlAmsdu rxAwdlAmsdu;
   uint8_t bssid[6] = {};           // the station's access point, for the group frames' counts
   uint32_t vdevId = 0, pdevId = 0, bank = 0, tclMetadata = 0, searchIndex = 0, cacheSet = 0, tid = 0;
   uint32_t writes = 0;
@@ -427,6 +446,7 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint64_t msiAddress, uint3
   dp.rxInContinuation = false;
   dp.rxAmsduActive = false;
   dp.rxAmsduMpdu = DpMpduMeta{};
+  dp.rxAwdlAmsdu = {};
   for (uint32_t block = 0; block < kDpBlocks; ++block) {
     if (block > lastBlock) return;
     trace(block);
@@ -518,6 +538,7 @@ inline void dpTxStop(Dp &dp)
   dp.rxInContinuation = false;
   dp.rxAmsduActive = false;
   dp.rxAmsduMpdu = DpMpduMeta{};
+  dp.rxAwdlAmsdu = {};
 }
 
 // The receive DMA's ring selection for radio buffer ring `radio` (0, 1): what this chip's host sends for each of them — data
@@ -878,7 +899,7 @@ inline bool deliverEn0(Dp &dp, const uint8_t *va, bool first, bool last, bool al
 // DMA released, which an unencrypted AWDL peer's are) the decryption and TKIP MIC errors pass. Station counters untouched.
 template <class DeliverEx>
 inline bool deliverOther(const uint8_t *va, bool first, bool last, bool continuation, bool relaxCrypto, bool fromErrDst,
-                         DeliverEx &deliverEx)
+                         DeliverEx &deliverEx, DpAwdlAmsdu *amsdu = nullptr)
 {
   const uint32_t info14 = get32(va + kRxDescInfo14), info13 = get32(va + kRxDescInfo13);
   const uint32_t info5 = get16(va + kRxDescInfo5);
@@ -887,12 +908,33 @@ inline bool deliverOther(const uint8_t *va, bool first, bool last, bool continua
   const uint32_t decap = decapOf(va);
   const uint32_t errors = relaxCrypto ? kRxDescErrors & ~((1u << 29) | (1u << 28)) : kRxDescErrors;
   const uint32_t minLen = (decap == kRxDecapNativeWifi || decap == kRxDecapRaw) ? 24u : 14u;
-  if (!(info14 & kRxDescMsduDone) || (info13 & errors) || (info13 & kRxDescNullData) || continuation) return false;
-  if (length < minLen || kRxDescBytes + pad + length > kRxBufferBytes) return false;
+  if (!(info14 & kRxDescMsduDone) || (info13 & errors) || (info13 & kRxDescNullData) || continuation ||
+      length < minLen || kRxDescBytes + pad + length > kRxBufferBytes ||
+      (amsdu && decap == kRxDecap8023 && (get16(va + kRxDescInfo7) & kRxDescAmsduParserErr))) {
+    if (amsdu) *amsdu = {};
+    return false;
+  }
+  const uint8_t *frame = va + kRxDescBytes + pad;
   DpRxMeta meta;
-  extractRxMeta(meta, va, va, first, last);
+  if (amsdu && amsdu->active && !first && decap == kRxDecap8023) {
+    extractRxMetaWithMpdu(meta, amsdu->mpdu, va, first, last);
+    // FromDS on this MSDU rules out AWDL, but cannot establish en0 eligibility.
+    meta.fromDs = meta.fromDs || ((info5 & kRxDescInfo5FromDs) != 0);
+  } else {
+    extractRxMeta(meta, va, va, first, last);
+  }
+  if (amsdu) {
+    // The classifier rejects a truncated subframe. Do not carry its MPDU into the next one.
+    if (last || decap != kRxDecap8023 ||
+        !awdlValidSubframeLength((uint32_t(frame[12]) << 8) | frame[13], length - 14u)) {
+      *amsdu = {};
+    } else if (first) {
+      captureMpduMeta(amsdu->mpdu, meta);
+      amsdu->active = true;
+    }
+  }
   meta.fromErrDst = fromErrDst;
-  deliverEx(kDpRxOther, meta, va + kRxDescBytes + pad, length);
+  deliverEx(kDpRxOther, meta, frame, length);
   return true;
 }
 
@@ -970,6 +1012,7 @@ inline void dpAwdlRx(Dp &dp, bool on)
     // leak sub1 into unfiltered dpPoll on the next turn (and vice versa).
     dp.rxAmsduActive = false;
     dp.rxAmsduMpdu = DpMpduMeta{};
+    dp.rxAwdlAmsdu = {};
   }
 }
 
@@ -979,6 +1022,7 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
 {
   uint32_t seen = 0;
   if (!dp.programmed) return 0;
+  if (!allowNonEth && dp.rxAwdlAmsdu.active) dp.rxAwdlAmsdu = {};
   auto en0 = [&](const uint8_t *va, bool first, bool last, bool allowAmsdu, bool fromErrDst, DpMpduMeta *amsduMpdu,
                  bool hasAmsduMpdu) {
     if constexpr (Awdl) return deliverEn0(dp, va, first, last, allowAmsdu, fromErrDst, amsduMpdu, hasAmsduMpdu, deliverEx);
@@ -1002,6 +1046,7 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
       if (info0 & kDpReoBufTypeLinkDesc) {   // a link descriptor on the data ring: not ours to read at this level
         dp.rxAmsduActive = false;
         dp.rxAmsduMpdu = DpMpduMeta{};
+        dp.rxAwdlAmsdu = {};
         ++dp.st.rxLinkDesc;
         continue;
       }
@@ -1023,6 +1068,7 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
       if (!rx || cookie + 1 >= kRxRefillEntries || addrOf(e) != rx->refillBus[cookie]) {
         dp.rxAmsduActive = false;
         dp.rxAmsduMpdu = DpMpduMeta{};
+        dp.rxAwdlAmsdu = {};
         ++dp.st.rxBadCookie;
         continue;
       }
@@ -1030,12 +1076,14 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
       if (Awdl && allowNonEth && va && decapOf(va) != kRxDecapEthernet) {
         dp.rxAmsduActive = false;
         dp.rxAmsduMpdu = DpMpduMeta{};
-        if (!inCont) deliverOther(va, first, last, false, false, false, deliverEx);
+        deliverOther(va, first, last, inCont, false, false, deliverEx, &dp.rxAwdlAmsdu);
       } else if (inCont || (!first && !dp.rxAmsduActive)) {
         dp.rxAmsduActive = false;
         dp.rxAmsduMpdu = DpMpduMeta{};
+        dp.rxAwdlAmsdu = {};
         ++dp.st.rxMulti;
       } else {
+        if (dp.rxAwdlAmsdu.active) dp.rxAwdlAmsdu = {};
         const bool delivered = va && en0(va, first, last, true, false, &dp.rxAmsduMpdu, dp.rxAmsduActive);
         dp.rxAmsduActive = delivered && !last;
         if (!dp.rxAmsduActive) dp.rxAmsduMpdu = DpMpduMeta{};
@@ -1136,9 +1184,11 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
     bool moved = false;
     bool amsduOk = false;   // en0's A-MSDU state within one MPDU, as on REO2SW1 (CVE-2020-24588)
     DpMpduMeta errAmsduMpdu;
+    DpAwdlAmsdu errAwdlAmsdu;
     auto resetErrAmsdu = [&]() {
       amsduOk = false;
       errAmsduMpdu = DpMpduMeta{};
+      errAwdlAmsdu = {};
     };
     auto maybeDeliver = [&](const uint8_t *va, uint32_t rxdmaPush, uint32_t rxdmaErr, bool fatalErr, bool isFirst,
                             bool isLast, bool cont) {
@@ -1166,13 +1216,15 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
                                                                                         : get16(va + kRxDescMpduFctrl);
       bool delivered = false;
       if (cleanEth) {
+        errAwdlAmsdu = {};
         if (!cont && (isFirst || amsduOk))
           delivered = en0(va, isFirst, isLast, true, true, &errAmsduMpdu, amsduOk);
         amsduOk = delivered && !isLast;
         if (!amsduOk) errAmsduMpdu = DpMpduMeta{};
       } else {
-        resetErrAmsdu();
-        delivered = deliverOther(va, isFirst, isLast, cont, true, true, deliverEx);
+        amsduOk = false;
+        errAmsduMpdu = DpMpduMeta{};
+        delivered = deliverOther(va, isFirst, isLast, cont, true, true, deliverEx, &errAwdlAmsdu);
       }
       if (delivered) ++dp.st.errDstDelivered;
     };

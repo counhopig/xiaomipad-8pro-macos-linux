@@ -9,17 +9,13 @@
 namespace sm8750wifi {
 
 constexpr uint8_t kAwdlDefaultBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
-constexpr uint8_t kAwdlAppleSnap[8] = {0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2, 0x08, 0x00};
 constexpr uint8_t kRfc1042SnapPrefix[6] = {0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00};
 constexpr uint8_t kAwdlActionCategoryVendor = 0x7f;
 constexpr uint8_t kAwdlActionType = 0x08;
 constexpr uint8_t kAwdlActionVersion = 0x10;
 constexpr uint8_t kAwdlActionSubtypePsf = 0x00;
 constexpr uint8_t kAwdlActionSubtypeMif = 0x03;
-constexpr uint32_t kAwdlDataHdrBytes = 8;
-constexpr uint32_t kAwdlSnapAndDataBytes = sizeof(kAwdlAppleSnap) + kAwdlDataHdrBytes;  // 16
 constexpr uint32_t kAwdlNativeWifiHdrBytes = 24;
-constexpr uint32_t kAwdlMaxPayloadBytes = 1500;
 constexpr uint32_t kAwdlMaxAmsduSubframes = 16;
 constexpr uint32_t kAwdlMaxNativeWifiFrameBytes =
     kAwdlNativeWifiHdrBytes + kAwdlSnapAndDataBytes + kAwdlMaxPayloadBytes;  // 1540
@@ -165,7 +161,7 @@ inline bool awdlClassifyRxData(const DpRxMeta &meta, const uint8_t *frame, uint3
       // Only accept DIX decap for >1500B A-MSDU subframe lengths matching exact remaining bytes.
       if (lenOrType <= 1500u || lenOrType != rem) return false;
     } else {
-      if (lenOrType < kAwdlSnapAndDataBytes || lenOrType > rem) return false;
+      if (!awdlValidSubframeLength(lenOrType, rem)) return false;
     }
     const uint32_t payloadLen = lenOrType - kAwdlSnapAndDataBytes;
     if (payloadLen > kAwdlMaxPayloadBytes) return false;
