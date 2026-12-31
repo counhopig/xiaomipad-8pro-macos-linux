@@ -86,7 +86,7 @@ namespace {
 
 struct Args {
   uint32_t level, lid, powerKey, kbd, holdoffMs, displayTick, keyboardLid, thermal, thermalGpuMhz, sleep,
-      sleepWake, lidSleepAC;
+      sleepWake, lidSleepAC, hallSim;
 };
 Args gArgs;
 
@@ -110,6 +110,7 @@ void readArgs()
   gArgs.displayTick = bootArg("sm8750-policy-display-tick", 0) == 1 ? 1 : 0;
   // The other drivers' own arguments, read here as they read them (no call needed): PianoKeyboard's clamshell mode, Sm8750Thermal's
   // level and passive GPU ceiling.
+  gArgs.hallSim = bootArg("piano-keyboard-hall-sim", 0);
   gArgs.keyboardLid = bootArg("piano-keyboard-lid", 0);
   gArgs.thermal = clampArg(bootArg("sm8750-thermal", 0), 0, 2);
   gArgs.thermalGpuMhz = clampArg(bootArg("sm8750-thermal-gpu-mhz", 160), 100, 1100);
@@ -248,7 +249,8 @@ class Sm8750Policy : public IOService {
   void adoptDisplay(IOService *service);
   IOService *copyDisplay(bool *marked);
   Inputs gather(bool readProfiles);
-  void perform(const Actions &a, const Inputs &in, bool fromThread, uint64_t eventMs);
+  WakeEdge wakeEdge();
+  void perform(const Actions &a, const Inputs &in, bool fromThread, WakeEdge edge);
   Result call(const char *service, const char *function, uint32_t value);
   Result gpuCall(uint32_t khz, uint32_t *client);
   void describe(const Inputs &in, const View &v);
@@ -260,14 +262,17 @@ class Sm8750Policy : public IOService {
   uint32_t fPending = 0;
   IOService *fKeyboard = nullptr, *fPowerSource = nullptr, *fGpu = nullptr;   // retained once found
   // NativeGopDisplay (the panel's): retained once found, its messages listened to; one with sm8750-display-power-messages replaces
-  // one without (D6's second instance shares the class and publishes no display power). Under fDisplayLock, which no handler takes.
+  // one without (D6's second instance shares the class and publishes no display power). Under fDisplayLock, never nested with fLock.
   IOLock *fDisplayLock = nullptr;
   IOService *fDisplay = nullptr;
   IONotifier *fDisplayInterest = nullptr;
   bool fDisplayMarked = false;
   volatile uint32_t fDisplayMessages = 0;   // sm8750-display-power messages received
   bool fDisplayPollLogged = false;
-  volatile uint32_t fStatusRises = 0, fRootClamshell = 0, fRootClamshellSeen = 0;
+  // Coalesce each source independently under fLock, keeping time and epoch together.
+  WakeEdge fRise{}, fHall{};
+  uint32_t fStatusRises = 0;
+  volatile uint32_t fRootClamshell = 0, fRootClamshellSeen = 0;
   uint32_t fStatusRisesSeen = 0;
   // PM general interest publishes the actual entry time, zero on abort/resume.
   uint64_t fSleepEnterMs = 0;
@@ -427,8 +432,22 @@ IOReturn Sm8750Policy::interest(void *target, void *ref, UInt32 type, IOService 
     // PianoKeyboard sets the property, then messages its name: a rising gpio95 is counted here, so a quick 0 -> 1 -> 0 between two
     // turns of the thread is not lost.
     const char *name = static_cast<const char *>(arg);
-    if (name && !strcmp(name, "piano-keyboard-status") && numberProperty(provider, "piano-keyboard-status") == 1)
-      __atomic_add_fetch(&self->fStatusRises, 1u, __ATOMIC_ACQ_REL);
+    const bool status = name && !strcmp(name, "piano-keyboard-status") && numberProperty(provider, "piano-keyboard-status") == 1;
+    const bool hall = name && !strcmp(name, "piano-keyboard-hall");
+    if (status || hall) {
+      WakeEdge edge = self->wakeEdge();
+      // Simulated hall changes publish the same property. Keep ordinary policy only.
+      if (hall && gArgs.hallSim == 1) edge.displayOff = false;
+      const bool open = hall && numberProperty(provider, "piano-keyboard-hall") == 1;
+      IOLockLock(self->fLock);
+      if (status) {
+        self->fRise = edge;
+        ++self->fStatusRises;
+      } else {
+        self->fHall = open ? edge : WakeEdge{};
+      }
+      IOLockUnlock(self->fLock);
+    }
     self->kick(kKeyboard);
     return kIOReturnSuccess;
   }
@@ -507,6 +526,18 @@ IOService *Sm8750Policy::copyDisplay(bool *marked)
   return d;
 }
 
+WakeEdge Sm8750Policy::wakeEdge()
+{
+  WakeEdge edge{__atomic_load_n(&fSleepEnterMs, __ATOMIC_ACQUIRE), nowMs(), false};
+  if (edge.enter) {
+    bool marked;
+    IOService *display = copyDisplay(&marked);
+    edge.displayOff = numberProperty(display, "sm8750-display-power") == 0;
+    OSSafeReleaseNULL(display);
+  }
+  return edge;
+}
+
 // Every input, fresh. Cheap: a few registry property reads.
 Inputs Sm8750Policy::gather(bool readProfiles)
 {
@@ -577,7 +608,7 @@ Result Sm8750Policy::gpuCall(uint32_t khz, uint32_t *client)
   return r == kIOReturnSuccess ? Result::taken : Result::unsupported;
 }
 
-void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread, uint64_t eventMs)
+void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread, WakeEdge edge)
 {
   IOPMrootDomain *root = getPMRootDomain();
   const char *would = fConfig.act ? "" : "would send ";
@@ -590,15 +621,23 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread, 
         note("root domain: %s%s (%s)", would, rootName(x.value), x.why);
         break;
       case Kind::userActive:
-        __atomic_add_fetch(&fUserActive, 1u, __ATOMIC_RELAXED);
+      case Kind::lidWake:
         if (fConfig.act && root) {
-          const uint64_t enter = __atomic_load_n(&fSleepEnterMs, __ATOMIC_ACQUIRE);
-          if (in.sleepOn && cancelSleep(enter, eventMs, in.lid, x.value))
-            static_cast<IOService *>(root)->callPlatformFunction("sm8750-user-wake", false,
-                reinterpret_cast<void *>(uintptr_t(enter)), nullptr, nullptr, nullptr);
-          root->requestUserActive(this, x.why);
+          if (edge.enter && edge.enter == __atomic_load_n(&fSleepEnterMs, __ATOMIC_ACQUIRE)) {
+            IOService *service = static_cast<IOService *>(root);
+            void *token = reinterpret_cast<void *>(uintptr_t(edge.enter));
+            if (in.sleepOn && cancelSleep(edge.enter, edge.ms, in.lid, x.value))
+              service->callPlatformFunction("sm8750-user-wake", false, token, nullptr, nullptr, nullptr);
+            else if (promoteDarkWake(edge, in, x.value))
+              service->callPlatformFunction("sm8750-dark-wake", false, token, reinterpret_cast<void *>(uintptr_t(edge.ms)),
+                                            reinterpret_cast<void *>(uintptr_t(x.value)), nullptr);
+          }
         }
-        note("root domain: %s (%s): the display wakes", fConfig.act ? "user active requested" : "would request user active", x.why);
+        if (x.kind == Kind::userActive) {
+          __atomic_add_fetch(&fUserActive, 1u, __ATOMIC_RELAXED);
+          if (fConfig.act && root) root->requestUserActive(this, x.why);
+          note("root domain: %s (%s): the display wakes", fConfig.act ? "user active requested" : "would request user active", x.why);
+        }
         break;
       case Kind::thermalProfile: {
         ++fProfileCalls;
@@ -708,6 +747,8 @@ void Sm8750Policy::run()
       clock_interval_to_deadline(tick, kMillisecondScale, &deadline);
       if (IOLockSleepDeadline(fLock, &fPending, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
     }
+    WakeEdge rise = fRise;
+    const uint32_t rises = fStatusRises;
     const uint32_t bits = fPending;
     fPending = 0;
     IOLockUnlock(fLock);
@@ -730,18 +771,23 @@ void Sm8750Policy::run()
         note("Sm8750Gpu publishes no sm8750-gpu-ceiling-clients (one shared slot): Power Saver's ceiling is never written over "
              "Sm8750Thermal's passive one (breadcrumb read, a 5 s tick while ours is in, put back after a race)");
     }
-    const Actions a = fEngine.step(in, now);
-    perform(a, in, true, now);
+    IOLockLock(fLock);
+    const WakeEdge hall = fHall;
+    if (in.lid == Lid::open) fHall = {};
+    IOLockUnlock(fLock);
+    const Actions a = fEngine.step(in, now, hall.ms != 0);
+    perform(a, in, true, hall);
     // gpio95 rising since the last turn: a display wake if the rules allow it.
-    const uint32_t rises = __atomic_load_n(&fStatusRises, __ATOMIC_ACQUIRE);
     if (rises != fStatusRisesSeen) {
       fStatusRisesSeen = rises;
       Actions out;
       const char *why = "";
+      // Preserve ordinary activity at drain. Only promote a rise already outside holdoff at the edge.
+      if (!fEngine.keyboardReady(rise.ms)) rise.displayOff = false;
       const bool wake = fEngine.keyboardRise(in, now, out, &why);
       if (wake) ++fKbdWakes;
       if (wake || logged(rises)) note("keyboard: gpio95 rising (%u): %s", rises, why);
-      perform(out, in, true, now);
+      perform(out, in, true, rise);
     }
     const uint32_t seen = __atomic_load_n(&fRootClamshellSeen, __ATOMIC_ACQUIRE);
     if (seen != clamshellSeen) {
@@ -777,17 +823,17 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
                                            void *param3, void *param4)
 {
   if (functionName && functionName->isEqualTo("sm8750-policy-power-key")) {
-    const uint64_t event = nowMs();
+    const WakeEdge edge = wakeEdge();
     const Inputs in = gather(false);
     Actions out;
     const char *why = "";
     const uint32_t held = uint32_t(uintptr_t(param1));
-    const Key k = fEngine.powerKey(in, held, out, &why, __atomic_load_n(&fSleepEnterMs, __ATOMIC_ACQUIRE), event);
+    const Key k = fEngine.powerKey(in, held, out, &why, edge.enter, edge.ms);
     const uint32_t n = __atomic_add_fetch(&fKeys, 1u, __ATOMIC_ACQ_REL);
     if (logged(n))
       note("power key: short press (%u ms), display %s: %s%s", held, screenName(in.screen), why,
            k == Key::passThrough ? " (macOS's HID Power usage)" : "");
-    perform(out, in, false, event);
+    perform(out, in, false, edge);
     return k == Key::passThrough ? kIOReturnUnsupported : kIOReturnSuccess;
   }
   if (functionName && functionName->isEqualTo("sm8750-policy-keyboard-wake")) {

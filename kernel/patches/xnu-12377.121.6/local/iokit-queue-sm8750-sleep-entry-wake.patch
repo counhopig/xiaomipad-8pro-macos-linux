@@ -16,17 +16,18 @@ diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
 index 5b10f06..c091027 100644
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
-@@ -194,7 +194,8 @@ enum {
+@@ -194,7 +194,9 @@ enum {
  	kPowerEventSetDisplayPowerOn,              // 14
  	kPowerEventPublishWakeType,                // 15
  	kPowerEventAOTEvaluate,                    // 16
 -	kPowerEventRunModeRequest                  // 17
 +	kPowerEventRunModeRequest,                 // 17
-+	kPowerEventSm8750UserWake
++	kPowerEventSm8750UserWake,
++	kPowerEventSm8750DarkWake
  };
  
  // For evaluatePolicy()
-@@ -533,6 +534,11 @@ static IOPMrootDomain * gRootDomain;
+@@ -533,6 +535,11 @@ static IOPMrootDomain * gRootDomain;
  #if defined(XNU_VM_GUEST) && defined(__arm64__)
  /* piano (k27 0062): suspend-to-idle (osfmk/arm64/sm8750_pm.c, UniXNU-piano docs/power.md) */
  extern "C" bool sm8750_sleep_enabled(void);
@@ -38,7 +39,7 @@ index 5b10f06..c091027 100644
  extern "C" int sm8750_s2idle_last_reason(void);
  extern "C" const char *sm8750_s2idle_reason_name(int reason);
  extern "C" void sm8750_sleep_system_up(void (*request_sleep)(void));
-@@ -4033,8 +4039,12 @@ IOPMrootDomain::tellChangeUp( unsigned long stateNum )
+@@ -4033,8 +4040,12 @@ IOPMrootDomain::tellChangeUp( unsigned long stateNum )
  			NULL, NULL, NULL);
  
  		if (getPowerState() == ON_STATE) {
@@ -53,7 +54,7 @@ index 5b10f06..c091027 100644
  				// rdar://problem/50363791
  				// If system is in dark wake and sleep is cancelled, do not
  				// send SystemWillPowerOn/HasPoweredOn messages to kernel
-@@ -4054,6 +4064,9 @@ IOPMrootDomain::tellChangeUp( unsigned long stateNum )
+@@ -4054,6 +4065,9 @@ IOPMrootDomain::tellChangeUp( unsigned long stateNum )
  
  		tracePoint( kIOPMTracePointWakeApplications );
  		tellClients( kIOMessageSystemHasPoweredOn );
@@ -63,7 +64,7 @@ index 5b10f06..c091027 100644
  	} else if (stateNum == AOT_STATE) {
  		if (getPowerState() == AOT_STATE) {
  			// Sleep was cancelled by idle cancel or revert
-@@ -4556,6 +4569,9 @@ IOPMrootDomain::willNotifyPowerChildren( IOPMPowerStateIndex newPowerState )
+@@ -4556,6 +4570,9 @@ IOPMrootDomain::willNotifyPowerChildren( IOPMPowerStateIndex newPowerState )
  #if defined(XNU_VM_GUEST) && defined(__arm64__)
  		/* piano (k27 0064): the drivers go down next; from here until the freeze one of them may cancel this suspend */
  		sm8750_s2idle_cancel_window(true, lastSleepReason == kIOPMSleepReasonClamshell);
@@ -73,7 +74,7 @@ index 5b10f06..c091027 100644
  		if (!clamshellClosed) {
  			sm8750_s2idle_lid_opened();
  		}
-@@ -6845,6 +6861,27 @@ IOPMrootDomain::handleOurPowerChangeStart(
+@@ -6845,6 +6862,27 @@ IOPMrootDomain::handleOurPowerChangeStart(
  
  	if ((kSystemTransitionNone != _systemTransitionType) &&
  	    (kSystemTransitionNewCapClient != _systemTransitionType)) {
@@ -101,7 +102,7 @@ index 5b10f06..c091027 100644
  		_systemStateGeneration++;
  		systemDarkWake = false;
  
-@@ -7060,6 +7097,15 @@ IOPMrootDomain::handleOurPowerChangeDone(
+@@ -7060,6 +7098,15 @@ IOPMrootDomain::handleOurPowerChangeDone(
  			darkWakeCnt++;
  		}
  
@@ -117,7 +118,7 @@ index 5b10f06..c091027 100644
  		// Update current system capability.
  		if (_currentCapability != _pendingCapability) {
  			_currentCapability = _pendingCapability;
-@@ -7646,6 +7692,11 @@ IOPMrootDomain::systemMessageFilter(
+@@ -7646,6 +7693,11 @@ IOPMrootDomain::systemMessageFilter(
  			}
  		} else if ((context->notifyType == kNotifyPriority) &&
  		    (_systemMessageClientMask & kSystemMessageClientKernel)) {
@@ -129,11 +130,35 @@ index 5b10f06..c091027 100644
  			allow = true;
  		}
  
-@@ -8585,6 +8636,33 @@ IOPMrootDomain::dispatchPowerEvent(
+@@ -8585,6 +8637,57 @@ IOPMrootDomain::dispatchPowerEvent(
  		messageClients(kIOPMMessageFeatureChange, this);
  		break;
  
 +#if defined(XNU_VM_GUEST) && defined(__arm64__)
++	case kPowerEventSm8750DarkWake: {
++		// arg0 packs uptime ms above the Policy.h source byte. Limit the
++		// entire input-to-gate delay to one default keyboard holdoff (1 s).
++		const uint64_t edge = (uintptr_t)arg0 >> 8;
++		const unsigned source = (uintptr_t)arg0 & 0xff;
++		uint64_t ns;
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++		const uint64_t now = ns / NSEC_PER_MSEC;
++		if ((source != 1 && source != 2 && source != 16) ||
++		    !arg1 || arg1 != sm8750SleepEnterMs || edge <= arg1 || edge - arg1 < 45000 ||
++		    now < edge || now - edge >= 1000 || !sm8750_sleep_enabled() ||
++		    !systemDarkWake || _systemTransitionType != kSystemTransitionNone ||
++		    !CAP_CURRENT(kIOPMSystemCapabilityCPU) || CAP_CURRENT(kIOPMSystemCapabilityGraphics) ||
++		    darkWakeExit || fullWakeReason != kFullWakeReasonNone ||
++		    __atomic_load_n(&sm8750WakePending, __ATOMIC_ACQUIRE) ||
++		    clamshellClosed || systemShutdown || gWillShutdown ||
++		    lowBatteryCondition || thermalWarningState || thermalEmergencyState ||
++		    (lastSleepReason != kIOPMSleepReasonSoftware && lastSleepReason != kIOPMSleepReasonIdle &&
++		    lastSleepReason != kIOPMSleepReasonClamshell) || !checkSystemCanSustainFullWake()) {
++			break;
++		}
++		requestFullWake(kFullWakeReasonLocalUser);
++		break;
++	}
 +	case kPowerEventSm8750UserWake:
 +		// Revalidate after queueing. Never veto shutdown, thermal or low power sleep.
 +		if (!arg1 || arg1 != sm8750SleepEnterMs || clamshellClosed || systemShutdown || gWillShutdown ||
@@ -163,10 +188,19 @@ index 5b10f06..c091027 100644
  	case kPowerEventReceivedPowerNotification:
  		DMSG("power event %u args %p 0x%llx\n", event, OBFUSCATE(arg0), arg1);
  		handlePowerNotification((UInt32)(uintptr_t) arg0 );
-@@ -10051,6 +10129,11 @@ IOPMrootDomain::callPlatformFunction(
+@@ -10051,6 +10154,20 @@ IOPMrootDomain::callPlatformFunction(
  		return kIOReturnSuccess;
  	}
  #if defined(XNU_VM_GUEST) && defined(__arm64__)
++	else if (functionName && functionName->isEqualTo("sm8750-dark-wake")) {
++		const uintptr_t ms = (uintptr_t)param2, source = (uintptr_t)param3;
++		if (!param1 || !ms || ms > (UINTPTR_MAX >> 8) || source > 0xff) {
++			return kIOReturnBadArgument;
++		}
++		return pmPowerStateQueue && pmPowerStateQueue->submitPowerEvent(
++			kPowerEventSm8750DarkWake, (void *)((ms << 8) | source), (uintptr_t)param1)
++		       ? kIOReturnSuccess : kIOReturnNotReady;
++	}
 +	else if (functionName && functionName->isEqualTo("sm8750-user-wake")) {
 +		// Only enqueue a scalar. Never wait for the PM gate from an input callback.
 +		return param1 && pmPowerStateQueue && pmPowerStateQueue->submitPowerEvent(

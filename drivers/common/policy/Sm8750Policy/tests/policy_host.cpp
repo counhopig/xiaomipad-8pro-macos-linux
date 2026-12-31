@@ -26,6 +26,7 @@ static std::string str(const Actions &a)
     switch (x.kind) {
       case Kind::root: s += std::string("root:") + rootName(x.value); break;
       case Kind::userActive: s += "user"; break;
+      case Kind::lidWake: s += "lid-wake"; break;
       case Kind::thermalProfile: s += "profile:" + std::to_string(x.value); break;
       case Kind::gpuCeiling: s += "gpu:" + std::to_string(x.value) + (x.client ? "@" + std::to_string(x.client) : ""); break;
     }
@@ -273,8 +274,11 @@ static void keyboard()
   // Display off at t = 1000: within the hold-off, then a wake once.
   in.screen = Screen::off;
   run(e, in, 1000);
+  CHECK(!e.keyboardReady(999) && !e.keyboardReady(1999) && e.keyboardReady(2000));
+  CHECK(!e.keyboardRise(in, 999, out, &why) && out.n == 0); // edge before off, drained afterwards
   CHECK(!e.keyboardRise(in, 1500, out, &why) && out.n == 0);
   CHECK(e.keyboardRise(in, 2000, out, &why) && str(out) == "user");
+  CHECK(out.a[0].value == kWakeKeyboard);
   Actions again;
   CHECK(!e.keyboardRise(in, 2500, again, &why) && again.n == 0);
   // Cover closed while off: never.
@@ -761,8 +765,42 @@ static void sleepEntry()
   }
 }
 
+static void stableDarkWake()
+{
+  Inputs in = base();
+  in.screen = Screen::off;
+  Engine engine(actLid());
+  const char *why;
+  for (unsigned age : {44999u, 45000u, 278000u, 1008000u}) {
+    WakeEdge edge{123, 123 + age, true};
+    Actions press;
+    CHECK(engine.powerKey(in, 50, press, &why, edge.enter, edge.ms) == Key::wakeDisplay);
+    CHECK(press.n == 1 && press.a[0].value == kWakePowerKey);
+    for (unsigned source : {kWakePowerKey, kWakeLid, kWakeKeyboard}) {
+      CHECK(cancelSleep(edge.enter, edge.ms, in.lid, source) == (age < 45000 && source != kWakeKeyboard));
+      CHECK(promoteDarkWake(edge, in, source) == (age >= 45000));
+    }
+    CHECK(!promoteDarkWake(edge, in, kWakeUsb));
+    CHECK(!promoteDarkWake(edge, in, 0));
+    CHECK(!promoteDarkWake({0, edge.ms, true}, in, kWakePowerKey));
+    CHECK(!promoteDarkWake({edge.enter, edge.ms, false}, in, kWakeLid));
+    for (Lid lid : {Lid::closed, Lid::unknown}) {
+      in.lid = lid;
+      CHECK(!promoteDarkWake(edge, in, kWakePowerKey));
+    }
+    in.lid = Lid::open;
+    in.screen = Screen::on;
+    CHECK(!promoteDarkWake(edge, in, kWakeLid));
+    in.screen = Screen::off;
+    in.sleepOn = false;
+    CHECK(!promoteDarkWake(edge, in, kWakeKeyboard));
+    in.sleepOn = true;
+  }
+}
+
 int main()
 {
+  stableDarkWake();
   sleepEntry();
   table();
   acDemandSleep();

@@ -146,7 +146,19 @@ inline bool cancelSleep(uint64_t enter, uint64_t event, Lid lid, uint32_t source
          (source == kWakePowerKey || (source == kWakeLid && lid == Lid::open));
 }
 
-enum class Kind : uint8_t { root, userActive, thermalProfile, gpuCeiling };
+struct WakeEdge {
+  uint64_t enter, ms;
+  bool displayOff;
+};
+
+inline bool promoteDarkWake(WakeEdge edge, const Inputs &in, uint32_t source)
+{
+  return edge.enter && edge.ms > edge.enter && edge.ms - edge.enter >= 45000 &&
+         edge.displayOff && in.screen == Screen::off && in.lid == Lid::open && in.sleepOn &&
+         (source == kWakePowerKey || source == kWakeLid || source == kWakeKeyboard);
+}
+
+enum class Kind : uint8_t { root, userActive, lidWake, thermalProfile, gpuCeiling };
 struct Action {
   Kind kind;
   uint32_t value;      // root: the message; thermalProfile: the mode; gpuCeiling: kHz (0 clears); userActive: explicit wake source or zero
@@ -179,7 +191,7 @@ class Engine {
 
   // After any input change (and on the tick): brings what IOPMrootDomain, Sm8750Thermal and Sm8750Gpu were told in line with the
   // inputs. Each action is sent (or, at level 1, logged) in order; then gpuDone / profileDone for the calls to other drivers.
-  Actions step(const Inputs &in, uint64_t nowMs)
+  Actions step(const Inputs &in, uint64_t nowMs, bool hallOpened = false)
   {
     Actions out;
     if (in.lid == Lid::open) seenOpen_ = true;
@@ -200,7 +212,15 @@ class Engine {
       if (lid_ == 1 && in.lid == Lid::open) {
         out.add(Kind::root, kClamshellOpened, "cover open");
         out.add(Kind::userActive, kWakeLid, "cover open");
+        // The property can become visible before its notification. Remember
+        // only the missing physical edge, never repeat ordinary user activity.
+        awaitingHall_ = !hallOpened;
         lid_ = 0;
+      } else if (in.lid == Lid::closed) {
+        awaitingHall_ = false;
+      } else if (awaitingHall_ && hallOpened) {
+        awaitingHall_ = false;
+        out.add(Kind::lidWake, kWakeLid, "cover open");
       }
       // Disable before reporting AC connected, and report AC disconnected before enabling sleep.
       if (in.power != Power::unknown) {
@@ -278,6 +298,11 @@ class Engine {
     return *why = in.screen == Screen::on ? "the display is on: sleep now" : "display state unknown: sleep now", Key::sleep;
   }
 
+  bool keyboardReady(uint64_t ms) const
+  {
+    return screen_ == Screen::off && ms >= screenOffMs_ && ms - screenOffMs_ >= c_.holdoffMs;
+  }
+
   // gpio95 went high (PianoKeyboard's piano-keyboard-status 0 -> 1). One display wake per display-off period.
   bool keyboardRise(const Inputs &in, uint64_t nowMs, Actions &out, const char **why)
   {
@@ -286,10 +311,10 @@ class Engine {
     if (in.screen != Screen::off) return *why = in.screen == Screen::on ? "the display is on" : "display state unknown", false;
     if (in.lid != Lid::open) return *why = in.lid == Lid::closed ? "the cover is closed" : "no hall reading", false;
     if (!v.keyboardWake) return *why = "no cover attached", false;
-    if (screen_ != Screen::off || nowMs - screenOffMs_ < c_.holdoffMs) return *why = "within the hold-off after the display went off", false;
+    if (!keyboardReady(nowMs)) return *why = "within the hold-off after the display went off", false;
     if (keyboardWoke_) return *why = "a wake was already asked for", false;
     keyboardWoke_ = true;
-    out.add(Kind::userActive, 0, "keyboard");
+    out.add(Kind::userActive, kWakeKeyboard, "keyboard");
     return *why = "display off, cover open: wake the display", true;
   }
 
@@ -342,6 +367,7 @@ class Engine {
   Config c_;
   bool acDemand_ = false;
   bool seenOpen_ = false;
+  bool awaitingHall_ = false;
   int ac_ = -1, clamshell_ = -1, lid_ = -1;    // what IOPMrootDomain was told (-1 nothing yet)
   uint32_t profileSent_ = kThermalAuto;         // Sm8750Thermal starts by the power source
   bool profileUnsupported_ = false;
