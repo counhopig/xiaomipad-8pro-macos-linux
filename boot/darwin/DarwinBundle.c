@@ -9,6 +9,8 @@
 #include <Library/PrintLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Protocol/SimpleFileSystem.h>
+#include <Protocol/PartitionInfo.h>
+#include <Guid/Gpt.h>
 #define DARWIN_PREV_COMPAT_UEFI 1
 #include "DarwinBundle.h"
 #else
@@ -352,7 +354,7 @@ static BOOLEAN darwin_adt_prop(const UINT8 *t, UINTN n, UINTN pos, UINTN *vl, UI
 
 static BOOLEAN darwin_adt_skip_node(const UINT8 *t, UINTN n, UINTN *pos, UINTN depth)
 {
-    if (depth > 16U || *pos > n || n - *pos < 8U) return FALSE;
+    if (depth > 64U || *pos > n || n - *pos < 8U) return FALSE;
     UINTN props = darwin_le32(t + *pos);
     UINTN children = darwin_le32(t + *pos + 4U);
     *pos += 8U;
@@ -404,8 +406,9 @@ BOOLEAN darwin_adt_set_root_property(UINT8 *t, UINTN *tlen, UINTN cap,
     return darwin_adt_set_node_property(t, tlen, cap, 0U, key, val, vlen);
 }
 
-static BOOLEAN darwin_adt_find_chosen(const UINT8 *t, UINTN n, UINTN *node_off)
+static BOOLEAN darwin_adt_find_chosen(UINT8 *t, UINTN n, UINTN *node_off, BOOLEAN scrub)
 {
+    UINTN chosen = 0, inherited = 0;
     if (!t || !node_off || n < 8U) return FALSE;
     UINTN props = darwin_le32(t), children = darwin_le32(t + 4U), pos = 8U, pl, pad;
     for (UINTN i = 0; i < props; ++i) {
@@ -416,18 +419,42 @@ static BOOLEAN darwin_adt_find_chosen(const UINT8 *t, UINTN n, UINTN *node_off)
         UINTN child_off = pos;
         if (n - pos < 8U) return FALSE;
         UINTN cprops = darwin_le32(t + pos);
-        UINTN scan = pos + 8U;
+        UINTN scan = pos + 8U, names = 0;
+        BOOLEAN match = FALSE;
         for (UINTN i = 0; i < cprops; ++i) {
             if (!darwin_adt_prop(t, n, scan, &pl, &pad)) return FALSE;
-            if (!CompareMem(t + scan, "name", 5U) && pl == 7U && !CompareMem(t + scan + 36U, "chosen", 7U)) {
-                *node_off = child_off;
-                return TRUE;
+            if (!CompareMem(t + scan, "name", 5U)) {
+                ++names;
+                if (pl == 7U && !CompareMem(t + scan + 36U, "chosen", 7U)) {
+                    *node_off = child_off;
+                    if (!scrub) return TRUE;
+                    match = TRUE;
+                }
             }
             scan += 36U + pad;
         }
+        // OTA may precede name. Scrub every chosen candidate, even if ambiguous.
+        if (match) {
+            chosen += names;
+            for (UINTN p = child_off + 8U; p < scan; p += 36U + pad) {
+                if (!darwin_adt_prop(t, n, p, &pl, &pad)) return FALSE;
+                if (!CompareMem(t + p, "piano-ota-v1", sizeof("piano-ota-v1"))) {
+                    ZeroMem(t + p + 36U, pl);
+                    ++inherited;
+                }
+            }
+        }
         if (!darwin_adt_skip_node(t, n, &pos, 1U)) return FALSE;
     }
-    return FALSE;
+    return chosen == 1 && inherited <= 1;
+}
+
+// Scrub before checking capacity or uniqueness. Failure must never expose inherited evidence.
+BOOLEAN darwin_adt_ota(UINT8 *t, UINTN *len, UINTN cap, const DARWIN_OTA *ota)
+{
+    UINTN off;
+    return darwin_adt_find_chosen(t, *len, &off, TRUE) &&
+           darwin_adt_set_node_property(t, len, cap, off, "piano-ota-v1", (const UINT8 *)ota, sizeof(*ota));
 }
 
 // Inserts or replaces a property on ADT /chosen (direct child of root whose name is "chosen").
@@ -435,7 +462,7 @@ BOOLEAN darwin_adt_set_chosen_property(UINT8 *t, UINTN *tlen, UINTN cap,
                                        const CHAR8 *key, const UINT8 *val, UINTN vlen)
 {
     UINTN chosen_off = 0;
-    if (!t || !tlen || *tlen > cap || !darwin_adt_find_chosen(t, *tlen, &chosen_off)) return FALSE;
+    if (!t || !tlen || *tlen > cap || !darwin_adt_find_chosen(t, *tlen, &chosen_off, FALSE)) return FALSE;
     return darwin_adt_set_node_property(t, tlen, cap, chosen_off, key, val, vlen);
 }
 
@@ -514,7 +541,7 @@ BOOLEAN darwin_adt_append_chosen_boot_args(UINT8 *t, UINTN *tlen, UINTN cap,
     if (!add_len) return TRUE;
 
     UINTN chosen_off = 0;
-    if (!darwin_adt_find_chosen(t, *tlen, &chosen_off)) return FALSE;
+    if (!darwin_adt_find_chosen(t, *tlen, &chosen_off, FALSE)) return FALSE;
     UINTN props = darwin_le32(t + chosen_off), pos = chosen_off + 8U, pl = 0, pad = 0;
     BOOLEAN found = FALSE;
     const UINT8 *existing = NULL;
@@ -634,7 +661,9 @@ VOID DarwinReadIdentity(struct mailbox *box, EFI_HANDLE volumeHandle, DEVICE_IDE
     FreePool(handles);
 }
 
-static EFI_STATUS ReadBundle(struct mailbox *box, EFI_FILE_PROTOCOL *file, const struct boot_bundle **out, UINTN *outPages)
+#include "DarwinEvidence.h"
+
+static EFI_STATUS ReadBundle(struct mailbox *box, EFI_FILE_PROTOCOL *file, const struct boot_bundle **out, UINTN *outPages, UINTN *outBytes)
 {
     UINT64 fileSize;
     EFI_STATUS status = file->SetPosition(file, MAX_UINT64);
@@ -688,6 +717,7 @@ static EFI_STATUS ReadBundle(struct mailbox *box, EFI_FILE_PROTOCOL *file, const
     } else {
         *out = buffer;
         if (outPages) *outPages = pages;
+        *outBytes = (UINTN)fileSize;
     }
     return status;
 }
@@ -703,7 +733,7 @@ EFI_STATUS DarwinReadBundle(
     EFI_HANDLE volumeHandle,
     CONST CHAR16 *bundlePath,
     const struct boot_bundle **out,
-    UINTN *outPages,
+    UINTN *outPages, UINTN *outBytes,
     DEVICE_IDENTITY *identity)
 {
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
@@ -713,6 +743,7 @@ EFI_STATUS DarwinReadBundle(
 
     *out = NULL;
     if (outPages) *outPages = 0;
+    *outBytes = 0;
     ZeroMem(identity, sizeof(*identity));
     if (!volumeHandle) return EFI_NOT_FOUND;
 
@@ -726,7 +757,7 @@ EFI_STATUS DarwinReadBundle(
         checkpoint(box, "ESP file open\n");
         status = DarwinPingWatchdog();
         FileMark(box, "first ping", status);
-        if (!EFI_ERROR(status)) status = ReadBundle(box, file, out, outPages);
+        if (!EFI_ERROR(status)) status = ReadBundle(box, file, out, outPages, outBytes);
         FileMark(box, "reader returned", status);
         EFI_STATUS closed = file->Close(file);
         FileMark(box, "file closed", closed);

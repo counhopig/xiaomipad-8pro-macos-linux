@@ -1280,11 +1280,12 @@ def firmware_version(esp, board_config=None):
     files = ['pins/firmware.lock.toml', board_dts().relative_to(REPO).as_posix(),
              'tools/fw-prepare-diagnostic.py', 'tools/fw-stage-profile.py', 'tools/boot-stage-darwin.py',
              'tools/fw-compile-diagnostic.sh', 'firmware/diagnostic/Checkpoint.h', 'firmware/diagnostic/Banner.c',
-             'firmware/diagnostic/Banner.inf', 'boot/stage0/handoff.h', 'tools/piano-memory.py']
+             'firmware/diagnostic/Banner.inf', 'boot/stage0/handoff.h', 'tools/piano-memory.py',
+             'drivers/common/include/FirmwareSha256.h']
     files += [p.relative_to(REPO).as_posix() for p in sources(REPO / 'firmware' / board, recursive=False)
               if p.suffix in ('.c', '.h', '.inc', '.inf', '.patch')]
     files += ['boot/darwin/' + name for name in ('Handoff.h', 'MemoryHandoff.inc', 'DarwinLoader.c', 'DarwinLoader.inf',
-                                                 'DarwinBundle.c', 'DarwinBundle.h', 'DarwinPrevCompat.h',
+                                                 'DarwinHash.cpp', 'DarwinEvidence.h', 'DarwinBundle.c', 'DarwinBundle.h', 'DarwinPrevCompat.h',
                                                  'PianoMemoryFdt.h', 'PianoMemoryFdt.c')]
     files += [p.relative_to(REPO).as_posix() for p in sources(REPO / 'firmware/boot-manager', recursive=False)
               if p.suffix in ('.c', '.h', '.inf', '.patch')]

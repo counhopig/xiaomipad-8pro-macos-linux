@@ -247,7 +247,7 @@ static inline BOOLEAN dpc_read_small_esp_file(
     return !EFI_ERROR(status);
 }
 
-static inline BOOLEAN dpc_prev_bundle_compatible_volume(EFI_HANDLE volume_handle)
+static inline UINT8 dpc_probe(EFI_HANDLE volume_handle, UINT8 *claim, UINT8 *mask)
 {
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
     EFI_FILE_PROTOCOL *root = NULL;
@@ -260,23 +260,32 @@ static inline BOOLEAN dpc_prev_bundle_compatible_volume(EFI_HANDLE volume_handle
     }
 
     EFI_FILE_PROTOCOL *prev_bin = NULL;
-    if (EFI_ERROR(root->Open(root, &prev_bin, (CHAR16 *)DARWIN_PREV_BUNDLE_PATH, EFI_FILE_MODE_READ, 0)) ||
-        prev_bin == NULL) {
-        root->Close(root);
-        return FALSE;
-    }
-    prev_bin->Close(prev_bin);
+    EFI_STATUS status = root->Open(root, &prev_bin, (CHAR16 *)DARWIN_PREV_BUNDLE_PATH, EFI_FILE_MODE_READ, 0);
+    BOOLEAN present = !EFI_ERROR(status) && prev_bin;
+    if (present) prev_bin->Close(prev_bin);
 
     UINT8 version_buf[DARWIN_VERSION_MAX_BYTES];
     UINT8 prev_id_buf[DARWIN_PREV_ID_MAX_BYTES];
     UINTN version_len = 0;
     UINTN prev_id_len = 0;
-    BOOLEAN ok = dpc_read_small_esp_file(root, DARWIN_VERSION_PATH, version_buf, sizeof(version_buf), &version_len) &&
+    BOOLEAN version = (present || claim) &&
+                      dpc_read_small_esp_file(root, DARWIN_VERSION_PATH, version_buf, sizeof(version_buf), &version_len);
+    UINT8 digest[32];
+    if (claim && version && dpc_extract_root_code_sha256(version_buf, version_len, digest)) {
+        for (UINTN i = 0; i < sizeof(digest); ++i) claim[i] = digest[i];
+        *mask |= 4;
+    }
+    BOOLEAN ok = present && version &&
                  dpc_read_small_esp_file(root, DARWIN_PREV_BUNDLE_ID_PATH, prev_id_buf, sizeof(prev_id_buf), &prev_id_len) &&
                  darwin_prev_bundle_compatible_raw(version_buf, (dpc_size)version_len,
                                                    prev_id_buf, (dpc_size)prev_id_len) != 0;
     root->Close(root);
-    return ok;
+    return ok ? 3 : present ? 2 : status == EFI_NOT_FOUND ? 1 : 0;
+}
+
+static inline BOOLEAN dpc_prev_bundle_compatible_volume(EFI_HANDLE volume_handle)
+{
+    return dpc_probe(volume_handle, NULL, NULL) == 3;
 }
 
 #endif /* DARWIN_PREV_COMPAT_UEFI */

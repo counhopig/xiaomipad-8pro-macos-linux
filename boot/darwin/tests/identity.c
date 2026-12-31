@@ -844,6 +844,20 @@ typedef struct {
     UINT8  Data4[8];
 } MOCK_EFI_GUID;
 
+typedef MOCK_EFI_GUID EFI_GUID;
+#define PARTITION_TYPE_GPT 2
+#define EFI_PART_TYPE_EFI_SYSTEM_PART_GUID { .Data1 = 123 }
+typedef struct {
+    EFI_GUID PartitionTypeGUID, UniquePartitionGUID;
+    CHAR16 PartitionName[36];
+    UINT64 StartingLBA, EndingLBA;
+} EFI_PARTITION_ENTRY;
+typedef struct {
+    UINT32 Type, System;
+    struct { EFI_PARTITION_ENTRY Gpt; } Info;
+} EFI_PARTITION_INFO_PROTOCOL;
+static EFI_PARTITION_INFO_PROTOCOL partition;
+static const MOCK_EFI_GUID gEfiPartitionInfoProtocolGuid = { .Data1 = 1 };
 static const MOCK_EFI_GUID gEfiSimpleFileSystemProtocolGuid = {0};
 
 typedef struct MOCK_EFI_FILE_PROTOCOL EFI_FILE_PROTOCOL;
@@ -868,6 +882,7 @@ typedef struct {
 
 static struct {
     BOOLEAN has_prev_bin;
+    EFI_STATUS prev_error;
     BOOLEAN prev_bin_null_on_success;
     const char *version_data;
     const char *prev_id_data;
@@ -928,6 +943,7 @@ static EFI_STATUS mock_root_open(EFI_FILE_PROTOCOL *self, EFI_FILE_PROTOCOL **ou
     *out = NULL;
     if (wcscmp(path, L"\\EFI\\DARWIN\\BOOT.PREV.BIN") == 0) {
         ++gMockEsp.open_prev_bin_calls;
+        if (gMockEsp.prev_error) return gMockEsp.prev_error;
         if (!gMockEsp.has_prev_bin) {
             return EFI_NOT_FOUND;
         }
@@ -976,7 +992,12 @@ static EFI_STATUS mock_open_volume(void *self, EFI_FILE_PROTOCOL **root)
 
 static EFI_STATUS mock_handle_protocol(EFI_HANDLE handle, const MOCK_EFI_GUID *guid, VOID **iface)
 {
-    (void)guid;
+    if (guid == &gEfiPartitionInfoProtocolGuid) {
+        if (handle != &partition) return EFI_NOT_FOUND;
+        *iface = &partition;
+        return EFI_SUCCESS;
+    }
+    assert(guid == &gEfiSimpleFileSystemProtocolGuid);
     if (handle == NULL) {
         return EFI_NOT_FOUND;
     }
@@ -1019,7 +1040,16 @@ static void test_prev_bundle_compatible_volume(void)
     int dummy_vol = 1;
     EFI_HANDLE vol = &dummy_vol;
 
+    UINT8 claim[32] = {0}, mask = 0;
     assert(!dpc_prev_bundle_compatible_volume(NULL));
+    mock_esp_reset(FALSE, kVersion, kMatchId);
+    assert(dpc_probe(vol, claim, &mask) == 1 && mask == 4 && claim[31] == 0xaa);
+    gMockEsp.prev_error = EFI_END_OF_FILE;
+    assert(dpc_probe(vol, claim, &mask) == 0);
+    mock_esp_reset(TRUE, kVersion, kMismatchId);
+    assert(dpc_probe(vol, claim, &mask) == 2);
+    mock_esp_reset(TRUE, kVersion, kMatchId);
+    assert(dpc_probe(vol, claim, &mask) == 3 && !gMockEsp.open_handles);
 
     // Missing BOOT.PREV.BIN with matching VERSION + BOOT.PREV.ID must fail before reading them.
     mock_esp_reset(FALSE, kVersion, kMatchId);
@@ -1054,8 +1084,144 @@ static void test_prev_bundle_compatible_volume(void)
     assert(gMockEsp.open_handles == 0);
 }
 
+#define CompareMem memcmp
+#define ZeroMem(p, n) memset(p, 0, n)
+static int feeds;
+static EFI_STATUS DarwinPingWatchdog(void) { ++feeds; return EFI_SUCCESS; }
+static BOOLEAN darwin_is_zero(const UINT8 *p, UINTN n) { return !memcmp(p, (UINT8[16]){0}, n); }
+#include "DarwinEvidence.h"
+
+static void test_measure(void)
+{
+    partition.Type = PARTITION_TYPE_GPT;
+    partition.System = 1;
+    EFI_PARTITION_ENTRY *g = &partition.Info.Gpt;
+    g->PartitionTypeGUID.Data1 = 123;
+    wcscpy(g->PartitionName, L"macos_esp");
+    g->StartingLBA = 100;
+    g->EndingLBA = 200;
+    UINT8 id[16];
+    assert(!DarwinPartition(&partition, id));
+    g->UniquePartitionGUID = (EFI_GUID){0x01020304, 0x0506, 0x0708, {9,10,11,12,13,14,15,16}};
+    assert(DarwinPartition(&partition, id));
+    for (unsigned i = 0; i < sizeof(id); ++i) assert(id[i] == i+1);
+    assert(!DarwinPartition(&gMockEsp, id));
+    partition.Type = 1;
+    assert(!DarwinPartition(&partition, id));
+    partition.Type = PARTITION_TYPE_GPT;
+    partition.System = 0;
+    assert(!DarwinPartition(&partition, id));
+    partition.System = 1;
+    g->EndingLBA = 99;
+    assert(!DarwinPartition(&partition, id));
+    g->EndingLBA = 200;
+    g->PartitionTypeGUID.Data1++;
+    assert(!DarwinPartition(&partition, id));
+    g->PartitionTypeGUID.Data1--;
+    g->PartitionName[9] = '2';
+    assert(!DarwinPartition(&partition, id));
+    g->PartitionName[9] = 0;
+
+    assert(DarwinSource(0,0,0,NULL) == 1);
+    assert(DarwinSource(0,0,0,L"/EFI/DARWIN\\BOOT.BIN") == 1);
+    assert(DarwinSource(0,0,0,L"/EFI/DARWIN/BOOT.BIN.old") == 4);
+    assert(DarwinSource(0,0,0,L"EFI/DARWIN/BOOT.BIN") == 4);
+    assert(DarwinSource(0,1,0,NULL) == 5);
+    enum { length = 1048576 + 13 };
+    static UINT8 input[length + 4096];
+    static const UINT8 expected[32] = {178,50,117,250,200,190,238,144,212,59,45,182,244,106,24,0,188,246,57,180,248,191,254,199,98,28,150,159,17,105,16,167};
+    DARWIN_OTA ota = {0};
+    mock_esp_reset(FALSE, NULL, NULL);
+    DarwinMeasure(&ota, &partition, NULL, 0, 0, 0, (const void *)input, length);
+    assert(feeds == 2 && ota.mask[0] == 3 && ota.bytes[0] == 13 && ota.bytes[2] == 16);
+    assert(!memcmp(ota.loaded, expected, 32));
+    input[length] = 42;
+    DarwinMeasure(&ota, &partition, NULL, 0, 0, 0, (const void *)input, length);
+    assert(!memcmp(ota.loaded, expected, 32));
+    input[length-1] = 42;
+    DarwinMeasure(&ota, &partition, NULL, 0, 0, 1, (const void *)input, length);
+    assert(ota.source == 2 && memcmp(ota.loaded, expected, 32));
+    DarwinMeasure(&ota, NULL, NULL, 1, 0, 0, NULL, 0);
+    assert(!memcmp(&ota, &(DARWIN_OTA){.version=1,.source=3}, sizeof(ota)));
+}
+
+static void test_ota_sibling(UINTN inherited)
+{
+    UINT8 tree[512] = {0};
+    DARWIN_OTA old = {.version=1, .source=1}, ota = {.version=1, .source=3};
+    put_le32(tree + 4, 2);
+    put_le32(tree + 8, inherited ? 2 : 1);
+    UINTN len = 16;
+    if (inherited) len = append_prop(tree, len, "piano-ota-v1", &old, inherited);
+    len = append_prop(tree, len, "name", "chosen", 7);
+
+    UINTN other = len;
+    put_le32(tree + len, 2);
+    len = append_prop(tree, len + 8, "piano-ota-v1", "KEEP", 4);
+    len = append_prop(tree, len, "name", "other", 6);
+    UINTN span = len - other;
+    UINT8 before[sizeof(tree)];
+    memcpy(before, tree + other, span);
+
+    BOOLEAN short_record = inherited && inherited < sizeof(ota);
+    assert(darwin_adt_ota(tree, &len, short_record ? len : sizeof(tree), &ota) == !short_record);
+    UINTN bytes;
+    const UINT8 *data = find_adt_chosen_prop(tree, len, "piano-ota-v1", &bytes);
+    if (short_record) {
+        assert(data && bytes == inherited && !memcmp(data, &(DARWIN_OTA){0}, bytes));
+    } else {
+        assert(data && bytes == sizeof(ota) && !memcmp(data, &ota, bytes));
+    }
+    assert(len >= span && !memcmp(tree + len - span, before, span));
+}
+
+static void test_ota_tree(void)
+{
+    DARWIN_OTA ota = {.version=1, .source=3};
+    test_ota_sibling(0);
+    test_ota_sibling(sizeof(ota));
+    test_ota_sibling(4);
+
+    UINT8 fresh[256] = {0};
+    put_le32(fresh + 4, 1);
+    put_le32(fresh + 8, 1);
+    UINTN size = append_prop(fresh, 16, "name", "chosen", 7);
+    assert(!darwin_adt_ota(fresh, &size, size, &ota));
+    assert(darwin_adt_ota(fresh, &size, sizeof(fresh), &ota));
+    UINTN bytes;
+    const UINT8 *data = find_adt_chosen_prop(fresh, size, "piano-ota-v1", &bytes);
+    assert(data && bytes == 96 && !memcmp(data, &ota, bytes));
+
+    for (int mode = 0; mode < 5; ++mode) {
+        UINT8 tree[1024] = {0};
+        UINTN len = 8, offsets[2], count = 0;
+        put_le32(tree + 4, mode == 2 ? 2 : 1);
+        for (int c = 0; c < (mode == 2 ? 2 : 1); ++c) {
+            if (c == 0 && mode == 2) put_le32(tree + len + 4, 1);
+            put_le32(tree + len, mode == 1 || mode == 4 ? 3 : 2);
+            len = append_prop(tree, len + 8, "name", "chosen", 7);
+            if (mode == 4) len = append_prop(tree, len, "name", "other", 6);
+            for (int j = 0; j < (mode == 1 ? 2 : 1); ++j) {
+                offsets[count++] = len + 36;
+                len = append_prop(tree, len, "piano-ota-v1", &ota, mode == 3 ? 4 : 96);
+            }
+            // A deep first child must not hide the second chosen from the scrub.
+            if (c == 0 && mode == 2) {
+                for (int depth = 0; depth < 20; ++depth, len += 8)
+                    put_le32(tree + len + 4, depth < 19);
+            }
+        }
+        tree[offsets[0]+1] = 1;
+        assert(darwin_adt_ota(tree, &len, mode == 3 ? len : sizeof(tree), &ota) == (mode == 0));
+        if (!mode) assert(!memcmp(tree + offsets[0], &ota, sizeof(ota)));
+        else for (UINTN i = 0; i < count; ++i) assert(!tree[offsets[i]]);
+    }
+}
+
 int main(int argc, char **argv)
 {
+    test_measure();
+    test_ota_tree();
     test_identity_v2();
     test_v3_nvram(argc > 1 ? argv[1] : NULL);
     test_adt_upsert();

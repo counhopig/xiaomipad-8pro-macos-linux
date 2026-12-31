@@ -5,6 +5,16 @@
 #include <Uefi.h>
 #endif
 
+// /chosen/piano-ota-v1. Mask bits 0..2 indicate UUID, measurement and ESP VERSION claim.
+typedef struct {
+    UINT8 version, source, prev, next;
+    UINT8 mask[4], bytes[8]; // LE32 and LE64
+    UINT8 uuid[16], loaded[32], root[32];
+} DARWIN_OTA;
+_Static_assert(sizeof(DARWIN_OTA) == 96, "OTA v1 layout");
+
+BOOLEAN darwin_adt_ota(UINT8 *tree, UINTN *len, UINTN cap, const DARWIN_OTA *ota);
+
 struct mailbox;
 struct boot_bundle;
 
@@ -59,6 +69,9 @@ BOOLEAN darwin_adt_append_chosen_boot_args(UINT8 *tree, UINTN *tlen, UINTN cap,
                                            UINTN cmdline_len, const UINT16 *extra);
 
 #ifndef DARWIN_IDENTITY_HOST_TEST
+VOID DarwinMeasure(DARWIN_OTA *ota, EFI_HANDLE volume, CONST CHAR16 *path, BOOLEAN embedded,
+                   BOOLEAN next, BOOLEAN prev, const struct boot_bundle *input, UINTN bytes);
+
 // Feeds the Gunyah watchdog: EFI_SUCCESS when the hypervisor accepted it.
 EFI_STATUS DarwinPingWatchdog(VOID);
 
@@ -74,6 +87,6 @@ EFI_STATUS DarwinReadBundle(
     EFI_HANDLE VolumeHandle,
     CONST CHAR16 *BundlePath,
     const struct boot_bundle **Out,
-    UINTN *OutPages,
+    UINTN *OutPages, UINTN *OutBytes,
     DEVICE_IDENTITY *Identity);
 #endif

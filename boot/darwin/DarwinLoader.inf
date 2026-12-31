@@ -13,6 +13,7 @@
 [Sources]
   DarwinLoader.c
   DarwinBundle.c
+  DarwinHash.cpp
   PianoMemoryFdt.c
   Entry.S
 
@@ -42,6 +43,7 @@
 
 [Protocols]
   gEfiSimpleFileSystemProtocolGuid
+  gEfiPartitionInfoProtocolGuid
   gUniXNULoaderProtocolGuid
 
 [FixedPcd]

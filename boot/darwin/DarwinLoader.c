@@ -184,7 +184,10 @@ DarwinLoaderBoot(
         }
     }
 
+    DARWIN_OTA ota;
+    UINTN loadedBytes;
 TryBundle:
+    loadedBytes = 0;
     identity.Present = FALSE;
     if (embedded || next) {
         input = embedded ? mHandoff->bundle : next;
@@ -195,7 +198,7 @@ TryBundle:
             Request->Volume,
             usedPrev ? DARWIN_PREV_BUNDLE_PATH : Request->KernelPath,
             &allocated,
-            &allocatedPages,
+            &allocatedPages, &loadedBytes,
             &identity);
         if (EFI_ERROR(loadStatus)) {
             checkpoint(box, "ESP bundle unavailable\n");
@@ -205,6 +208,7 @@ TryBundle:
         input = allocated;
     }
 
+    DarwinMeasure(&ota, Request->Volume, Request->KernelPath, embedded, next != NULL, usedPrev, input, loadedBytes);
     KERNEL kernel;
     status = ParseKernel(input->data, input->kernel_bytes, &kernel);
     if (EFI_ERROR(status)) {
@@ -270,7 +274,7 @@ TryBundle:
     UINT64 trust_pa = 0;
     UINT64 top = 0;
     UINTN tree_bytes = input->tree_bytes;
-    UINTN tree_cap = tree_bytes + DARWIN_ADT_EXTRA_BYTES;
+    UINTN tree_cap = tree_bytes + DARWIN_ADT_EXTRA_BYTES + 36 + sizeof(ota);
     BOOLEAN layout_ok =
         ram_base == memLayout.main_base &&
         kernel.End >= kernel.Base &&
@@ -355,6 +359,7 @@ TryBundle:
         }
     }
 
+    (VOID)darwin_adt_ota(tree, &tree_bytes, tree_cap, &ota);
     mExpectedWindowSize = memLayout.main_span;
     UINTN pos = 0, seed = MAX_UINTN, trust = MAX_UINTN, addon = MAX_UINTN, policy = MAX_UINTN;
     UINT64 owned = 0;

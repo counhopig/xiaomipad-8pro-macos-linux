@@ -107,8 +107,9 @@ def main():
     readers = replace_exact(readers, "!DarwinWindowSizeValid (*WindowSize)", "*WindowSize != mExpectedWindowSize", "DarwinBoot window")
     (driver / "DarwinReaders.inc").write_text("// SPDX-License-Identifier: BSD-2-Clause-Patent\n" + readers)
 
+    shutil.copyfile(repo / "drivers/common/include/FirmwareSha256.h", driver / "FirmwareSha256.h")
     for name in ("Handoff.h", "MemoryHandoff.inc", "DarwinLoader.c", "DarwinLoader.inf", "DarwinBundle.c",
-                 "DarwinBundle.h", "DarwinPrevCompat.h", "PianoMemoryFdt.h", "PianoMemoryFdt.c"):
+                 "DarwinBundle.h", "DarwinHash.cpp", "DarwinEvidence.h", "DarwinPrevCompat.h", "PianoMemoryFdt.h", "PianoMemoryFdt.c"):
         shutil.copyfile(repo / "boot/darwin" / name, driver / name)
     memory_rules = runpy.run_path(str(repo / "tools/piano-memory.py"))
     reservations = memory_rules["render_board_reserved_header"](board_cfg, dts[0])
