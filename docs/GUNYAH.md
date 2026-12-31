@@ -3,7 +3,9 @@
 
 [English](GUNYAH.en.md)
 
-以下步骤针对 main 分支，尚未在平板上验证。piano 的 macOS 端需另备 `gh-nat` 和带 `com.apple.security.hypervisor` 权限的 `gh-linux`，后者通过 `Sm8750Gunyah` 启动客体。
+以下流程以 `96fa3913` 为准。[更新日志](../CHANGELOG.md)记录了 `f51fb109` 上 Stage 16 只读共享的实机验证。本提交的完整流程仍待平板验证。
+
+[随包的 `piano-virt`](ARCHITECTURE.md#gunyah-客体) 使用 vmnet，支持[只读探测 `--probe`](BUILD.md#输入)。本指南要求在运行 macOS 的 piano 上另备 `gh-nat` 和 `gh-linux`。非 root 任务可打开 `Sm8750Gunyah` 的类型 1 客户端。驱动检查调用任务，因此 `gh-linux` 须具备 `com.apple.security.hypervisor` 权限。
 
 ## 在 Linux 上离线构建
 
@@ -13,19 +15,19 @@
 
 ~~~sh
 guest=userland/virt/guest
-python3 "$guest/kernel-oci.py" --src linux-sm8750 --out kernel
-(cd kernel && sha256sum -c SHA256SUMS)
+python3 "$guest/kernel-oci.py" --src linux-sm8750 --out guest-kernel
+(cd guest-kernel && sha256sum -c SHA256SUMS)
 bash "$guest/alpine-vm.sh" --minirootfs alpine.tar.gz --sha256 "$ALPINE_SHA256" \
   --apk-cache apk.tar.gz --apk-sha256 "$APK_SHA256" --busybox busybox \
   --ssh-pubkey dev.pub --out vm --docker
 (cd vm && sha256sum -c SHA256SUMS)
 ~~~
 
-使用新输出目录。`kernel-oci.py` 在源码树外构建，核对清理后的源码摘要，将 `oci-7.4.fragment` 合入 tinyconfig，校验内建配置及 arm64 Image。`alpine-vm.sh` 通过离线 apk 安装软件包，启用 Docker 时核对相关版本锁定值，并在 `vm/versions` 记录版本。
+`guest-kernel/` 须在 `linux-sm8750/` 之外，且尚不存在或为空。Alpine 输出目录 `vm/` 必须尚不存在。`kernel-oci.py` 在源码树外构建，核对清理后的源码摘要，将 `oci-7.4.fragment` 合入 tinyconfig，校验内建配置及 arm64 Image。`alpine-vm.sh` 通过离线 apk 安装软件包，启用 Docker 时核对相关版本锁定值，并在 `vm/versions` 记录版本。
 
 ## 在 macOS 上启动
 
-将 `kernel/arch/arm64/boot/Image`、`vm/initramfs-switchroot.gz` 和 `vm/alpine.ext4` 复制到 macOS 上两个程序所在的目录。在该目录运行以下命令。磁盘写入会保留，每次只让一个客体使用该文件。
+将 `guest-kernel/arch/arm64/boot/Image`、`vm/initramfs-switchroot.gz` 和 `vm/alpine.ext4` 复制到 macOS 上两个程序所在的目录。在该目录运行以下命令。磁盘写入会保留，每次只让一个客体使用该文件。
 
 ~~~sh
 ./gh-nat --forward 2222:22 -- ./gh-linux Image initramfs-switchroot.gz \
@@ -34,9 +36,9 @@ bash "$guest/alpine-vm.sh" --minirootfs alpine.tar.gz --sha256 "$ALPINE_SHA256" 
 
 仅当标准输入和输出共用同一前台终端时，才可将 `--console` 换成 `--raw-console`。此时 Ctrl-C 传给来宾。要从外部停止虚拟机，可向 `gh-linux` 发送 SIGTERM。挂断、输入结束和作业控制信号也会停止虚拟机。SIGSTOP 和 SIGKILL 会阻止清理，必要时运行 `stty sane`。
 
-- `--cpus` 可选 1、2 或 4（默认 1）。`--mem-mb` 接受 512 至 2048 之间的偶数 MiB（默认 512）。
+- `--cpus` 可选 1、2 或 4（默认 1）。`--mem-mb` 接受 512 至 2048 之间的偶数 MiB（默认 512）。若出现 `Create NoMemory`，请等宿主内存压力下降或调低 `--mem-mb`。
 - `gh-linux` 自动写入设备树的 `/chosen/rng-seed`（32 字节随机数）和 `/chosen/piano,utc-seconds`（宿主机 Unix 时间）。早期用户空间用有效时间校时，默认将 `/dev/vda` 挂为可写 ext4，再用 `switch_root` 让 Alpine 的 `/sbin/init` 接管 PID 1。只读的 `--disk` 无法启动此镜像。
-- 要使用只读项目盘，在 `alpine-vm.sh` 命令前加上 `PIANO_SEED_RO=1`，并确保 BusyBox 包含 `stat` 和 `ls`。配套使用生成的 initramfs 和根盘镜像。在 Linux 上用 `mke2fs -t ext4 -d project/ project.ext4 256M` 从可信的暂存目录创建新镜像。将干净且未挂载的镜像复制到 macOS，运行期间不要改动。
+- 仅使用项目盘时，在 Alpine 构建命令前加 `PIANO_SEED_RO=1`。配套使用生成的 initramfs 和根盘镜像，按下例准备 `project.ext4`。
 - 在 `--disk-rw alpine.ext4` 后追加一次 `--seed-ro project.ext4`。使用独立的普通文件（512 B 至 1 TiB，大小为 512 B 的整数倍，不能是符号链接或根盘别名）。当 `/chosen/piano,seed-ro` 为字符串 `1` 时，早期用户空间按序列号（`piano-gh-linux` 和 `piano-gh-seed`）识别可写根盘和只读项目盘，核对两者的读写模式，再用 `ro,noload,nodev,nosuid,noexec` 将项目盘挂载到 `/mnt/project`。
 - 追加一次 `--share-ro <host_dir>`，通过只读 `9P2000.L` 共享受控的宿主目录。配合支持 `PIANO_SHARE_RO=1` 的客户机镜像，当 `/chosen/piano,share-ro` 为字符串 `1` 时，将标签 `host` 挂载到 `/mnt/share`。槽位 4（MMIO `0x0a004000`、SPI 20、RM 门铃 14）可与 `--seed-ro` 同时使用。宿主启动时解析指定路径。目录树中不要放置敏感文件或挂载别名，运行期间避免并发写入。客户机遍历时拒绝符号链接。
 
@@ -47,3 +49,35 @@ bash "$guest/alpine-vm.sh" --minirootfs alpine.tar.gz --sha256 "$ALPINE_SHA256" 
 启用 `--docker` 后，OpenRC 启动 rootful Docker，使用 ext4 上的 `overlay2`、统一的 cgroup2（`cgroupfs`）和 `iptables-nft`。守护进程仅监听客体的 `/var/run/docker.sock`。`dev` 不获 Docker 权限。已有客体管理员权限时可运行 `piano-docker-check` 验证配置。
 
 要通过 macOS 回环接口访问 HTTP 服务，在 `--` 前再加一条 `--forward 8080:8080`。选用在 80 端口提供服务的可信 arm64 镜像，以客体管理员身份运行 `docker run -p 10.0.2.15:8080:80 IMAGE`，将服务发布到客体的 DHCP 地址。在 macOS 上访问 `127.0.0.1:8080`。
+
+## Stage 16 只读共享与项目盘
+
+在 Linux 上复用前述输入和内核，准备可信的 `project/` 目录，确保 `project.ext4` 与 `vm-ro/` 尚不存在。任一功能（包括仅共享目录）都要求 BusyBox 包含 `stat` 和 `ls`。仅共享时保留 `PIANO_SHARE_RO=1`，省略 `PIANO_SEED_RO=1`，跳过项目盘制作和复制，并去掉下方的 `--seed-ro project.ext4`。
+
+~~~sh
+PIANO_SEED_RO=1 PIANO_SHARE_RO=1 bash userland/virt/guest/alpine-vm.sh \
+  --minirootfs alpine.tar.gz --sha256 "$ALPINE_SHA256" \
+  --apk-cache apk.tar.gz --apk-sha256 "$APK_SHA256" --busybox busybox \
+  --ssh-pubkey dev.pub --out vm-ro --docker
+(cd vm-ro && sha256sum -c SHA256SUMS)
+mke2fs -t ext4 -d project/ project.ext4 256M
+~~~
+
+将 `guest-kernel/arch/arm64/boot/Image`、`vm-ro/initramfs-switchroot.gz`、`vm-ro/alpine.ext4` 和干净且未挂载的 `project.ext4` 复制到 macOS 上存放两个启动程序的新目录。保持项目盘不变。在该目录中创建新的共享目录并启动一个客体。
+
+~~~sh
+mkdir "$HOME/guest-export" &&
+./gh-nat --forward 2222:22 -- ./gh-linux Image initramfs-switchroot.gz \
+  --cpus 2 --mem-mb 2048 --console --disk-rw alpine.ext4 \
+  --seed-ro project.ext4 --share-ro "$HOME/guest-export"
+~~~
+
+在 Alpine 中核对实际挂载。
+
+~~~sh
+grep -E ' /mnt/(project|share) ' /proc/mounts
+~~~
+
+`/mnt/share` 应挂载 `host`（9p），`/mnt/project` 应挂载项目盘（ext4），两者均须有 `ro,nodev,nosuid`。项目盘另须有 `noexec`，挂载时用 `noload` 禁止日志回放。逐项核对标志，顺序可不同。
+
+缺少挂载时先核对对应的 `/chosen` 标记。若构建时未启用相应支持，重新成套构建根盘和 initramfs。出现 `mount share` 时检查内核是否内建 VirtIO 9P。路径、权限或目录非空报错时，离线检查客体镜像。`/mnt` 和所需挂载点均须是 `root:root` 所有、权限为 `0755` 的真实目录，挂载点还须为空。

@@ -7,6 +7,7 @@ Git inputs are pinned by URL and commit; downloaded files by SHA-256. SDK settin
 
 - [apple.lock.toml](apple.lock.toml)
 - [firmware.lock.toml](firmware.lock.toml)
+- [gunyah.lock.toml](gunyah.lock.toml) pairs separate driver and VMM commits. The [guest kernel](../docs/GUNYAH.en.md) has its own pin.
 - [image-tools.lock.toml](image-tools.lock.toml)
 - [installer.lock.toml](installer.lock.toml)
 - [installer-ui.lock.toml](installer-ui.lock.toml) pins LVGL 9.6.1 lite, cJSON, Noto Sans CJK SC, licenses and arm64 build dependencies.

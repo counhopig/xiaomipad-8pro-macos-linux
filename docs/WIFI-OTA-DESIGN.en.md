@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # REQ-011 · Wi-Fi / SSH ESP OTA contract
 
-[中文](WIFI-OTA-DESIGN.md)
+[中文](WIFI-OTA-DESIGN.md) · [Build guide](BUILD.en.md) · [Architecture](ARCHITECTURE.en.md)
 
 **`write_provider` remains `unsupported`. `DarwinLoader.c` keeps `trial = NULL` until all mandatory hardware proofs below are complete.**
 This Phase 2 contract governs both gates on Piano (SM8750). Diagnostics grant no write or trial authority.
@@ -22,7 +22,7 @@ Claim | Producer | Consumer and refusal
 `generation`|Release candidate, installer receipt and live installed counter (**missing**)|Receipt and plan require 1 ≤ trusted floor ≤ receipt = live < candidate < 2⁶⁴. Selector also rejects reuse.
 `known_good`|Installer acknowledgment and live confirmation of this installation (**missing**)|Receipt parser and preflight each require literal true. Guard counters cannot substitute.
 `recovery_ready`|Live recovery verifier via mailbox (**missing**)|Preflight requires literal true. A compatible PREV probe alone cannot certify recovery.
-`esp_uuid`|Loader volume, installer receipt, independent pin and full GPT|`receipt.py` and plan require one nonzero `esp_partition_uuid` after normalization. Reject standalone images.
+`esp_uuid`|Loader volume, installer receipt, independent pin and full GPT|Require the same nonzero canonical `esp_partition_uuid` throughout. Mixed byte orders block planning. Reject standalone images.
 `loaded_sha256`|`DarwinMeasure` hashes loaded bytes|`receipt.py` requires installed primary, valid digest and length matching `active_sha256` and `active_bytes`.
 `prev_sha256`|`DarwinMeasurePrev` streams PREV independently|`receipt.py` requires compatible probe 3 and receipt digest and byte count. Reject reused loaded data or missing second record.
 `write_provider`|`preflight.py` constant and `boot-switch` status|Preflight and receipt checks accept only `unsupported` for diagnostics. Plan always returns `can_stage=false`.
@@ -36,8 +36,8 @@ Require valid power readings both times, with PD online or charge ≥30%. Matchi
 
 `boot/darwin/DarwinEvidence.h` checks the actual EFI handle, GPT system flag, ESP type and `macos_esp` name.
 Require valid boot evidence, source 1 (installed primary) and the UUID-present bit. Wire validation alone is insufficient.
-`drivers/soc/ufs/EspNextLayout.h` copies the raw unique GUID at `e+16`. `next_layout.py` also emits raw hex.
-Convert raw to canonical loader order once by reversing the first 4, 2 and 2 bytes separately. Keep the last eight unchanged.
+`drivers/soc/ufs/EspNextLayout.h` checks the last LBA and ESP start and size against pins. It converts the GPT partition GUID to the canonical order used by `DarwinEvidence.h` and compares it with an independent UUID pin.
+Only `userland/esp-update/next_layout.py` still emits raw `uid.hex()`. Convert raw GPT bytes once by reversing the first 4, 2 and 2 bytes separately. Leave the last eight unchanged. Never swap canonical bytes again.
 
 ```text
 GPT       33221100554477668899aabbccddeeff
@@ -45,7 +45,7 @@ EFI       00112233445566778899aabbccddeeff
 UUID      00112233-4455-6677-8899-aabbccddeeff
 ```
 
-Today plan compares hex strings directly. Mixed orders block the join. Never try both orders or infer the LUN from a UUID.
+`plan.py` compares hex strings directly. Mixed orders block the join. Never try both orders or infer the LUN from a UUID.
 
 ## Storage authority
 
@@ -62,9 +62,9 @@ Require matching, clean FAT mirrors, unique paths, valid aliases and chains, no 
 NEXT must be contiguous, nonempty, 4096-byte aligned and exactly the expected size. Exclude cluster slack.
 Preserve space for primary and PREV up to 240 MiB each plus a directory cluster, accounting for existing allocations.
 
-The installer must permanently reserve and pin two distinct, independent absolute 4 KiB LBAs A and B on this ESP.
+For initial provisioning, `EspNextLayout.h` already checks that A and B are distinct absolute 4 KiB LBAs in the ESP reserved region. Both host validators check for overlap and read each block.
 For each, require `3 <= LBA - esp_start < BPB_RsvdSecCnt`. Exclude FSInfo, backup through backup+2 and backup+FSInfo.
-Require both whole blocks zero at initial provisioning. Zeros and test fixture addresses confer no ownership.
+Both validators reject any nonzero byte in either block. Zeros and fixture addresses confer no ownership. A future installer must permanently reserve and independently pin both blocks on the live ESP.
 After provisioning, require the defined record state and retained ownership. Never reclaim unknown contents as empty.
 
 ## Payload framing remains unresolved

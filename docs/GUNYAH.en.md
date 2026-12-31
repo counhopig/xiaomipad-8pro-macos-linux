@@ -3,7 +3,9 @@
 
 [中文](GUNYAH.md)
 
-These steps target main and remain unverified on the tablet. On piano running macOS, supply separate `gh-nat` and `gh-linux` executables. The latter needs the `com.apple.security.hypervisor` entitlement to launch a guest through `Sm8750Gunyah`.
+This recipe targets `96fa3913`. The [changelog](../CHANGELOG.en.md) reports a Stage 16 read-only share test on hardware at `f51fb109`. The full recipe below remains unverified on the tablet at this revision.
+
+The [packaged `piano-virt`](ARCHITECTURE.en.md#gunyah-guests) uses vmnet and offers a [read-only `--probe`](BUILD.en.md#inputs). For this guide, supply standalone `gh-nat` and `gh-linux` on piano running macOS. A non-root task can open the `Sm8750Gunyah` type-1 client. The driver checks the calling task, so `gh-linux` must have the `com.apple.security.hypervisor` entitlement.
 
 ## Build offline on Linux
 
@@ -13,19 +15,19 @@ Supply static arm64 BusyBox with `switch_root`, one single-line Ed25519 public k
 
 ~~~sh
 guest=userland/virt/guest
-python3 "$guest/kernel-oci.py" --src linux-sm8750 --out kernel
-(cd kernel && sha256sum -c SHA256SUMS)
+python3 "$guest/kernel-oci.py" --src linux-sm8750 --out guest-kernel
+(cd guest-kernel && sha256sum -c SHA256SUMS)
 bash "$guest/alpine-vm.sh" --minirootfs alpine.tar.gz --sha256 "$ALPINE_SHA256" \
   --apk-cache apk.tar.gz --apk-sha256 "$APK_SHA256" --busybox busybox \
   --ssh-pubkey dev.pub --out vm --docker
 (cd vm && sha256sum -c SHA256SUMS)
 ~~~
 
-Use fresh output directories. Outside the source tree, `kernel-oci.py` checks the cleaned source digest, merges `oci-7.4.fragment` into tinyconfig and validates the built-in configuration and arm64 Image. `alpine-vm.sh` installs packages with offline apk, checks Docker package pins when enabled and records versions in `vm/versions`.
+Use a new or empty `guest-kernel/` outside `linux-sm8750/`. The Alpine output directory `vm/` must not yet exist. Outside the source tree, `kernel-oci.py` checks the cleaned source digest, merges `oci-7.4.fragment` into tinyconfig and validates the built-in configuration and arm64 Image. `alpine-vm.sh` installs packages with offline apk, checks Docker package pins when enabled and records versions in `vm/versions`.
 
 ## Launch on macOS
 
-Copy `kernel/arch/arm64/boot/Image`, `vm/initramfs-switchroot.gz` and `vm/alpine.ext4` to the directory containing both executables on macOS. Launch from that directory. Disk writes persist, so use the file with one guest at a time.
+Copy `guest-kernel/arch/arm64/boot/Image`, `vm/initramfs-switchroot.gz` and `vm/alpine.ext4` to the directory containing both executables on macOS. Launch from that directory. Disk writes persist, so use the file with one guest at a time.
 
 ~~~sh
 ./gh-nat --forward 2222:22 -- ./gh-linux Image initramfs-switchroot.gz \
@@ -34,9 +36,9 @@ Copy `kernel/arch/arm64/boot/Image`, `vm/initramfs-switchroot.gz` and `vm/alpine
 
 Replace `--console` with `--raw-console` only when stdin and stdout share the same foreground terminal. Ctrl-C goes to the guest. To stop the VM externally, send SIGTERM to `gh-linux`. Hangup, EOF and job-control signals also stop it. SIGSTOP and SIGKILL prevent cleanup. Run `stty sane` if needed.
 
-- `--cpus` accepts 1, 2 or 4 (default 1). `--mem-mb` accepts even values from 512 through 2048 MiB (default 512).
+- `--cpus` accepts 1, 2 or 4 (default 1). `--mem-mb` accepts even values from 512 through 2048 MiB (default 512). On `Create NoMemory`, wait for host memory pressure to ease or reduce `--mem-mb`.
 - `gh-linux` sets the device tree properties `/chosen/rng-seed` (32 random bytes) and `/chosen/piano,utc-seconds` (host Unix time) automatically. Early userspace sets the clock from a valid timestamp, by default mounts `/dev/vda` as writable ext4 and uses `switch_root` to hand PID 1 to Alpine’s `/sbin/init`. Read-only `--disk` cannot boot this image.
-- For a read-only project disk, prefix the `alpine-vm.sh` command with `PIANO_SEED_RO=1` and include `stat` and `ls` in BusyBox. Use the resulting initramfs and root image together. On Linux, create a fresh image from a trusted staging directory with `mke2fs -t ext4 -d project/ project.ext4 256M`. Copy the clean, unmounted image to macOS. Keep it unchanged while running.
+- For a project disk alone, prefix the Alpine build with `PIANO_SEED_RO=1`. Use the matching initramfs and root image and prepare `project.ext4` as shown below.
 - Append `--seed-ro project.ext4` once alongside `--disk-rw alpine.ext4`. Use a separate regular file (512 B to 1 TiB, multiple of 512 B, no symlink or root alias). With `/chosen/piano,seed-ro` set to the string `1`, early userspace identifies the writable root and read-only project by serial (`piano-gh-linux` and `piano-gh-seed`) and checks both modes. It mounts the project at `/mnt/project` with `ro,noload,nodev,nosuid,noexec`.
 - Append `--share-ro <host_dir>` once to export a controlled host directory over read-only `9P2000.L`. Use a guest image with `PIANO_SHARE_RO=1` support to mount tag `host` at `/mnt/share` when `/chosen/piano,share-ro` is the string `1`. Slot 4 (MMIO `0x0a004000`, SPI 20, RM bell 14) can coexist with `--seed-ro`. The host resolves the supplied path at startup. Keep the tree free of secrets, mount aliases and concurrent writers. Guest walks reject symlinks.
 
@@ -47,3 +49,35 @@ In another macOS terminal run `ssh -p 2222 dev@127.0.0.1`. Compare the Ed25519 f
 With `--docker`, OpenRC starts rootful Docker with `overlay2` on ext4, unified cgroup2 (`cgroupfs`) and `iptables-nft`. The daemon listens only on the guest’s `/var/run/docker.sock`. The builder grants no Docker access to `dev`. If you already have guest administrator access, run `piano-docker-check` to verify the configuration.
 
 To serve HTTP on the Mac’s loopback interface, add a second `--forward 8080:8080` before `--`. For a trusted arm64 image serving port 80, run `docker run -p 10.0.2.15:8080:80 IMAGE` as a guest administrator. This publishes on the guest’s DHCP address. Connect from macOS at `127.0.0.1:8080`.
+
+## Stage 16 read-only share with a project disk
+
+On Linux, reuse the inputs and kernel from above. Start with a trusted `project/` directory and absent `project.ext4` and `vm-ro/` outputs. Either feature requires BusyBox with `stat` and `ls`, including share-only builds. For share-only use, keep `PIANO_SHARE_RO=1`, omit `PIANO_SEED_RO=1`, skip the project image and drop `--seed-ro project.ext4` below.
+
+~~~sh
+PIANO_SEED_RO=1 PIANO_SHARE_RO=1 bash userland/virt/guest/alpine-vm.sh \
+  --minirootfs alpine.tar.gz --sha256 "$ALPINE_SHA256" \
+  --apk-cache apk.tar.gz --apk-sha256 "$APK_SHA256" --busybox busybox \
+  --ssh-pubkey dev.pub --out vm-ro --docker
+(cd vm-ro && sha256sum -c SHA256SUMS)
+mke2fs -t ext4 -d project/ project.ext4 256M
+~~~
+
+Copy `guest-kernel/arch/arm64/boot/Image`, `vm-ro/initramfs-switchroot.gz`, `vm-ro/alpine.ext4` and the clean, unmounted `project.ext4` into a fresh macOS directory with both launchers. Keep the project image unchanged. From that directory, create a new export and launch one guest.
+
+~~~sh
+mkdir "$HOME/guest-export" &&
+./gh-nat --forward 2222:22 -- ./gh-linux Image initramfs-switchroot.gz \
+  --cpus 2 --mem-mb 2048 --console --disk-rw alpine.ext4 \
+  --seed-ro project.ext4 --share-ro "$HOME/guest-export"
+~~~
+
+In Alpine, inspect the effective mounts.
+
+~~~sh
+grep -E ' /mnt/(project|share) ' /proc/mounts
+~~~
+
+Expect `host` at `/mnt/share` (9p) and the seed disk at `/mnt/project` (ext4), both with `ro,nodev,nosuid`. The project also requires `noexec` and is mounted with `noload` to suppress journal replay. Check flags individually regardless of order.
+
+If a mount is missing, check the corresponding `/chosen` marker and rebuild the matching pair if support was compiled out. For `mount share`, check built-in VirtIO 9P support. For path, permissions or nonempty-directory errors, inspect the guest image offline. `/mnt` and the requested mountpoints must be real `root:root` directories with mode `0755`, and the mountpoints must be empty.

@@ -11,15 +11,15 @@
 patches/<XNU 版本>/
   series        补丁完整应用顺序
   local/        本项目追加改动
-  platform/     平台中断与设备树选项补丁（armcpu-spi-counts、armdt-options）
+  platform/     armcpu-secondary-state.patch, armcpu-spi-counts.patch, armdt-options.patch
   droidvm/ veil/ sm8750/
                 从其他仓库导入的补丁
 config/         内核配置片段
 ```
 
-`patches/<XNU 版本>/series` 定义完整应用顺序，`local/` 存放本项目追加改动，`platform/` 存放平台中断与设备树选项补丁，其余子目录存放从其他仓导入的补丁，`config/` 存放配置片段。导入补丁保留作者、日期、说明及标明仓库和提交的 `Origin:`。XNU 版本见 [kernel.lock.toml](../pins/kernel.lock.toml)，导入来源见 [NOTICE](../NOTICE)。
+导入补丁保留作者、日期、说明及标明仓库和提交的 `Origin:`。XNU 版本见 [kernel.lock.toml](../pins/kernel.lock.toml)，导入来源见 [NOTICE](../NOTICE)。
 
-在仓库根目录执行 `grep -Ec '^[^#[:space:]]' kernel/patches/xnu-12377.121.6/series` 统计 XNU 序列。`1988ee6a` 时共 175 条，其中 droidvm 48、veil 3、sm8750 23、local 101。`tools/xnu-tree` 的 sync 和 export 仅处理该序列。`tools/build-support/kernel.py` 另将平台补丁应用于 ArmCpu 与 ArmDTPlatform，XNU 检出树不包含这些修改。
+在仓库根目录执行 `grep -Ec '^[^#[:space:]]' kernel/patches/xnu-12377.121.6/series` 统计 XNU 序列。`tools/xnu-tree` 的 sync 和 export 仅处理该序列。`tools/build-support/kernel.py` 另将平台补丁应用于 ArmCpu 与 ArmDTPlatform，XNU 检出树不包含这些修改。
 
 ## 修改内核
 

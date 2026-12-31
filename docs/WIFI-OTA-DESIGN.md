@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # REQ-011 · Wi-Fi / SSH ESP OTA 契约
 
-[English](WIFI-OTA-DESIGN.en.md)
+[English](WIFI-OTA-DESIGN.en.md) · [构建指南](BUILD.md) · [架构](ARCHITECTURE.md)
 
 **在下列强制硬件验证全部完成前，`write_provider` 保持 `unsupported`，`DarwinLoader.c` 保持 `trial = NULL`。**
 本二期契约约束 Piano（SM8750）的写入和试启动。诊断结果不授予任何操作权限。
@@ -22,7 +22,7 @@
 `generation`|发布候选代次、安装回执及实时安装代次（**缺失**）|回执校验与规划要求 1 ≤ 可信下限 ≤ 回执 = 实时值 < 候选值 < 2⁶⁴。选择器另拒绝复用。
 `known_good`|安装方签署的确认及本次安装的实时成功确认（**缺失**）|回执解析和预检各自要求布尔真值，守卫计数不能替代。
 `recovery_ready`|通过邮箱上报的实时恢复验证器（**缺失**）|预检要求布尔真值，仅有 PREV 兼容性探测不能证明可恢复。
-`esp_uuid`|加载卷、安装回执、独立基准和完整 GPT|`receipt.py` 与规划要求统一字节序后的 `esp_partition_uuid` 非零且一致，拒绝独立分区镜像。
+`esp_uuid`|加载卷、安装回执、独立基准和完整 GPT|各方须提供一致且非零的规范序 `esp_partition_uuid`。混用字节序会阻断规划。拒绝独立分区镜像。
 `loaded_sha256`|`DarwinMeasure` 对实际加载字节计算摘要|`receipt.py` 要求来源为已安装主包，有效摘要和长度分别匹配 `active_sha256` 和 `active_bytes`。
 `prev_sha256`|`DarwinMeasurePrev` 独立流式读取 PREV|`receipt.py` 要求兼容探测值为 3，摘要与长度匹配回执。拒绝复用加载数据或缺少第二条记录。
 `write_provider`|`preflight.py` 常量和 `boot-switch` 状态|预检与回执校验仅接受 `unsupported` 进行诊断。规划始终返回 `can_stage=false`。
@@ -36,8 +36,8 @@
 
 `boot/darwin/DarwinEvidence.h` 校验实际 EFI 句柄、GPT 系统标志、ESP 类型及 `macos_esp` 名称。
 必须有有效启动证据、来源 1（已安装主包）和 UUID 存在位。仅校验记录格式不够。
-`drivers/soc/ufs/EspNextLayout.h` 复制 `e+16` 处的原始分区唯一 GUID，`next_layout.py` 也输出原始十六进制。
-转成加载器规范序时只转换一次，分别反转开头的 4、2、2 字节组，末八字节不变。
+`drivers/soc/ufs/EspNextLayout.h` 核对末尾 LBA、ESP 起点及长度与固定值是否一致，将 GPT 分区 GUID 转为 `DarwinEvidence.h` 使用的规范序，再与独立固定的 UUID 比对。
+仅 `userland/esp-update/next_layout.py` 仍输出原始 `uid.hex()`。原始 GPT 字节只转换一次，分别反转开头的 4、2、2 字节组，末八字节不变。规范序字节禁止再次反转。
 
 ```text
 GPT       33221100554477668899aabbccddeeff
@@ -45,7 +45,7 @@ EFI       00112233445566778899aabbccddeeff
 UUID      00112233-4455-6677-8899-aabbccddeeff
 ```
 
-当前规划直接比较十六进制字符串，混用字节序会阻断关联。禁止尝试两种顺序择一通过或仅凭 UUID 推断 LUN。
+`plan.py` 直接比较十六进制字符串，混用字节序会阻断关联。禁止尝试两种顺序择一通过或仅凭 UUID 推断 LUN。
 
 ## 存储权限
 
@@ -62,9 +62,9 @@ UUID      00112233-4455-6677-8899-aabbccddeeff
 NEXT 必须连续、非空、按 4096 字节对齐且长度精确匹配，排除簇尾余量。
 计入已有分配后，仍须保证主包与 PREV 各可达 240 MiB，并留一个目录簇。
 
-安装方须在此 ESP 永久预留并固定两个互异且独立的 4 KiB 绝对 LBA，分别为 A、B。
+首次配置时，`EspNextLayout.h` 已检查 A、B 是 ESP 保留区内两个互异的 4 KiB 绝对 LBA。两套主机校验器均检查重叠并读取整块。
 每块均须满足 `3 <= LBA - esp_start < BPB_RsvdSecCnt`，排除 FSInfo、backup 至 backup+2 及 backup+FSInfo。
-首次配置要求两块全零。全零或测试地址均不能证明归属。
+任一块存在非零字节，两套校验器都会拒绝。全零或测试地址均不能证明归属。未来安装器须在实机 ESP 上永久预留并独立固定这两块。
 配置后须验证记录状态及持续归属，不得将未知内容当作空闲空间。
 
 ## 载荷封装尚未确定

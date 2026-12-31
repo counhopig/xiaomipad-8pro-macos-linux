@@ -15,8 +15,6 @@ Separate v2.0.0 checks that day covered RAM installer boot and keyless host asse
 
 **v2.1.0 (2026-12-28)**. BOE `35-02-0b` switched through five QSEED4 HiDPI modes. Captures show all three PianoStatus tabs over wallpaper and System Settings.
 
-**Installer regression (PR #31, fixes #27, merged as `c66b6b1f94eb`)**. 599 host/KVM tests passed. Read-only RAM checks on CN 16+512 BOE (HyperOS `4.0.6.0.XPYCNXM`) resolved `01ca31b651fd` offline without `git`, read real `super` (`SUPER_HDR_FLAGS=0x1`) and extracted BOE touch and Wi-Fi firmware. With an outer `umask 077`, the real ARM64 kernel, `apfs.ko` and `apfs_vm.Local` created all 13 overlay and parent directories as `0755` on tmpfs while private directories stayed `0700`. These records leave v2.1.1 destructive fresh installation, reinstall and restore unverified.
-
 ## Historical baseline
 
 Measured on 2026-12-27 on 16 GB / 512 GB `piano` with matching TurnipMetal v0.17.0 desktop and boot images at `500a4b3a`.
@@ -45,6 +43,8 @@ Mesh in ICB, multi-plane tensors, ray curves and traversal metrics remain unsupp
 This is a private source build. Keep this cache configuration out of public release builds. Use the SDKs, firmware and container from the [build guide](BUILD.en.md). Set `inputs` to the input directory and `out` to a writable directory outside the repository with room for the full desktop. The commands below keep writable caches under `out` so the input tree can remain read-only.
 
 Check sector count and Android allocation in the [runbook](INSTALL-RUNBOOK.en.md). The example assumes 512 GB with Android 16 GiB. `--esp --persistent-data --reset-after 0` belong to desktop and cannot be passed directly to bundle.
+
+Boot and desktop reset after 300 seconds by default. `--reset-after 0` disables that timer but keeps a [180-second startup guard](ARCHITECTURE.en.md#boot-guard-and-fallback). If WindowServer fails to execute in time, the device resets to `normal`. Once it executes, the system can run continuously.
 
 ```sh
 export PIANO_BUILD_CACHE="$out/private"

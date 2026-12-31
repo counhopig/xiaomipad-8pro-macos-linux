@@ -7,6 +7,7 @@ Git 输入以 URL 和提交固定，下载文件以 SHA-256 固定。SDK setting
 
 - [apple.lock.toml](apple.lock.toml)
 - [firmware.lock.toml](firmware.lock.toml)
+- [gunyah.lock.toml](gunyah.lock.toml) 分别固定配套的驱动和 VMM 提交。[客体内核](../docs/GUNYAH.md)另行锁定。
 - [image-tools.lock.toml](image-tools.lock.toml)
 - [installer.lock.toml](installer.lock.toml)
 - [installer-ui.lock.toml](installer-ui.lock.toml) 固定 LVGL 9.6.1 lite、cJSON、Noto Sans CJK SC、许可文件和 arm64 构建依赖。

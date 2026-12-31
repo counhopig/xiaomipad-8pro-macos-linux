@@ -15,8 +15,6 @@
 
 **v2.1.0（2026-12-28）**　BOE `35-02-0b` 通过 QSEED4 五档 HiDPI 切换，PianoStatus 三页均在壁纸和系统设置上方截屏留档。
 
-**安装器回归（PR #31，修复 #27，合入 `c66b6b1f94eb`）**　599 项主机/KVM 测试通过。国行 16+512 BOE（HyperOS `4.0.6.0.XPYCNXM`）只读 RAM 验证覆盖无 `git` 离线解析 `01ca31b651fd`、读取真实 `super`（`SUPER_HDR_FLAGS=0x1`）及提取 BOE 触控和 Wi-Fi 固件。真实 ARM64 内核、`apfs.ko` 和 `apfs_vm.Local` 在外层 `umask 077` 下用 tmpfs 测得 13 个覆盖目录及父目录均为 `0755`，私有目录仍为 `0700`。这些记录未验证 v2.1.1 真机擦盘新装、重装或恢复。
-
 ## 历史基线
 
 以下为 2026-12-27 在 16 GB / 512 GB `piano` 上以 `500a4b3a` 配套 TurnipMetal v0.17.0 桌面与启动镜像实测。
@@ -45,6 +43,8 @@ Metal 4 已实现队列、命令分配器、缓冲与编码器、参数表、编
 以下为私有源码构建，公开预编译流程禁止沿用该缓存配置。按[构建指南](BUILD.md) 准备 SDK、固件和容器。将 `inputs` 指向输入目录，将 `out` 指向仓库外能容纳完整桌面的可写目录。以下命令把缓存写入 `out`，输入目录可保持只读。
 
 先按[操作手册](INSTALL-RUNBOOK.md)核实扇区数和 Android 空间。下例仅适用于 512 GB、Android 16 GiB，`--esp --persistent-data --reset-after 0` 供 desktop 使用，不可直接传给 bundle。
+
+boot 和 desktop 默认 300 秒复位。`--reset-after 0` 关闭定时复位，仍保留 [180 秒启动守卫](ARCHITECTURE.md#启动守卫与回退)。若 WindowServer 未及时执行，设备会复位至 `normal`。执行后可持续运行。
 
 ```sh
 export PIANO_BUILD_CACHE="$out/private"

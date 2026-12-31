@@ -64,7 +64,7 @@ python3 tools/installer-build --inputs "$INSTALLER_INPUTS" --output "$INSTALLER_
 
 合并改变提交时须基于最终提交重建八项。核对标签、版本、完整提交、唯一文件名、URL、摘要及四个启动部件，再复测全新私有组装和正式发布后的平板路径。安装器自动发现仅列出稳定版。PianoStatus 直接读取主分支的双语更新日志，发布时须协调资产与版本公告。
 
-验收时每次启动新进程，分别传 `-OpenTabAtLaunch overview`、`power` 或 `hardware`，覆盖中英文与明暗外观。`-OpenTab` 是别名，未指定页时 `-OpenExpandedAtLaunch YES` 选硬件。`-OpenMenuAtLaunch YES` 打开面板，`-OpenCustomizeAtLaunch YES` 打开自定界面，`-OpenAboutAtLaunch YES` 优先于上述选项。v2.1.0 曾通过五组签名 `arm64e` 测试。
+验收时每次启动新进程，分别传 `-OpenTabAtLaunch overview`、`power` 或 `hardware`，覆盖中英文与明暗外观。`-OpenTab` 是别名，未指定页时 `-OpenExpandedAtLaunch YES` 选硬件。`-OpenMenuAtLaunch YES` 打开面板，`-OpenCustomizeAtLaunch YES` 打开自定界面，`-OpenAboutAtLaunch YES` 优先于上述选项。
 
 ## 从源码构建的主机要求
 
@@ -99,9 +99,11 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --persisten
 
 默认配方自动登录默认账户（见 [FAQ](FAQ.md#默认账户和密码是什么)）并跳过系统设置助理，开机直接进入桌面。指定自己的账户设置或其他文件可传入 `--recipe /path/to/private.toml`。输出含账户数据，以及本地组装的 Apple 和原厂组件，请保存在本地。构建仅生成主机文件，不操作平板。
 
+仅 `piano` 个人版 `tools/build desktop` 可加 `--fingerprint-helpers`，选装 `piano-fp-cli` 等用户态工具。公开模式、`bundle` 和其他目标均拒绝该选项。此选项不控制 `PianoFingerprint` 内核扩展或 MiPPS 密钥选择。
+
 ## 从 ESP 加载桌面
 
-boot 或 desktop 默认 300 秒复位，持续运行传 `--reset-after 0`。bundle 内部为 desktop 注入 `--esp --persistent-data --reset-after 0`，禁止把这些选项或 `--boot-arg` 直接传给 bundle。
+boot 和 desktop 默认 300 秒复位。`--reset-after 0` 关闭定时复位，仍保留 [180 秒启动守卫](ARCHITECTURE.md#启动守卫与回退)。若 WindowServer 未及时执行，设备会复位至 `normal`。执行后可持续运行。bundle 内部为 desktop 注入 `--esp --persistent-data --reset-after 0`，禁止把这些选项或 `--boot-arg` 直接传给 bundle。
 
 下例适用于 512 GB 双启动机型，Android 分配 16 GiB。升级前请核对原有布局和分配大小。
 
@@ -128,15 +130,15 @@ tools/esp-image /path/to/build/BOOT.BIN /path/to/build/esp.fat \
 
 [固件清单](../pins/stock-piano.toml)同时记录 `OS3.0.303.0.WPYCNXM` 和 `OS4.0.6.0.XPYCN` 的已知长度与 SHA-256。后续 HyperOS OTA 的机主文件须符合允许的分区、路径、格式和大小范围。SQE 至少 32 KiB，AQE 至少 8 KiB，均须按 4 字节对齐且版本字非零。ZAP 和 VPU35 的 ELF/MDT 内联哈希段不得与头部或加载段重叠，仍须通过 PAS 鉴权。蓝牙 NVM 上限为 16,384 字节。结构校验通过不能保证新 ROM 可启动。
 
-已知 HyperOS 4.0.6.0 固件配置不能保证旧安装器能解析 `super` 的 LP 元数据。Virtual A/B 合并未确认完成时停止。合并后允许空 `cow` 组、零 extent 的 `*-cow` 占位，分区属性仅允许 `0x0`、`READONLY`（`0x1`）、`UPDATED`（`0x4`）或两者组合（`0x5`）。仍拒绝分配了 extent 的 COW 或快照成员（包括快照组内的普通名称）、槽位不符及非法标志（含禁用和槽位后缀标志）。切勿手改 `super`。
+未确认 Virtual A/B 合并完成时必须停止。切勿手改 `super`。继续前请核对 [LP 元数据规则](../pins/README.md)。
 
 Android OTA 后，先核对当前槽位和已安装的 HyperOS 版本，再尝试[恢复 Android](INSTALL.md#恢复-android)。当前为 B 槽或受保护的 A/B 分区元数据发生变化时，安装器会停止恢复。即使仍为 A 槽，也要确认备份与当前版本一致。切勿强切槽位或修改备份来绕过检查。
 
 采集器按 `androidboot.hwc` 选择 `modem_a:image/peach/` 下的无线板文件。CN 只取 `bd_p81.elf`，明确的非 CN 地区只取 `bd_p81gl.elf`，仅在缺失或未知时才允许前者缺失后尝试后者。输出均为 `WCN7860/bdwlan.elf`。Global 只在主机上用合成样本验证。`EFI/DARWIN/firmware/current/COMPLETE` 记录实收的长度与 SHA-256，打包、桌面组装和 ESP 更新复核同一代文件。`persist`、SoC、ROM 传感器与面板校准另行绑定。
 
-构建根据 [kc-modules.txt](../boards/piano/kc-modules.txt) 选择驱动组，按清单顺序链接内核集合。默认包含 `Sm8750Camera`、`Sm8750Torch` 与 `Sm8750Video`（Iris VPU 3.5）；`tools/build` 在 `piano` 上默认附加 `sm8750-video=6 sm8750-video-vt=1 sm8750-torch=2 sm8750-camera=5`（无启动参数时各驱动仍回退跳过探测）。`Sm8750Dp` 只接收 USB-C 通知。构建桌面时需在输入目录下提供本机固件 `piano-firmware/Sm8750Video/vpu35_4v.mbn`。`pins/vendor-firmware.lock.toml` 记录两个已知版本的长度和摘要。其他机主版本仍须通过上述校验。内置摄像头采集未经本版真机验证。
+构建根据 [kc-modules.txt](../boards/piano/kc-modules.txt) 选择驱动组，按清单顺序链接内核集合。默认包含 `Sm8750Camera`、`Sm8750Torch` 与 `Sm8750Video`（Iris VPU 3.5）；`tools/build` 在 `piano` 上默认附加 `sm8750-video=6 sm8750-video-vt=1 sm8750-torch=2 sm8750-camera=5`（无启动参数时各驱动仍回退跳过探测）。`piano` 上的 `Sm8750Dp` 默认启用热插拔，须有客户端接入才会上电。驱动已实现链路训练和扫描输出，外接显示器兼容性仍需实测。构建桌面时需在输入目录下提供本机固件 `piano-firmware/Sm8750Video/vpu35_4v.mbn`。`pins/vendor-firmware.lock.toml` 记录两个已知版本的长度和摘要。其他机主版本仍须通过上述校验。内置摄像头采集未经本版真机验证。
 
-`tools/build virt` 编译 `Sm8750Gunyah`，`tools/build utilities` 生成 `/usr/local/bin/piano-virt`。桌面内核集合为 vmnet 保留 `IOUserEthernet`。安装匹配版本后，`piano-virt --probe` 从 IORegistry 只读查询启动时的 HYP_IDENTIFY 和 RM VMID，不打开虚拟机或磁盘。服务缺失时探测失败，应先检查引导交接和驱动日志。
+`tools/build virt` 编译 `Sm8750Gunyah`，`tools/build utilities` 生成 `/usr/local/bin/piano-virt`。桌面内核集合为 vmnet 保留 `IOUserEthernet`。安装匹配版本后，`piano-virt --probe` 从 IORegistry 只读查询启动时的 HYP_IDENTIFY 和 RM VMID，不打开虚拟机或磁盘。服务缺失时探测失败，应先检查引导交接和驱动日志。独立的 `gh-linux` 和 `gh-nat` 启动流程见 [Gunyah 客体指南](GUNYAH.md)。
 
 本地输入放在 `--inputs` 指定的目录。构建按需下载其余固定依赖。版本、URL、文件名和 SHA-256 见 `pins/kernel-build.lock.toml`、`pins/apple.lock.toml` 和 `pins/firmware.lock.toml`。
 
@@ -145,14 +147,14 @@ Android OTA 后，先核对当前槽位和已安装的 HyperOS 版本，再尝�
 | `iPhoneOS26.5.sdk/` | Xcode 26.5 的 iPhoneOS SDK，位于 `Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/`，供 XNU 使用。在 Linux 上用 `tools/apple-sdk` 从 `.xip` 取出（见[下文](#在-linux-上取得-apple-sdk)）。 |
 | `MacOSX26.1.sdk/` | Xcode 26.1 的 macOS SDK，位于 `Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/`，供内核扩展和桌面程序使用。在 Linux 上用 `tools/apple-sdk` 取出；从 Mac 复制时复制 SDK 目录内容并保留内部符号链接。 |
 | `Kernel_Debug_Kit_26.5.2_build_25F84.dmg` | Apple Developer Downloads 的同版 KDK（需要登录）。`.dmg` 原样放在此处：构建在 Linux 上直接读取它并核对 SHA-256。 |
-| `apple/<构建号>/<文件名>` | 可选，从 Apple 锁文件指定的同版 IPSW 提取的成员。内核集合与显示 ABI 直接使用 `26C62/kernelcache.release.mac17j`（不再需要 `26A434`）。系统卷的 Apple URL 失效时，提供 `26C62` 的三个系统镜像（明文名见锁文件）、静态信任缓存以及 System 和 App 信任缓存。 |
+| `apple/<构建号>/<文件名>` | 可选，从 Apple 锁文件指定的同版 IPSW 提取的成员。内核集合与显示 ABI 直接使用 `26C62/kernelcache.release.mac17j`。系统卷的 Apple URL 失效时，提供 `26C62` 的三个系统镜像（明文名见锁文件）、静态信任缓存以及 System 和 App 信任缓存。 |
 | `piano-ubuntu-v1.6.7-boot.zip` | 构建脚本自动下载，核对 ZIP 的 SHA-256，提取 `boot/boot-ram-maintenance.img` 后核验镜像、内核和 DTB。离线时可预放 ZIP 或已提取的 `piano-ubuntu-v1.6.7-maintenance-boot.img`。见[内核构建锁](../pins/kernel-build.lock.toml)。 |
 
 离线准备固定输入，允许时以已验证的提取成员代替完整 IPSW。需完整的 `git/uefi` 子树、`git/UniXNU`、`git/ext4`（Android 的 ESP 也用）、固定提交的 `git/mesa`、`llvm-21.1.8.src.tar.xz`、`cmake-21.1.8.src.tar.xz`、`third-party-21.1.8.src.tar.xz`。预检只查所选 Apple 输入和 SDK 设置，已有内核时跳过 iOS SDK 与 KDK。仍须另核固件与设备工具。
 
 离线构建 RAM 安装器还要准备 `linux-sm8750-e8702034.tar.gz`、`7.4.0-rc2-piano113` 对应的完整 arm64 内核包、`pins/installer.lock.toml` 的运行和构建包、内核构建工具和 THP 源码，`pins/installer-ui.lock.toml` 的 LVGL、cJSON、Noto 字体、许可文件和开发包，以及下文 APFS 两套源码及固定补丁。模块包和所取成员都要核验。
 
-已核验的 `piano113` `installer.img` 含 **27 条模块路径**，本次镜像核验了 **2,278 项符号导入**。内核包提供 3 个基础模块、2 个 RTC 相关模块、8 个显示依赖和 11 个无线依赖。另有维护镜像的 2 条自动加载路径及单独编译的 `apfs.ko`。SDAM 的两份文件须逐字节相同。macOS 侧内核集合另有 34 项。请在最终镜像上重新统计路径并验证导入。
+请按[安装器模块清单](../pins/README.md)在最终 `installer.img` 上重新统计路径，核验依赖与符号导入。
 
 `tools/installer-build` 将提交时间和 2026-01-01 UTC 中较晚者写为 `/etc/installer-board` 的 `CLOCK_FLOOR`。无提交时间时取后者。镜像用 `clk_ignore_unused pd_ignore_unused regulator_ignore_unused` 保持显示交接期间的时钟、电源域和供电。启动与时钟校验见[架构](ARCHITECTURE.md#ram-安装器)。
 
@@ -216,13 +218,9 @@ tools/build graphics --inputs /path/to/inputs --output /path/to/build
 
 ## 内核源码
 
-```sh
-python3 tools/xnu-tree sync /path/to/xnu
-```
+补丁顺序、同步和导出见[内核指南](../kernel/README.md)。
 
-内核锁文件确定 Apple 提交，补丁按主题命名，顺序只看 `series`。已有 XNU 检出时，加 `--reference /path/to/xnu-git` 复用。`sync` 会在检出本地 `refs/notes/xnu-tree` 记录每个补丁的名称（并配置 `notes.rewriteRef` 以跨 amend/rebase 保留）；修改提交后运行 `python3 tools/xnu-tree export /path/to/xnu` 更新 `series`，未修改的补丁逐字节保留，已改的重新生成，已删的移除。
-
-追加仅修改实现的 XNU 补丁后，可运行 `tools/build kernel-update --inputs /path/to/inputs --output /path/to/build`，将干净的派生树快进并增量编译改动的内核对象。再运行 `boot` 或 `desktop` 重链集合。驱动分组已将存储拆分为 `storage-common` 与 `ufs`（独立 `$OUTPUT/drivers/ufs-ro` / `$OUTPUT/drivers/ufs-rw` 缓存与戳记），共享编译输入校验集中在 `tools/build-support/compiler_inputs.py`，音频缓存输入按相对路径哈希并扫描 `drivers/soc/audio-input` 及 `.hpp`/`.inc` 文件，产物缓存使用格式 2（`product_cache.py` 流式 SHA-256 校验与 Linux `FICLONE` CoW reflink，不再共享可变硬链接）。存储驱动源码及共用存储头文件的改动会触发对应对象重编。更换工具链、内核头文件、图形源码或账户及卷配方时，使用新的输出目录。
+追加仅修改实现的 XNU 补丁后，在派生树干净时运行 `tools/build kernel-update --inputs /path/to/inputs --output /path/to/build`，快进并增量编译改动的内核对象。再运行 `boot` 或 `desktop` 重链集合。更换工具链、内核头文件、图形源码或账户及卷配方时，使用新的输出目录。
 
 ## 在现有 Data 卷上增加 Wi-Fi（开发调试）
 
@@ -292,7 +290,7 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 ## 版本标识
 
-版本来自根目录 `VERSION` 和构建时的 Git 提交。见[查看版本](FAQ.md#怎么看版本)。另用 `sw_vers -buildVersion` 核对 Apple 构建号（26C62）。正式版的 `CFBundleVersion`、`CFBundleShortVersionString`、项目模块兼容版本和项目内依赖版本均取自根目录 `VERSION` 中的正式版号（本次为 `2.2.0`）。只有预发布版需要映射为 XNU 阶段后缀。
+版本来自根目录 `VERSION` 和构建时的 Git 提交。见[查看版本](FAQ.md#怎么看版本)。另用 `sw_vers -buildVersion` 核对 Apple 构建号（26C62）。正式版请核对 `CFBundleVersion`、`CFBundleShortVersionString`、项目模块兼容版本和项目内依赖版本均与当前检出的根目录 `VERSION` 文件一致。只有预发布版需要映射为 XNU 阶段后缀。
 
 `boot-products/current` → `boot-products/<build-id>/`. REVISION, JSON VERSION, BUILD-MANIFEST.json, format-2 install.json. SHA256SUMS 可选。验证只覆盖列出的文件，不证明 install.json 自身、额外文件或来源。
 
@@ -313,6 +311,8 @@ python3 tools/build-support/release_manifest.py verify /path/to/build/bundle-and
 以下复用仅指源码构建。在已经跑过 `desktop` 的输出目录上，内核、驱动、固件、图形库和系统盘按各自的输入核对后复用，系统盘大小与布局不符时重建，随后重打 BOOT.BIN。`tools/installer-build` 只复用同一输出目录内通过核验的 `installer.img`（`bundle` 使用 `$OUT/ram-installer/`）。镜像、`.installer-version` 或 `ram-inventory.json` 缺失，或标记与当前构建标识及清单摘要不匹配时，工具会重新构建。标记匹配后若镜像或导出文件核验失败，工具会报错并停止。同一输出目录先后打两种布局时，系统盘和 BOOT.BIN 按后一种重建。先打好的安装包自带 BOOT.BIN 和系统盘存储，不受影响。`--dry-run` 预览命令，仅按大小估算系统盘能否复用，大小相同不代表缓存有效。
 
 `--esp-files /path/to/esp-files` 按 ESP 相对路径加入共享文件。勿放入身份和传感器包。`--recipe` 与 `desktop` 相同。未指定 `--firmware-root` 的源码包仅在 6 个 WCN7860 文件均匹配原始参考时可省略完整 ESP 固件代。指定完整代时，格式 2 包包含 `esp-firmware-00.bin` 至 `esp-firmware-16.bin` 和 `esp-firmware.json`，以 `esp_firmware_sha256` 绑定。仅 FAT 镜像内有固件的早期包须重建，不能当作旧式内嵌包。主机升级按需在替换 `BOOT.BIN` 前发布完整代，传感器包可独立修复。
+
+[Wi-Fi OTA 设计](WIFI-OTA-DESIGN.md)仅供只读诊断，不授权写入待更新包或试启动。
 
 运行 macOS 时，USB 调试设备的产品名是 `piano macOS debug`，固定调试序列号为 `PIANODBG`。升级后，以序列号命名的串口路径可能变化。RAM 安装器使用平板本身的序列号，选择安装目标时不要填 `PIANODBG`。
 

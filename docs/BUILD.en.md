@@ -64,7 +64,7 @@ The release build embeds `/opt/installer/prebuilt.sha256`. A normal `bundle` bui
 
 Regenerate all eight assets at the final commit if merging changes it. Check tag, version, full revision, unique names, URLs, digests and the four boot parts. Repeat fresh private assembly and the published tablet flow. The installer automatically discovers stable releases only. Coordinate asset availability with both changelogs because PianoStatus reads them directly from main.
 
-For QA start a fresh process with `-OpenTabAtLaunch overview`, substituting `power` or `hardware` for the other tabs. Check both languages in light and dark appearances. `-OpenTab` is an alias. Without a tab, `-OpenExpandedAtLaunch YES` selects Hardware. `-OpenMenuAtLaunch YES` opens the panel and `-OpenCustomizeAtLaunch YES` opens customization. `-OpenAboutAtLaunch YES` takes precedence over all of them. Five signed `arm64e` suites passed for v2.1.0.
+For QA start a fresh process with `-OpenTabAtLaunch overview`, substituting `power` or `hardware` for the other tabs. Check both languages in light and dark appearances. `-OpenTab` is an alias. Without a tab, `-OpenExpandedAtLaunch YES` selects Hardware. `-OpenMenuAtLaunch YES` opens the panel and `-OpenCustomizeAtLaunch YES` opens customization. `-OpenAboutAtLaunch YES` takes precedence over all of them.
 
 ## Host requirements for source builds
 
@@ -99,9 +99,11 @@ The results are `boot-persistent.img`, the system disk `desktop/volumes/disk.img
 
 The default profile logs in automatically to the default account (see the [FAQ](FAQ.en.md#what-are-the-default-account-and-password)) and skips Setup Assistant, so the tablet starts straight into the desktop. To supply account options or additional files, pass `--recipe /path/to/private.toml`. The output contains account data and locally assembled Apple and vendor components. Keep it private. The build creates files on the host and performs no device operations.
 
+Only a personal `tools/build desktop` for `piano` accepts `--fingerprint-helpers`. It adds optional userspace utilities such as `piano-fp-cli`. Public mode, `bundle` and other targets reject it. The option controls neither the `PianoFingerprint` kext nor MiPPS key selection.
+
 ## Load the desktop from the ESP
 
-Boot and desktop reset after 300 seconds by default. Use `--reset-after 0` for continuous operation. Bundle passes `--esp --persistent-data --reset-after 0` internally to desktop. Never pass those flags or `--boot-arg` directly to bundle.
+Boot and desktop reset after 300 seconds by default. `--reset-after 0` disables that timer but keeps a [180-second startup guard](ARCHITECTURE.en.md#boot-guard-and-fallback). If WindowServer fails to execute in time, the device resets to `normal`. Once it executes, the system can run continuously. Bundle passes `--esp --persistent-data --reset-after 0` internally to desktop. Never pass those flags or `--boot-arg` directly to bundle.
 
 The example below is for the 512 GB dual-boot layout with 16 GiB allocated to Android. Match the installed layout and allocation before updating.
 
@@ -128,15 +130,15 @@ The default board is `piano`. Follow [How to Start](HOW-TO-START.en.md) to stage
 
 The [firmware manifest](../pins/stock-piano.toml) identifies known lengths and SHA-256 digests for `OS3.0.303.0.WPYCNXM` and `OS4.0.6.0.XPYCN`. Owner files from later HyperOS OTAs must meet the partition, path, format and size rules. SQE needs at least 32 KiB and AQE at least 8 KiB. Both require 4-byte alignment and a nonzero version word. ZAP and VPU35 need an inline ELF/MDT hash segment clear of headers and load segments. PAS authentication still applies. Bluetooth NVM is limited to 16,384 bytes. Structural validation cannot predict whether a new ROM will boot.
 
-A known HyperOS 4.0.6.0 firmware profile does not guarantee older installers can parse `super` LP metadata. Stop until Virtual A/B merge completion is confirmed. After merge, empty `cow` groups and zero-extent `*-cow` placeholders are allowed. Partition attributes are limited to `0x0`, `READONLY` (`0x1`), `UPDATED` (`0x4`) or both (`0x5`). Reject allocated COW or snapshot members including ordinary names in snapshot groups, slot mismatches and invalid flags including disabled and slot-suffixed flags. Never edit `super` by hand.
+Stop until Virtual A/B merge completion is confirmed. Never edit `super` by hand. Check the [LP metadata rules](../pins/README.en.md) before proceeding.
 
 After an Android OTA, check the active slot and the installed HyperOS build before attempting [Android recovery](INSTALL.en.md#restore-android). Restore stops on active B or changed protected A/B metadata. Even on A, verify that the backup matches the running build. Never force a slot switch or edit the backup to pass validation.
 
 The collector uses `androidboot.hwc` to select the board file under `modem_a:image/peach/`. CN requires `bd_p81.elf` and an explicit non-CN region requires `bd_p81gl.elf`. Only a missing or unknown region permits trying the latter if the former is absent. Both map to `WCN7860/bdwlan.elf`. Global coverage is limited to synthetic host tests. `EFI/DARWIN/firmware/current/COMPLETE` records the observed lengths and SHA-256 digests. Packaging, desktop assembly and ESP updates recheck the same generation. Bind `persist`, SoC, ROM sensors and panel calibration separately.
 
-The build compiles the driver groups selected in [kc-modules.txt](../boards/piano/kc-modules.txt) and links the modules in that order. The collection includes `Sm8750Camera`, `Sm8750Torch`, and `Sm8750Video` (Iris VPU 3.5); `tools/build` appends `sm8750-video=6 sm8750-video-vt=1 sm8750-torch=2 sm8750-camera=5` by default on `piano` (each driver still declines to probe when its boot-arg is absent). `Sm8750Dp` only listens for USB-C notifications. For a desktop build, supply the local `piano-firmware/Sm8750Video/vpu35_4v.mbn` under the inputs directory. `pins/vendor-firmware.lock.toml` identifies both known versions by size and digest. Other owner versions still need the checks above. Internal camera capture remains unverified on hardware for this release.
+The build compiles the driver groups selected in [kc-modules.txt](../boards/piano/kc-modules.txt) and links the modules in that order. The collection includes `Sm8750Camera`, `Sm8750Torch`, and `Sm8750Video` (Iris VPU 3.5); `tools/build` appends `sm8750-video=6 sm8750-video-vt=1 sm8750-torch=2 sm8750-camera=5` by default on `piano` (each driver still declines to probe when its boot-arg is absent). `Sm8750Dp` defaults to hotplug on `piano`. Power-up requires an attached client. The driver implements link training and scanout, but physical monitor compatibility still needs testing. For a desktop build, supply the local `piano-firmware/Sm8750Video/vpu35_4v.mbn` under the inputs directory. `pins/vendor-firmware.lock.toml` identifies both known versions by size and digest. Other owner versions still need the checks above. Internal camera capture remains unverified on hardware for this release.
 
-`tools/build virt` compiles `Sm8750Gunyah`. `tools/build utilities` builds `/usr/local/bin/piano-virt`. The desktop collection retains `IOUserEthernet` for vmnet. After installing a matching build, `piano-virt --probe` reads the startup HYP_IDENTIFY and RM VMID from IORegistry without opening a VM or disk. A missing service is a failed probe. Check the loader handoff and driver log before attempting a guest.
+`tools/build virt` compiles `Sm8750Gunyah`. `tools/build utilities` builds `/usr/local/bin/piano-virt`. The desktop collection retains `IOUserEthernet` for vmnet. After installing a matching build, `piano-virt --probe` reads the startup HYP_IDENTIFY and RM VMID from IORegistry without opening a VM or disk. A missing service is a failed probe. Check the loader handoff and driver log before attempting a guest. For the separate `gh-linux` and `gh-nat` launchers, see [Gunyah guests](GUNYAH.en.md).
 
 Put the local files in the directory passed to `--inputs`. The build downloads the remaining fixed dependencies as needed. Versions, URLs, names and SHA-256 values are in `pins/kernel-build.lock.toml`, `pins/apple.lock.toml` and `pins/firmware.lock.toml`.
 
@@ -145,14 +147,14 @@ Put the local files in the directory passed to `--inputs`. The build downloads t
 | `iPhoneOS26.5.sdk/` | The iPhoneOS SDK in Xcode 26.5, under `Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/`. Needed for XNU. On Linux, extract it from the `.xip` with `tools/apple-sdk` ([below](#apple-sdks-on-linux)). |
 | `MacOSX26.1.sdk/` | The macOS SDK in Xcode 26.1, under `Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/`. Needed for kernel extensions and the desktop programs. On Linux, extract it with `tools/apple-sdk`; when copying from a Mac, copy the SDK contents and preserve internal symbolic links. |
 | `Kernel_Debug_Kit_26.5.2_build_25F84.dmg` | Matching KDK from Apple Developer Downloads (sign-in required). Put the `.dmg` here unchanged: the build reads it on Linux itself and checks its SHA-256. |
-| `apple/<build>/<filename>` | Optional IPSW members extracted from the exact build in the Apple lock. The collection and display ABI use `26C62/kernelcache.release.mac17j` directly (`26A434` is no longer needed). For volumes, supply the three OS images (plain names from the lock) and the static, System and App trust caches from `26C62` if Apple's URLs expire. |
+| `apple/<build>/<filename>` | Optional IPSW members extracted from the exact build in the Apple lock. The collection and display ABI use `26C62/kernelcache.release.mac17j` directly. For volumes, supply the three OS images (plain names from the lock) and the static, System and App trust caches from `26C62` if Apple's URLs expire. |
 | `piano-ubuntu-v1.6.7-boot.zip` | The build downloads and checks the archive, extracts `boot/boot-ram-maintenance.img` and verifies the image, kernel and DTB. Offline, supply the ZIP or the extracted `piano-ubuntu-v1.6.7-maintenance-boot.img`. See [kernel build pins](../pins/kernel-build.lock.toml). |
 
 Stage pinned files offline. Where supported use verified extracted members instead of the full IPSW. Include complete `git/uefi` subtrees, `git/UniXNU`, `git/ext4` even for Android ESP, pinned `git/mesa`, `llvm-21.1.8.src.tar.xz`, `cmake-21.1.8.src.tar.xz` and `third-party-21.1.8.src.tar.xz`. Preflight checks selected Apple inputs and SDK settings and skips iOS SDK and KDK with a built kernel. Check firmware and device tools separately.
 
 For an offline RAM installer also stage `linux-sm8750-e8702034.tar.gz`, the full arm64 kernel package matching `7.4.0-rc2-piano113`, runtime and build packages, kernel build tools and THP sources in `pins/installer.lock.toml`, LVGL, cJSON, Noto font, licenses and development packages in `pins/installer-ui.lock.toml` and both APFS source trees with the pinned patches below. Verify the module package and each extracted member.
 
-The checked `piano113` `installer.img` contains **27 module paths**. Verification of this image resolved **2,278 symbol imports** against kernel and dependency exports. The kernel package supplies 3 base modules, 2 RTC dependencies, 8 display dependencies and 11 wireless dependencies. Two maintenance autoload paths and the separately built `apfs.ko` complete the count. The two SDAM copies must match byte for byte. The macOS kernel collection has its own 34 entries. Recount paths and verify imports on the final image.
+Use the [installer module checklist](../pins/README.en.md) to recount paths and verify dependencies and symbol imports on the final `installer.img`.
 
 `tools/installer-build` sets `CLOCK_FLOOR` in `/etc/installer-board` to the later of the commit timestamp and 2026-01-01 UTC, using the latter when Git time is unavailable. The image uses `clk_ignore_unused pd_ignore_unused regulator_ignore_unused` to retain clocks, power domains and supplies through display handover. See [RAM installer startup and clock checks](ARCHITECTURE.en.md#ram-installer).
 
@@ -216,13 +218,9 @@ The first build fetches the Git object in [mesa.lock.toml](../pins/mesa.lock.tom
 
 ## Kernel source
 
-```sh
-python3 tools/xnu-tree sync /path/to/xnu
-```
+See the [kernel guide](../kernel/README.en.md) for patch order, sync and export.
 
-The kernel lock defines the Apple revision; local patches are named by topic, and order comes solely from `series`. Use `--reference /path/to/xnu-git` to reuse an existing XNU checkout. `sync` records each patch name in checkout-local `refs/notes/xnu-tree` (configuring `notes.rewriteRef` across amend/rebase) so `python3 tools/xnu-tree export /path/to/xnu` updates `series`, preserves unchanged patches byte for byte, regenerates edited patches and removes deleted ones.
-
-After appending implementation-only XNU patches, `tools/build kernel-update --inputs /path/to/inputs --output /path/to/build` fast-forwards the clean generated tree and rebuilds changed kernel objects. Re-run `boot` or `desktop` to relink its collection. Storage drivers are split into `storage-common` and `ufs` groups (separate `$OUTPUT/drivers/ufs-ro` / `$OUTPUT/drivers/ufs-rw` caches and stamps), shared compiler-input hashing lives in `tools/build-support/compiler_inputs.py`, audio cache inputs hash relative paths across `drivers/soc/audio-input` including `.hpp`/`.inc` files, and `product_cache.py` uses format 2 (streaming SHA-256 verification and Linux `FICLONE` CoW reflinks instead of shared mutable hardlinks). Changes to the storage driver sources and shared storage headers trigger a rebuild of their objects. Use a fresh output when changing toolchain pins, kernel headers, graphics sources or the account/volume recipe.
+After appending implementation-only XNU patches, run `tools/build kernel-update --inputs /path/to/inputs --output /path/to/build` on a clean generated tree to fast-forward and rebuild changed objects. Run `boot` or `desktop` again to relink the collection. Use fresh output for changes to toolchain pins, kernel headers, graphics sources or the account/volume recipe.
 
 ## Wi-Fi on an existing Data volume (development debugging)
 
@@ -292,7 +290,7 @@ At 200% the backing buffer matches the physical panel. [desktop.py](../tools/bui
 
 ## Version identity
 
-The root `VERSION` file and the Git revision at build time identify a build. See [version checks](FAQ.en.md#how-to-check-the-version). Check the Apple build separately with `sw_vers -buildVersion` (26C62). For the stable release, `CFBundleVersion`, `CFBundleShortVersionString`, project kext compatibility and in-project dependency versions all use the stable value from root `VERSION` (`2.2.0` for this release). Only pre-release builds need XNU stage suffixes.
+The root `VERSION` file and the Git revision at build time identify a build. See [version checks](FAQ.en.md#how-to-check-the-version). Check the Apple build separately with `sw_vers -buildVersion` (26C62). For a stable build, check that `CFBundleVersion`, `CFBundleShortVersionString`, project kext compatibility and in-project dependency versions all match the checked-out root `VERSION` file. Only pre-release builds need XNU stage suffixes.
 
 `boot-products/current` → `boot-products/<build-id>/`. REVISION, JSON VERSION, BUILD-MANIFEST.json, format-2 install.json. SHA256SUMS is optional. Verification covers listed files, excluding install.json itself, extras and source provenance.
 
@@ -313,6 +311,8 @@ Build and planning layouts · macos, linux-macos, android-macos, android-linux-m
 The following reuse applies to source builds only. In an output directory where `desktop` has already run, the kernel, drivers, firmware, graphics libraries and the system disk are reused once their own inputs check out. A size mismatch with the layout triggers a rebuild of the system disk followed by a new BOOT.BIN. `tools/installer-build` can reuse only a verified `installer.img` in the same output directory (`$OUT/ram-installer/` for `bundle`). It rebuilds if the image, `.installer-version` or `ram-inventory.json` is missing or if the stamp fails to match the current build identity and inventory digest. If the stamp matches but the image or its exports fail verification, the tool stops with an error. Building both layouts in turn in one output directory rebuilds the system disk and BOOT.BIN for the later one. The bundle built first carries its own BOOT.BIN and system disk store and stays valid. `--dry-run` previews commands and estimates system disk reuse from size alone. Matching sizes do not establish cache validity.
 
 `--esp-files /path/to/esp-files` adds shared files at relative ESP paths. Omit identity and sensor packs. `--recipe` works as for `desktop`. Source bundles without `--firmware-root` can omit an ESP firmware generation only when all six WCN7860 files match their original pins. With a complete generation, format 2 includes `esp-firmware-00.bin` through `esp-firmware-16.bin` and `esp-firmware.json` bound by `esp_firmware_sha256`. Rebuild early image-only firmware bundles. They cannot be treated as legacy embedded builds. Host updates publish a required generation before replacing `BOOT.BIN` and can repair the sensor pack independently.
+
+The [Wi-Fi OTA design](WIFI-OTA-DESIGN.en.md) covers read-only diagnostics only. It grants no staging or trial boot authority.
 
 While macOS runs, the USB debug device reports `piano macOS debug` with the fixed serial `PIANODBG`. Serial-based port names may change after an upgrade. The RAM installer uses the tablet’s own serial number. Do not pass `PIANODBG` as the installation target.
 
