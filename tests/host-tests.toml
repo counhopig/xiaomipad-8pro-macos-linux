@@ -2825,6 +2825,41 @@ for path in missing writerless empty initrd . oversized; do
     timeout -k 1 2 ./named Image initrd blk-rw-bad "$path"
 done
 python3 -c 'open("disk.img","wb").write(bytes(512)+bytes(range(256))*2)'
+cp disk.img rw.img
+ln -f rw.img root-alias
+ln -sf disk.img seed-link
+for path in root-alias rw.img seed-link missing writerless empty initrd . oversized; do
+    timeout 3 ./named Image initrd seed-bad "$path"
+done
+for mode in ro only twice missing run; do timeout 3 ./named Image initrd "seed-$mode" 1; done
+timeout 3 ./named missing initrd seed-image 1
+timeout 3 ./named Image missing seed-archive 1
+cmp disk.img rw.img
+for cpus in 1 2 4; do
+    for mode in none start; do
+        rm -f linux.dtb rm.dtb
+        timeout 3 ./named Image initrd "seed-$mode" "$cpus"
+        for tree in linux.dtb rm.dtb; do
+            test "$(fdtget -l "$tree" /cpus | wc -l)" = "$cpus"
+        done
+        test "$(fdtget -tu linux.dtb /virtio_mmio@a001000 interrupts)" = "0 17 1"
+        test "$(fdtget -tu rm.dtb /gunyah-vm-config/vdevices/bell-11 label)" = 11
+        seed=/virtio_mmio@a003000
+        irq=/gunyah-vm-config/vdevices/bell-13
+        if fdtget rm.dtb /chosen piano,seed-ro 2>/dev/null; then exit 1; fi
+        if [ "$mode" = none ]; then
+            if fdtget linux.dtb /chosen piano,seed-ro 2>/dev/null ||
+               fdtget -l linux.dtb "$seed" 2>/dev/null || fdtget -l rm.dtb "$irq" 2>/dev/null; then exit 1; fi
+            continue
+        fi
+        test "$(fdtget -tbx linux.dtb /chosen piano,seed-ro)" = "31 0"
+        test "$(fdtget -tx linux.dtb "$seed" reg)" = "0 a003000 0 1000"
+        test "$(fdtget -tu linux.dtb "$seed" interrupts)" = "0 19 1"
+        test "$(fdtget -tu rm.dtb "$irq" interrupts)" = "0 19 1"
+        test "$(fdtget -tu rm.dtb "$irq" label)" = 13
+        test "$(fdtget rm.dtb "$irq" generate)" = /hypervisor/bell-13
+    done
+done
 for mode in conflict rw-conflict rw-denied; do
     timeout 3 ./named Image initrd "blk-$mode" disk.img
 done

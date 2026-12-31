@@ -101,7 +101,7 @@ static ssize_t test_random(void *p, size_t size, unsigned flags)
     return (ssize_t)n;
 }
 
-static int opened[3], files;
+static int opened[4], files;
 static int write_calls, sync_calls;
 static int disk_open(const char *path, int flags)
 {
@@ -113,7 +113,7 @@ static int disk_open(const char *path, int flags)
     // Force an impossible span after CLI validation, before boot probes RAM.
     if (IS("mem-length")) ram_bytes = SIZE_MAX;
     int fd = open(path, flags);
-    assert(files < 3);
+    assert(files < 4);
     opened[files++] = fd;
     return fd;
 }
@@ -336,6 +336,30 @@ static void dump(const char *name, const uint8_t *p)
     assert(f && fwrite(p, 1, unit, f) == unit && !fclose(f));
 }
 
+static void check_seed(void)
+{
+    struct gh_blk *seed = find_block(block_routes(), 0xa003000);
+    assert(seed && seed->fd == opened[1] && !seed->writable && seed->config.sectors == 2);
+    assert((fcntl(seed->fd, F_GETFL) & (O_NONBLOCK | O_ACCMODE)) == (O_NONBLOCK | O_RDONLY));
+    assert(fcntl(seed->fd, F_GETFD) == FD_CLOEXEC);
+    assert(virtio_read(&seed->dev, 0x10, 4) == 38 && slot_disk()->writable);
+    uint8_t header[16] = {8}, data[512], status = 0xff;
+    struct buffer b[] = {{header, 16, false}, {data, 20, true}, {&status, 1, true}};
+    const char ids[][20] = {"piano-gh-linux", "piano-gh-seed"};
+    for (int i = 0; i < 2; ++i) {
+        memset(data, 0xff, sizeof data);
+        assert(block_request(i ? seed : slot_disk(), b, 3) == 21 && !status);
+        assert(!memcmp(data, ids[i], 20));
+    }
+    header[0] = 1;
+    b[1] = (struct buffer){data, 512, false};
+    assert(block_request(seed, b, 3) == 1 && status == 2 && !write_calls);
+    header[0] = 4;
+    status = 0xff;
+    b[1] = b[2];
+    assert(block_request(seed, b, 2) == 1 && status == 2 && !sync_calls);
+}
+
 int IOConnectCallMethod(uint32_t connection, uint32_t selector, const uint64_t *in, uint32_t count,
                         const uint8_t *p, size_t bytes, uint64_t *out, uint32_t *n, void *data, size_t *len)
 {
@@ -343,7 +367,8 @@ int IOConnectCallMethod(uint32_t connection, uint32_t selector, const uint64_t *
     assert(in[0] == unit && in[1] == unit && bytes == 2 * unit && !data && !len && *n == 1);
     assert(!memcmp(mapping + 56, "ARMd", 4) && !memcmp(mapping + initrd, "hello", 5));
     assert(!memcmp(p, "\x00\x00\xb1\xd2", 4) && !memcmp(p + 16, "\x04\x00\xb0\xd2\x80\x00\x1f\xd6", 8));
-    if (net_fd >= 0 || IS("off") || IS("hvc-tx") || IS("blk-read") || IS("blk-both")) {
+    if (IS("seed-start") || IS("seed-run")) check_seed();
+    if (IS("seed-start") || IS("seed-none") || net_fd >= 0 || IS("off") || IS("hvc-tx") || IS("blk-read") || IS("blk-both")) {
         dump("rm.dtb", p + unit);
         dump("linux.dtb", mapping + dt);
     }
@@ -351,7 +376,7 @@ int IOConnectCallMethod(uint32_t connection, uint32_t selector, const uint64_t *
     ++starts;
     *out = IS("cpus") ? 2 : IS("smp-count") ? 1 :
            IS("smp-four-count") ? 3 : IS("smp-four-extra") ? 5 : requested;
-    return IS("start");
+    return IS("start") || IS("seed-start") || IS("seed-none");
 }
 
 static int feed[2];
@@ -1232,6 +1257,16 @@ int IOConnectTrap2(uint32_t connection, uint32_t index, uintptr_t first, uintptr
         *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventExit, 0, 0, kSm8750GunyahExitOff};
         return 0;
     }
+    if (IS("seed-run")) {
+        assert(++runs <= 2);
+        if (runs == 1) {
+            *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventRead, 0xa003010, 4, 0};
+        } else {
+            assert(e->value == 38);
+            *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventExit, 0, 0, kSm8750GunyahExitOff};
+        }
+        return 0;
+    }
     if (requested > 1) return smp_event((unsigned)first, e);
     if (net_fd >= 0) return net_event(e);
     if (slot_disk()->config.sectors) return disk_event(e);
@@ -1394,6 +1429,7 @@ static void chosen_tests(void)
     struct named_boot boot = {.rng_seed = bytes, .rng_seed_len = 32};
     assert(prepare_trees(mem + dt, 5, boot));
     dump("seed.dtb", mem + dt);
+    assert(!build_tree(&boot, mem + dt, unit, ram_bytes, 0, 0, 1, 33, "test"));
     boot.rng_seed_len = 0;
     assert(!prepare_trees(mem + dt, 5, boot));
     boot.rng_seed_len = 31;
@@ -1419,6 +1455,26 @@ int main(int argc, char **argv)
 {
     assert(argc == 4 || argc == 5);
     mode = argv[3];
+    if (!strncmp(mode, "seed-", 5)) {
+        assert(argc == 5);
+        int tree = IS("seed-start") || IS("seed-none");
+        int syntax = IS("seed-ro") || IS("seed-only") || IS("seed-twice") || IS("seed-missing");
+        char *args[] = {argv[0], argv[1], argv[2], IS("seed-ro") ? "--disk" : "--disk-rw", "rw.img",
+                        "--cpus", tree ? argv[4] : "1", "--seed-ro", IS("seed-bad") ? argv[4] : "disk.img",
+                        "--seed-ro", "disk.img", NULL};
+        if (IS("seed-only")) args[3] = "--seed-ro";
+        int count = IS("seed-only") ? 5 : IS("seed-none") ? 7 : IS("seed-missing") ? 8 : IS("seed-twice") ? 11 : 9;
+        args[count] = NULL;
+        assert(checked_launch(count, args, 0) == (syntax ? 2 : !IS("seed-run")));
+        assert(starts == (tree || IS("seed-run")) && stops == starts && closes == starts && unmaps == starts);
+        assert(runs == (IS("seed-run") ? 2 : 0));
+        assert(files == (syntax ? 0 : IS("seed-bad") ? 2 : (IS("seed-none") || IS("seed-image")) ? 3 : 4));
+        for (int i = 0; i < files; ++i)
+            if (opened[i] >= 0) assert(fcntl(opened[i], F_GETFD) == -1 && errno == EBADF);
+        for (const struct block_route *r = block_routes(); r->disk; ++r)
+            assert(!r->disk->config.sectors && !r->disk->dev.shared && !r->disk->route);
+        return 0;
+    }
     if (IS("chosen") || IS("legacy")) {
         chosen_tests();
         return 0;

@@ -90,9 +90,10 @@ static int transmit(const uint8_t *data, size_t bytes);
 
 static const struct block_route *block_routes(void)
 {
-    static struct gh_blk primary;
+    static struct gh_blk primary, seed;
     static const struct block_route routes[] = {
         {1, "piano-gh-linux", &primary},
+        {guest_seed_slot, "piano-gh-seed", &seed},
         {0}
     };
     return routes;
@@ -108,9 +109,12 @@ static int prepare_trees(uint8_t *out, off_t n, struct named_boot boot)
     boot.initrd = GUEST_RAM + initrd;
     boot.end = boot.initrd + (uint64_t)n;
     boot.slots = hvc | (net_fd >= 0) << 2;
-    for (const struct block_route *r = block_routes(); r->disk; ++r)
+    enum { slots = guest_seed_slot + 1 };
+    _Static_assert(slots <= 32, "slot mask width");
+    for (const struct block_route *r = block_routes(); r->disk; ++r) {
+        if (r->slot >= slots) return 0;
         if (r->disk->config.sectors) boot.slots |= 1u << r->slot;
-    const unsigned slots = 3;
+    }
     return build_tree(&boot, parcel + unit, unit, sizeof parcel, 0, SM8750_GUNYAH_RAM_LABEL, requested, slots, NULL) &&
            build_tree(&boot, out, unit, ram_bytes, 0, 0, requested, slots,
                       hvc ? "earlycon=uart8250,mmio32,0x09000000 console=hvc0 rdinit=/init" :
@@ -238,7 +242,7 @@ static int serve(uint8_t *mem, int flags)
     struct region shared = {mem, GUEST_RAM, ram_bytes};
     console.shared = net.shared = &shared;
     for (const struct block_route *r = block_routes(); r->disk; ++r)
-        r->disk->dev.shared = &shared;
+        if (r->disk->config.sectors) r->disk->dev.shared = &shared;
     pthread_t reader, receiver, watcher;
     int watching = 0;
     int listening = 0;
@@ -407,9 +411,29 @@ static int parse_memory(const char *value)
     return 1;
 }
 
+static int attach_seed(const char *path)
+{
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return report("open --seed-ro", errno);
+    const struct block_route *routes = block_routes();
+    struct stat root, seed;
+    if (fstat(fd, &seed) || fstat(routes[0].disk->fd, &root)) {
+        int error = errno;
+        close(fd);
+        return report("stat disk pair", error);
+    }
+    if (!S_ISREG(seed.st_mode) || seed.st_size <= 0 || seed.st_size > (1LL << 40) ||
+        seed.st_size % SECTOR || (root.st_dev == seed.st_dev && root.st_ino == seed.st_ino)) {
+        close(fd);
+        return report("expected distinct regular --seed-ro file, 512-byte aligned, 512 B to 1 TiB", EINVAL);
+    }
+    attach_block(&routes[1], fd, seed.st_size / SECTOR, false);
+    return 0;
+}
+
 static int launch_guest(int argc, char **argv)
 {
-    const char *path = NULL;
+    const char *path = NULL, *seed = NULL;
     bool writable = false;
     if (argc >= 3 && !strcmp(argv[1], "--net-fd")) {
         if (!net_endpoint(argv[2])) return 2;
@@ -438,6 +462,8 @@ static int launch_guest(int argc, char **argv)
             requested = argv[i][0] - '0';
         } else if (net_fd < 0 && !strcmp(argv[i], "--net-fd") && i + 1 < argc) {
             if (!net_endpoint(argv[++i])) return 2;
+        } else if (!seed && i + 1 < argc && !strcmp(argv[i], "--seed-ro")) {
+            seed = argv[++i];
         } else if (i + 1 < argc && (!strcmp(argv[i], "--disk") || !strcmp(argv[i], "--disk-rw"))) {
             if (path) {
                 report("specify only one of --disk and --disk-rw", EINVAL);
@@ -447,8 +473,8 @@ static int launch_guest(int argc, char **argv)
             path = argv[++i];
         } else break;
     }
-    if (i != argc) {
-        report("Usage: gh-linux [--net-fd N] Image initramfs [--mem-mb N] [--cpus 1|2|4] [--console|--raw-console] [--disk|--disk-rw FILE] (or --net-fd N last)",
+    if (i != argc || (seed && !writable)) {
+        report("Usage: gh-linux [--net-fd N] Image initramfs [--mem-mb N] [--cpus 1|2|4] [--console|--raw-console] [--disk FILE | --disk-rw FILE [--seed-ro FILE]] (or --net-fd N last)",
                EINVAL);
         return 2;
     }
@@ -463,9 +489,12 @@ static int launch_guest(int argc, char **argv)
         }
         attach_block(block_routes(), fd, size / SECTOR, writable);
     }
-    int image = open(argv[1], O_RDONLY | O_NONBLOCK);
-    int rc = image < 0 ? report("open Image", errno) : launch_image(image, argv[2]);
-    if (image >= 0) close(image);
+    int rc = seed ? attach_seed(seed) : 0;
+    if (!rc) {
+        int image = open(argv[1], O_RDONLY | O_NONBLOCK);
+        rc = image < 0 ? report("open Image", errno) : launch_image(image, argv[2]);
+        if (image >= 0) close(image);
+    }
     for (const struct block_route *r = block_routes(); r->disk; ++r)
         if (r->disk->config.sectors && close_block(r->disk)) rc = 1;
     return rc;

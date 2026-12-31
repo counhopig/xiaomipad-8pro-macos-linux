@@ -35,7 +35,9 @@ bash "$guest/alpine-vm.sh" --minirootfs alpine.tar.gz --sha256 "$ALPINE_SHA256" 
 仅当标准输入和输出共用同一前台终端时，才可将 `--console` 换成 `--raw-console`。此时 Ctrl-C 传给来宾。要从外部停止虚拟机，可向 `gh-linux` 发送 SIGTERM。挂断、输入结束和作业控制信号也会停止虚拟机。SIGSTOP 和 SIGKILL 会阻止清理，必要时运行 `stty sane`。
 
 - `--cpus` 可选 1、2 或 4（默认 1）。`--mem-mb` 接受 512 至 2048 之间的偶数 MiB（默认 512）。
-- `gh-linux` 自动写入设备树的 `/chosen/rng-seed`（32 字节随机数）和 `/chosen/piano,utc-seconds`（宿主机 Unix 时间）。早期用户空间用有效时间校时，将 `/dev/vda` 挂为可写 ext4，再用 `switch_root` 让 Alpine 的 `/sbin/init` 接管 PID 1。只读的 `--disk` 无法启动此镜像。
+- `gh-linux` 自动写入设备树的 `/chosen/rng-seed`（32 字节随机数）和 `/chosen/piano,utc-seconds`（宿主机 Unix 时间）。早期用户空间用有效时间校时，默认将 `/dev/vda` 挂为可写 ext4，再用 `switch_root` 让 Alpine 的 `/sbin/init` 接管 PID 1。只读的 `--disk` 无法启动此镜像。
+- 要使用只读项目盘，在 `alpine-vm.sh` 命令前加上 `PIANO_SEED_RO=1`，并确保 BusyBox 包含 `stat` 和 `ls`。配套使用生成的 initramfs 和根盘镜像。在 Linux 上用 `mke2fs -t ext4 -d project/ project.ext4 256M` 从可信的暂存目录创建新镜像。将干净且未挂载的镜像复制到 macOS，运行期间不要改动。
+- 在 `--disk-rw alpine.ext4` 后追加一次 `--seed-ro project.ext4`。使用独立的普通文件（512 B 至 1 TiB，大小为 512 B 的整数倍，不能是符号链接或根盘别名）。当 `/chosen/piano,seed-ro` 为字符串 `1` 时，早期用户空间按序列号（`piano-gh-linux` 和 `piano-gh-seed`）识别可写根盘和只读项目盘，核对两者的读写模式，再用 `ro,noload,nodev,nosuid,noexec` 将项目盘挂载到 `/mnt/project`。
 
 `gh-nat` 在非特权用户态提供 IPv4 DHCP、UDP、DNS 和 TCP NAT，并自动传入 `--net-fd`。没有 `--net` 开关。每条 `--forward host_port:guest_port` 仅监听 `127.0.0.1` 上的 TCP 端口，参数中不写地址。最多 16 条，端口范围 1–65535，主机端口不可重复。不提供宿主机二层网桥或 virtio-fs 目录共享。
 
