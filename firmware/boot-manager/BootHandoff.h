@@ -213,16 +213,26 @@ static inline int boot_trial_arm(const struct boot_trial_io *io, const struct bo
     return boot_trial_store(io, &armed) && !io->publish(io->ctx, m);
 }
 
-/* Return the measured buffer itself. Reopening a path would invalidate the hash. */
-static inline const void *boot_darwin_take_trial(const struct boot_trial_io *io)
+/* Keep the verified length with the immutable buffer through handoff. */
+struct boot_trial_image {
+    const void *data;
+    stage0_u64 bytes;
+};
+
+static inline struct boot_trial_image boot_darwin_take_trial(const struct boot_trial_io *io)
 {
+    struct boot_trial_image result = { 0, 0 };
     struct boot_trial_manifest m;
-    if (!boot_trial_available(io) || io->take(io->ctx, &m)) return 0;
+    if (!boot_trial_available(io) || io->take(io->ctx, &m)) return result;
     struct boot_trial_record armed = boot_trial_record_for(&m, BOOT_TRIAL_ARMED);
-    if (!boot_trial_verify(io, &armed)) return 0;
+    if (!boot_trial_verify(io, &armed)) return result;
     const void *image = boot_trial_snapshot(io, &m);
     struct boot_trial_record consumed = boot_trial_record_for(&m, BOOT_TRIAL_CONSUMED);
-    return image && boot_trial_store(io, &consumed) ? image : 0;
+    if (image && boot_trial_store(io, &consumed)) {
+        result.data = image;
+        result.bytes = m.bytes;
+    }
+    return result;
 }
 
 /*

@@ -32,6 +32,12 @@ static inline UINT8 DarwinSource(BOOLEAN embedded, BOOLEAN next, BOOLEAN prev, c
     return *path ? 4 : 1;
 }
 
+BOOLEAN DarwinInstalledPrimary(EFI_HANDLE volume, CONST CHAR16 *path)
+{
+    UINT8 uuid[16];
+    return DarwinSource(FALSE, FALSE, FALSE, path) == 1 && DarwinPartition(volume, uuid);
+}
+
 VOID DarwinHash(const UINT8 *input, UINTN bytes, UINT8 digest[32], VOID (*feed)(VOID));
 
 static VOID FeedHashWatchdog(VOID)

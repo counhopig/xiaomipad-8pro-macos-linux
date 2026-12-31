@@ -1373,7 +1373,8 @@ run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 
 [[test]]
 name = "darwin-identity"
-paths = ["boot/darwin/", "boot/adt/unixnu/devicetree.py", "drivers/common/include/FirmwareSha256.h"]
+paths = ["boot/darwin/", "boot/adt/unixnu/devicetree.py", "drivers/common/include/FirmwareSha256.h",
+         "firmware/boot-manager/BootHandoff.h", "firmware/boot-manager/tests/test_boot_trial.c", "boot/stage0/handoff.h"]
 run = '''
 python3 - <<'PY' "$OUT/nvram.bin"
 import struct, sys
@@ -1391,6 +1392,9 @@ sed -n '/^[[:space:]]*UINTN tree_cap =/p' boot/darwin/DarwinLoader.c > "$OUT/Dar
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/include -c boot/darwin/DarwinHash.cpp -o "$OUT/hash.o"
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/hash.o" -DDARWIN_IDENTITY_HOST_TEST -I"$OUT" -Iboot/darwin boot/darwin/tests/identity.c boot/darwin/DarwinBundle.c -o "$OUT/t"
 "$OUT/t" "$OUT/nvram.bin"
+python3 boot/darwin/tests/loader.py > "$OUT/DarwinAttempts.inc"
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/hash.o" -DDARWIN_IDENTITY_HOST_TEST -I"$OUT" -Iboot/darwin boot/darwin/tests/loader.c boot/darwin/DarwinBundle.c -lcrypto -o "$OUT/loader"
+"$OUT/loader"
 '''
 
 [[test]]

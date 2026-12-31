@@ -78,6 +78,7 @@ BOOLEAN darwin_adt_append_chosen_boot_args(UINT8 *tree, UINTN *tlen, UINTN cap,
                                            UINTN cmdline_len, const UINT16 *extra);
 
 #ifndef DARWIN_IDENTITY_HOST_TEST
+BOOLEAN DarwinInstalledPrimary(EFI_HANDLE volume, CONST CHAR16 *path);
 VOID DarwinMeasurePrev(DARWIN_OTA_PREV *out, EFI_HANDLE volume, const DARWIN_OTA *ota);
 VOID DarwinMeasure(DARWIN_OTA *ota, EFI_HANDLE volume, CONST CHAR16 *path, BOOLEAN embedded,
                    BOOLEAN next, BOOLEAN prev, const struct boot_bundle *input, UINTN bytes);

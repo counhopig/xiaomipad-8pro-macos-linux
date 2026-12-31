@@ -136,10 +136,10 @@ static void fallback(struct disk *d)
 {
     reboot(d);
     struct boot_trial_io io = provider(d);
-    assert(!boot_darwin_take_trial(&io));
+    assert(!boot_darwin_take_trial(&io).data);
     assert(!d->writes && boot_darwin_select_bundle(0) == BOOT_DARWIN_TRY_PRIMARY);
     reboot(d);
-    assert(!boot_darwin_take_trial(&io) && !d->writes);
+    assert(!boot_darwin_take_trial(&io).data && !d->writes);
 }
 
 static void reject_replay(struct disk d, const struct disk *armed, const manifest *m)
@@ -148,7 +148,7 @@ static void reject_replay(struct disk d, const struct disk *armed, const manifes
     reboot(&d);
     memcpy(d.blocks, armed->blocks, sizeof(d.blocks));
     assert(io.publish(io.ctx, m) != 0);
-    assert(!boot_darwin_take_trial(&io) && !strcmp(d.trace, "T"));
+    assert(!boot_darwin_take_trial(&io).data && !strcmp(d.trace, "T"));
     assert(io.reserve(io.ctx, m->generation) != 0);
     fallback(&d);
 }
@@ -163,7 +163,7 @@ static void failures(struct disk initial, const manifest *m, const char *trace, 
             d.fail = i + 1;
             d.tear = tear;
             if (arm) assert(!boot_trial_arm(&io, m));
-            else assert(!boot_darwin_take_trial(&io));
+            else assert(!boot_darwin_take_trial(&io).data);
             assert(d.step >= d.fail && !memcmp(d.trace, trace, d.fail));
             if (!tear) assert(d.step == d.fail);
             fallback(&d);
@@ -180,7 +180,7 @@ int main(void)
     assert(SHA256(empty.next, m.bytes, m.sha256));
     /* DarwinLoader supplies no live selector by default. */
     assert(!boot_trial_available(NULL) && !boot_trial_arm(NULL, &m));
-    assert(!boot_darwin_take_trial(NULL));
+    assert(!boot_darwin_take_trial(NULL).data);
     assert(boot_darwin_select_bundle(0) == BOOT_DARWIN_TRY_PRIMARY);
     struct disk d = empty;
     struct boot_trial_io io = provider(&d);
@@ -196,7 +196,7 @@ int main(void)
     assert(io.publish(io.ctx, &m) != 0); /* A pending publication cannot be replaced. */
     reboot(&d);
     capture = 1;
-    assert(boot_darwin_take_trial(&io) == d.next);
+    assert(boot_darwin_take_trial(&io).data == d.next);
     capture = 0;
     assert(!strcmp(d.trace, "TabLHAFBFab"));
     for (unsigned i = 0; i < d.step; ++i) fallback(&cuts[i]);
@@ -208,7 +208,7 @@ int main(void)
     reject_replay(consumed, &armed, &m);
     d = armed;
     d.fail = 1; /* Selector take fails before touching A/B but still burns the ticket. */
-    assert(!boot_darwin_take_trial(&io) && !strcmp(d.trace, "T"));
+    assert(!boot_darwin_take_trial(&io).data && !strcmp(d.trace, "T"));
     assert(!d.published.generation && d.floor == m.generation);
     reject_replay(d, &armed, &m);
     d = consumed;
@@ -268,7 +268,7 @@ int main(void)
     fallback(&d);
     m.generation = ~(stage0_u64)0;
     assert(boot_trial_arm(&io, &m));
-    assert(boot_darwin_take_trial(&io) == d.next);
+    assert(boot_darwin_take_trial(&io).data == d.next);
     reboot(&d);
     m.generation = 0;
     assert(!boot_trial_arm(&io, &m) && !d.writes);

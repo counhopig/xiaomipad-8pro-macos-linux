@@ -135,6 +135,22 @@ static void append_boot_args(CHAR8 *dst, UINTN cap, CONST CHAR16 *extra)
     dst[cur] = '\0';
 }
 
+// Guard decoding maps unpaired counters to zero. Require canonical cleared bytes
+// for the request, counters and installer trial (boards/piano/board.toml).
+// UniXNULaunchDxe may already have counted this launcher once.
+STATIC BOOLEAN DarwinTrialIdle(const struct stage0_sdam_io *sdam, const struct stage0_guard *guard)
+{
+    const stage0_u8 trialOffset = 0x45;
+    stage0_u8 value, expected[STAGE0_SDAM_BYTES] = { 0 };
+    if (guard->launcher > 1 || guard->boot_bin || guard->macos || guard->linux_os) return FALSE;
+    stage0_sdam_encode_guard(guard, expected + STAGE0_SDAM_GUARD_OFFSET);
+    for (unsigned i = 0; i < STAGE0_SDAM_BYTES; ++i)
+        if (sdam->read8(sdam->ctx, sdam->base + i, &value) || value != expected[i]) return FALSE;
+    for (unsigned i = 0; i < STAGE0_SDAM_TRIAL_BYTES; ++i)
+        if (sdam->read8(sdam->ctx, trialOffset + i, &value) || value) return FALSE;
+    return TRUE;
+}
+
 STATIC
 EFI_STATUS
 EFIAPI
@@ -160,7 +176,7 @@ DarwinLoaderBoot(
     BOOLEAN usedPrev = FALSE;
     // No audited persistent selector on the live ESP. Never probe or write it.
     const struct boot_trial_io *trial = NULL;
-    const struct boot_bundle *next = NULL;
+    struct boot_trial_image next = { 0, 0 };
     struct stage0_sdam_io sdam;
     UINT16 sdamApid = 0;
     BOOLEAN haveSdam = !EFI_ERROR(PianoSdamInit(&sdam, &sdamApid));
@@ -171,7 +187,9 @@ DarwinLoaderBoot(
         struct stage0_guard guard;
         stage0_guard_zero(&guard);
         int guardStatus = stage0_sdam_guard_read(&sdam, &guard);
-        if (guardStatus >= 0 && !guard.boot_bin && !guard.macos)
+        if (trial && guardStatus >= 0 && DarwinTrialIdle(&sdam, &guard) &&
+            (!Request->BootArgs || !*Request->BootArgs) && !Request->DeviceTree && !Request->Ramdisk &&
+            DarwinInstalledPrimary(Request->Volume, Request->KernelPath))
             next = boot_darwin_take_trial(trial);
         if (guardStatus > 0 &&
             boot_darwin_select_bundle(guard.boot_bin) == BOOT_DARWIN_USE_PREV) {
@@ -188,10 +206,10 @@ DarwinLoaderBoot(
     DARWIN_OTA_PREV prevEvidence;
     UINTN loadedBytes;
 TryBundle:
-    loadedBytes = 0;
+    loadedBytes = next.bytes;
     identity.Present = FALSE;
-    if (embedded || next) {
-        input = embedded ? mHandoff->bundle : next;
+    if (embedded || next.data) {
+        input = embedded ? mHandoff->bundle : next.data;
         DarwinReadIdentity(box, Request->Volume, &identity);
     } else {
         EFI_STATUS loadStatus = DarwinReadBundle(
@@ -209,7 +227,7 @@ TryBundle:
         input = allocated;
     }
 
-    DarwinMeasure(&ota, Request->Volume, Request->KernelPath, embedded, next != NULL, usedPrev, input, loadedBytes);
+    DarwinMeasure(&ota, Request->Volume, Request->KernelPath, embedded, next.data != NULL, usedPrev, input, loadedBytes);
     DarwinMeasurePrev(&prevEvidence, Request->Volume, &ota);
     KERNEL kernel;
     status = ParseKernel(input->data, input->kernel_bytes, &kernel);
@@ -473,7 +491,7 @@ TryBundle:
     }
 
     if (haveSdam) {
-        if (embedded || next) {
+        if (embedded || next.data) {
             (VOID)stage0_sdam_guard_clear_launcher(&sdam);
         } else {
             (VOID)boot_darwin_record_attempt(&sdam, usedPrev ? 1 : 0);
@@ -505,8 +523,8 @@ FailBeforeExit:
         FreePages((VOID *)allocated, allocatedPages);
         allocated = NULL;
     }
-    if (next) {
-        next = NULL;
+    if (next.data) {
+        next = (struct boot_trial_image){ 0, 0 };
         goto TryBundle;
     }
     if (!embedded && !usedPrev) {
