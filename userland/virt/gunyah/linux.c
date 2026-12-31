@@ -17,7 +17,10 @@ int gh_create(uint32_t, uint64_t, uint64_t);
 int gh_start(uint32_t, const void *, size_t, uint64_t *);
 int gh_run(uint32_t, uint32_t, struct Sm8750GunyahEvent *);
 
-enum { unit = SM8750_GUNYAH_CHUNK, dt = 128 << 20, initrd = 256 << 20, ram = 512 << 20 };
+enum { unit = SM8750_GUNYAH_CHUNK, dt = 128 << 20, initrd = 256 << 20, archive_cap = 256 << 20 };
+enum { min_mb = 512, max_mb = 2048 };
+// Keep the default layout and cap the exclusive guest end at 4 GiB.
+static uint64_t ram_bytes = (uint64_t)min_mb << 20;
 static uint8_t parcel[2 * unit];
 static uint32_t client;
 static unsigned requested = 1;
@@ -58,10 +61,10 @@ static int prepare(uint8_t *mem, off_t n)
     const uint32_t entry[] = {0xd2b10000, 0xaa1f03e1, 0xaa1f03e2, 0xaa1f03e3, 0xd2b00004, 0xd61f0080};
     memcpy(parcel, entry, sizeof entry);
     unsigned mask = hvc | (disk >= 0) << 1 | (net_fd >= 0) << 2;
-    const struct named_boot boot = {0x40200000, GUEST_RAM + initrd, GUEST_RAM + initrd + n, mask};
+    const struct named_boot boot = {0x40200000, GUEST_RAM + initrd, GUEST_RAM + initrd + (uint64_t)n, mask};
     const unsigned slots = 3;
     return build_tree(&boot, parcel + unit, unit, sizeof parcel, 0, SM8750_GUNYAH_RAM_LABEL, requested, slots, NULL) &&
-           build_tree(&boot, mem + dt, unit, ram, 0, 0, requested, slots,
+           build_tree(&boot, mem + dt, unit, ram_bytes, 0, 0, requested, slots,
                       hvc ? "earlycon=uart8250,mmio32,0x09000000 console=hvc0 rdinit=/init" :
                       "earlycon=uart8250,mmio32,0x09000000 keep_bootcon rdinit=/init");
 }
@@ -172,7 +175,7 @@ static void *wait_stop(void *unused)
 
 static int serve(uint8_t *mem, int flags)
 {
-    struct region shared = {mem, GUEST_RAM, ram};
+    struct region shared = {mem, GUEST_RAM, ram_bytes};
     console.shared = block.shared = net.shared = &shared;
     pthread_t reader, receiver;
     int listening = 0;
@@ -203,9 +206,14 @@ static int serve(uint8_t *mem, int flags)
 
 static int boot(int image, int archive)
 {
+    // Even the smallest guest contains the entire archive. Both one-shot
+    // reads fit in a signed 32-bit count, including on Darwin.
+    _Static_assert(initrd + archive_cap <= ((uint64_t)min_mb << 20), "archive fits");
+    _Static_assert(dt + unit <= initrd && archive_cap <= INT32_MAX, "boot layout");
+    _Static_assert(((uint64_t)max_mb << 20) <= UINT64_MAX - GUEST_RAM, "guest end");
     off_t bytes = regular_size(image), n = regular_size(archive);
     uint64_t header[8];
-    if (bytes < 64 || bytes > dt || n <= 0 || n > ram - initrd || !LOAD(image, header, 64) ||
+    if (bytes < 64 || bytes > dt || n <= 0 || n > archive_cap || !LOAD(image, header, 64) ||
         memcmp(&header[7], "ARM\x64", 4) || header[1] || header[2] < (uint64_t)bytes ||
         header[2] > dt || (header[3] & 1)) return report("Image header or initramfs size", EINVAL);
     sigemptyset(&signals);
@@ -213,16 +221,20 @@ static int boot(int image, int archive)
     sigaddset(&signals, SIGTERM);
     sigaddset(&signals, SIGUSR1);
     if (check("pthread_sigmask signals", pthread_sigmask(SIG_BLOCK, &signals, NULL))) return 1;
-    void *hole = mmap(NULL, ram + unit, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (hole == MAP_FAILED || munmap(hole, ram + unit)) return report("map RAM", errno);
-    uintptr_t address = ((uintptr_t)hole + unit - 1) & ~(uintptr_t)(unit - 1);
+    if (ram_bytes > SIZE_MAX - unit) return report("RAM length", EOVERFLOW);
+    size_t span = (size_t)ram_bytes + unit;
+    void *hole = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (hole == MAP_FAILED || munmap(hole, span)) return report("map RAM", errno);
+    // The aligned mapping must fit entirely inside the probed range.
+    if ((uintptr_t)hole > UINTPTR_MAX - span) return report("RAM address", EOVERFLOW);
+    uintptr_t address = ((uintptr_t)hole + (unit - 1)) & ~(uintptr_t)(unit - 1);
     int rc = gh_open(&client);
     if (rc) {
         report("Open type 1 Gunyah (hypervisor entitlement)", (unsigned)rc);
         return 1;
     }
     int ok = 0;
-    if (!check("Create", gh_create(client, ram, address))) {
+    if (!check("Create", gh_create(client, ram_bytes, address))) {
         uint64_t cpus = 0;
         int flags = fcntl(STDOUT_FILENO, F_GETFL);
         if (flags < 0) report("stdout F_GETFL", errno);
@@ -244,7 +256,7 @@ static int boot(int image, int archive)
             gh_stop(client);
         }
         if (wakeup[0] >= 0) close(wakeup[0]);
-        if (SYS(munmap((void *)address, ram))) ok = 0;
+        if (SYS(munmap((void *)address, ram_bytes))) ok = 0;
     }
     if (check("Close", gh_close(client))) ok = 0;
     return !ok;
@@ -258,6 +270,22 @@ static int launch_image(int image, const char *path)
     return rc;
 }
 
+static int parse_memory(const char *value)
+{
+    _Static_assert(unit == (2 << 20), "even MiB must align to a Gunyah chunk");
+    uint64_t mb = 0;
+    for (; *value; ++value) {
+        if (*value < '0' || *value > '9') return 0;
+        unsigned digit = *value - '0';
+        // Bound the next value before multiplying, even for very long input.
+        if (mb > (max_mb - digit) / 10) return 0;
+        mb = mb * 10 + digit;
+    }
+    if (mb < min_mb || (mb & 1)) return 0;
+    ram_bytes = mb << 20;
+    return 1;
+}
+
 static int launch_guest(int argc, char **argv)
 {
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) return report("signal SIGPIPE", errno);
@@ -267,10 +295,16 @@ static int launch_guest(int argc, char **argv)
         argc -= 2;
         argv += 2;
     }
-    int i = 3, seen_cpus = 0;
+    int i = 3, seen_cpus = 0, seen_memory = 0;
     for (; i < argc; ++i) {
         if (!hvc && !strcmp(argv[i], "--console")) hvc = 1;
-        else if (!strcmp(argv[i], "--cpus")) {
+        else if (!strcmp(argv[i], "--mem-mb")) {
+            if (seen_memory || ++i == argc || !parse_memory(argv[i])) {
+                report("specify --mem-mb once with an even decimal value from 512 to 2048", EINVAL);
+                return 2;
+            }
+            seen_memory = 1;
+        } else if (!strcmp(argv[i], "--cpus")) {
             if (seen_cpus || ++i == argc || (strcmp(argv[i], "1") && strcmp(argv[i], "2"))) {
                 report("specify --cpus 1 or 2 once", EINVAL);
                 return 2;
@@ -289,7 +323,7 @@ static int launch_guest(int argc, char **argv)
         } else break;
     }
     if (i != argc) {
-        report("Usage: gh-linux [--net-fd N] Image initramfs [--cpus 1|2] [--console] [--disk read-only.img | --disk-rw writable.img] (or --net-fd N last)",
+        report("Usage: gh-linux [--net-fd N] Image initramfs [--mem-mb N] [--cpus 1|2] [--console] [--disk|--disk-rw FILE] (or --net-fd N last)",
                EINVAL);
         return 2;
     }

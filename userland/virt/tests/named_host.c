@@ -3,7 +3,11 @@
 #include <sys/mman.h>
 #include <fcntl.h>
 #include <errno.h>
-static int unmaps;
+static int unmaps, probes;
+static void *probe;
+static size_t ram = 512u << 20;
+static void *track_map(void *, size_t, int, int, int, off_t);
+#define mmap track_map
 static int track_unmap(void *addr, size_t len);
 #define munmap track_unmap
 #include <pthread.h>
@@ -41,6 +45,7 @@ static ssize_t test_recv(int, void *, size_t, int);
 #undef pthread_create
 #undef pthread_join
 #undef munmap
+#undef mmap
 #include <assert.h>
 #include <stdatomic.h>
 #include <time.h>
@@ -55,6 +60,7 @@ static int spawned, outstanding;
 static uint8_t *mapping;
 #define IS(name) (!strcmp(mode, name))
 
+static int opened[3], files;
 static int write_calls, sync_calls;
 static int disk_open(const char *path, int flags)
 {
@@ -63,7 +69,12 @@ static int disk_open(const char *path, int flags)
         errno = EACCES;
         return -1;
     }
-    return open(path, flags);
+    // Force an impossible span after CLI validation, before boot probes RAM.
+    if (IS("mem-length")) ram_bytes = SIZE_MAX;
+    int fd = open(path, flags);
+    assert(files < 3);
+    opened[files++] = fd;
+    return fd;
 }
 
 static int write_through(void)
@@ -136,9 +147,33 @@ static int notify_waiter(pthread_t waiter, int sig)
     return pthread_kill(waiter, sig);
 }
 
+static void *track_map(void *addr, size_t len, int prot, int flags, int fd, off_t offset)
+{
+    assert(!probe && len == ram + unit && prot == PROT_NONE);
+    if (IS("mem-map")) {
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
+    if (IS("mem-address")) probe = (void *)(UINTPTR_MAX - len + 1);
+    else if (IS("mem-create")) probe = (void *)0x100004000ULL;
+    else probe = mmap(addr, len, prot, flags, fd, offset);
+    return probe;
+}
+
 static int track_unmap(void *addr, size_t len)
 {
-    if (addr == mapping && len == ram) {
+    if (addr == probe) {
+        assert(len == ram + unit && !opens);
+        ++probes;
+        probe = NULL;
+        if (IS("mem-address") || IS("mem-create")) return 0;
+        if (IS("mem-unmap")) {
+            assert(!munmap(addr, len));
+            errno = EINVAL;
+            return -1;
+        }
+    } else {
+        assert(mapping && addr == mapping && len == ram);
         assert(!outstanding && stops == 1);
         ++unmaps;
     }
@@ -220,8 +255,9 @@ int IOConnectCallScalarMethod(uint32_t connection, uint32_t selector, const uint
         return IS("stop");
     }
     assert(selector == kSm8750GunyahNamedCreate && count == 2 && in[0] == ram && !(in[1] % unit));
+    if (IS("mem-create")) assert(in[1] == 0x100200000ULL);
     ++creates;
-    if (IS("collision")) return (int)0xe00002bc;
+    if (IS("collision") || IS("mem-create")) return (int)0xe00002bc;
     mapping = mmap((void *)in[1], ram, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED_NOREPLACE, -1, 0);
     assert(mapping == (void *)in[1]);
     return 0;
@@ -802,6 +838,16 @@ int IOConnectTrap2(uint32_t connection, uint32_t index, uintptr_t first, uintptr
     }
     assert(index == kSm8750GunyahTrapRun && first < requested && second);
     struct Sm8750GunyahEvent *e = (void *)second;
+    if (IS("mem-leading") || IS("mem-trailing")) {
+        const struct region *r = console.shared;
+        assert(r == block.shared && r == net.shared && r->bytes == ram);
+        uint64_t end = GUEST_RAM + ram;
+        assert(region_at(r, end - 1, 1) == mapping + ram - 1);
+        assert(!region_at(r, end - 1, 2) && !region_at(r, end, 1));
+        ++runs;
+        *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventExit, 0, 0, kSm8750GunyahExitOff};
+        return 0;
+    }
     if (requested == 2) return smp_event((unsigned)first, e);
     if (net_fd >= 0) return net_event(e);
     if (disk >= 0) return disk_event(e);
@@ -852,12 +898,18 @@ static int checked_launch(int argc, char **argv, int blocked)
         assert(errno == EAGAIN && !fcntl(diag[1], F_SETFL, flags));
     }
     assert(dup2(blocked ? STDOUT_FILENO : diag[1], STDERR_FILENO) == STDERR_FILENO);
-    char *explicit_one[12] = {0};
-    if (getenv("GH_TEST_ONE_CPU")) {
-        assert(argc <= 9);
+    char *explicit_one[15] = {0};
+    if (getenv("GH_TEST_ONE_CPU") || getenv("GH_TEST_512")) {
+        assert(argc <= 10);
         memcpy(explicit_one, argv, (size_t)argc * sizeof *argv);
-        explicit_one[argc++] = "--cpus";
-        explicit_one[argc++] = "1";
+        if (getenv("GH_TEST_ONE_CPU")) {
+            explicit_one[argc++] = "--cpus";
+            explicit_one[argc++] = "1";
+        }
+        if (getenv("GH_TEST_512")) {
+            explicit_one[argc++] = "--mem-mb";
+            explicit_one[argc++] = "512";
+        }
         argv = explicit_one;
     }
     int rc = launch(argc, argv);
@@ -891,6 +943,12 @@ static int checked_launch(int argc, char **argv, int blocked)
         if (IS("start")) assert(strstr(line, "Start (0x1)"));
         if (IS("smp-count")) assert(strstr(line, "Start CPUs (0x1)"));
         if (IS("smp-error")) assert(strstr(line, "Run (0x1)"));
+        if (IS("mem-bad")) assert(strstr(line, "--mem-mb") && strstr(line, "512") && strstr(line, "2048"));
+        if (IS("mem-length")) assert(strstr(line, "RAM length"));
+        if (IS("mem-address")) assert(strstr(line, "RAM address"));
+        if (IS("mem-map") || IS("mem-unmap")) assert(strstr(line, "map RAM"));
+        if (IS("mem-create")) assert(strstr(line, "Create (0xe00002bc)"));
+        if (IS("mem-cap")) assert(strstr(line, "initramfs size"));
         if (IS("cpu-bad")) assert(strstr(line, "--cpus"));
         if (IS("cpus")) assert(strstr(line, "Start CPUs (0x2)"));
         if (IS("trap")) assert(strstr(line, "Run (0x1)"));
@@ -917,6 +975,34 @@ int main(int argc, char **argv)
         while (write(ends[1], "x", 1) == 1) {}
         assert(errno == EAGAIN && !fcntl(ends[1], F_SETFL, flags));
         assert(dup2(ends[1], STDOUT_FILENO) == STDOUT_FILENO);
+    }
+    if (IS("mem-bad")) {
+        char *args[] = {argv[0], argv[1], argv[2], "--mem-mb", argv[4], "--mem-mb", "1024", NULL};
+        int duplicate = argc == 5 && !strcmp(argv[4], "512");
+        assert(checked_launch(duplicate ? 7 : argc, args, 0) == 2);
+        assert(!files && !opens && !creates);
+        return 0;
+    }
+    if (!strncmp(mode, "mem-", 4)) {
+        assert(argc == 5 && !socketpair(AF_UNIX, SOCK_DGRAM, 0, pair));
+        ram = strtoull(argv[4], NULL, 10) << 20;
+        char number[32];
+        snprintf(number, sizeof number, "%d", pair[0]);
+        char *leading[] = {argv[0], "--net-fd", number, argv[1], argv[2], "--mem-mb", argv[4],
+                           "--disk", "disk.img", NULL};
+        char *trailing[] = {argv[0], argv[1], argv[2], "--disk", "disk.img", "--mem-mb", argv[4],
+                            "--net-fd", number, NULL};
+        int ok = IS("mem-leading") || IS("mem-trailing");
+        int create = ok || IS("mem-create");
+        assert(checked_launch(9, IS("mem-trailing") ? trailing : leading, 0) == !ok);
+        assert(!probe && probes == (create || IS("mem-address") || IS("mem-unmap")) && creates == create);
+        assert(opens == create && releases == create && closes == create);
+        assert(starts == ok && stops == ok && unmaps == ok && runs == ok);
+        assert(files == 3 && fcntl(pair[0], F_GETFD) == -1 && errno == EBADF);
+        for (int i = 0; i < files; ++i)
+            assert(opened[i] >= 0 && fcntl(opened[i], F_GETFD) == -1 && errno == EBADF);
+        close(pair[1]);
+        return 0;
     }
     if (IS("cpu-bad")) {
         char *args[] = {argv[0], argv[1], argv[2], "--cpus", argv[4], "--cpus", "2", NULL};
