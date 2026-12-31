@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host coverage of the piano EFI-stub handoff. Fixtures contain synthetic values only.
 #include <assert.h>
+#include <stdio.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -232,10 +233,18 @@ static unsigned pack(const char *text, unsigned n)
     return n + 20;
 }
 
+static unsigned serial_size(const uint8_t *buf, unsigned len, struct lfdt_span ram, const char **v)
+{
+    struct lfdt_words cfg = {0};
+    if (!lfdt_bootconfig(buf, len, ram, &cfg)) return 0;
+    *v = cfg.v[0];
+    return cfg.len[0];
+}
+
 static unsigned parse(unsigned len)
 {
     const char *v = NULL;
-    unsigned n = lfdt_bootconfig(tail, len, (struct lfdt_span){4096,4096+len}, &v);
+    unsigned n = serial_size(tail, len, (struct lfdt_span){4096,4096+len}, &v);
     if (n) assert(n == 4 && !memcmp(v, "Ab_-", 4));
     else assert(!v);
     return n;
@@ -251,9 +260,9 @@ static void test_footer(void)
     assert(!parse(pack(GOOD "\n#\0x", n+4)));
     unsigned len = pack(text, n);
     const char *v;
-    assert(!lfdt_bootconfig(tail, len, (struct lfdt_span){1,len}, &v));
-    assert(!lfdt_bootconfig(tail, len, (struct lfdt_span){len,1}, &v));
-    assert(!lfdt_bootconfig(tail+1, len-1, (struct lfdt_span){0,len}, &v));
+    assert(!serial_size(tail, len, (struct lfdt_span){1,len}, &v));
+    assert(!serial_size(tail, len, (struct lfdt_span){len,1}, &v));
+    assert(!serial_size(tail+1, len-1, (struct lfdt_span){0,len}, &v));
     for (unsigned i = 0; i < len; ++i) assert(!parse(i));
     for (unsigned i = 1; i <= 3; ++i) {
         tail[len+i-1] = 0;
@@ -306,24 +315,29 @@ static void test_records(void)
     memset(line+strlen(ASSIGN), '9', 65);
     for (unsigned n = 3; n <= 65; ++n) {
         unsigned len = pack(line, strlen(ASSIGN)+n);
-        assert(lfdt_bootconfig(tail, len, (struct lfdt_span){0,len}, &v) == (n >= 4 && n <= 64 ? n : 0));
+        assert(serial_size(tail, len, (struct lfdt_span){0,len}, &v) == (n >= 4 && n <= 64 ? n : 0));
     }
 }
+
+#define FLASH "androidboot.flash.locked=0"
+#define STATE "androidboot.verifiedbootstate=orange"
+#define META "androidboot.vbmeta.device_state=unlocked"
+#define SLOT "androidboot.slot=a"
+#define SUFFIX "androidboot.slot_suffix=_a"
 
 static void test_append(void)
 {
     static const char cfg[] = "androidboot.flash.locked=0\n" GOOD;
     static const char flag[] = "hwid.project=9 bootconfig";
     static const char *skip[] = {
-        "", "x", "mybootconfig", "bootconfig=1", "bootconfigs", "bootconfig " ASSIGN,
-        GOOD "\tbootconfig", "bootconfig " ASSIGN "?", "bootconfig " ASSIGN "\"bad value\""
+        "", "x", "mybootconfig", "bootconfig=1", "bootconfigs"
     };
     unsigned len = pack(cfg, strlen(cfg));
     struct lfdt_span ram = {4096,4096+len};
-    assert(lfdt_needs_serial("\tbootconfig\tx" GOOD, sizeof("\tbootconfig\tx" GOOD)));
-    assert(!lfdt_needs_serial(NULL, 0));
-    assert(!lfdt_needs_serial("bootconfig", 10));
-    assert(!lfdt_needs_serial("bootconfig\0x", 13));
+    assert(lfdt_cmdline("\tbootconfig\tx" GOOD, sizeof("\tbootconfig\tx" GOOD), NULL));
+    assert(!lfdt_cmdline(NULL, 0, NULL));
+    assert(!lfdt_cmdline("bootconfig", 10, NULL));
+    assert(!lfdt_cmdline("bootconfig\0x", 13, NULL));
     empty();
     int a = fdt_add_subnode(abl, 0, "chosen"), c = fdt_add_subnode(dst, 0, "chosen");
     assert(!fdt_setprop(abl, a, "bootargs", flag, sizeof(flag)));
@@ -333,10 +347,10 @@ static void test_append(void)
     assert(!linux_fdt_transplant(abl, dst));
     uint8_t before[sizeof(abl)];
     memcpy(before, abl, sizeof(abl));
-    assert(!lfdt_append_serial(dst, c, flag, sizeof(flag), tail, len-1, ram));
+    assert(lfdt_merge_bootconfig(dst, c, flag, sizeof(flag), tail, len-1, ram) < 0);
     check("/chosen", key, flag, sizeof(flag));
-    assert(!lfdt_append_serial(dst, c, flag, sizeof(flag), tail, len, ram));
-    const char result[] = "hwid.project=9 bootconfig " GOOD;
+    assert(!lfdt_merge_bootconfig(dst, c, flag, sizeof(flag), tail, len, ram));
+    const char result[] = "hwid.project=9 bootconfig " GOOD " " FLASH;
     check("/chosen", key, result, sizeof(result));
     check("/chosen", "bootargs", "linux", 6);
     check("/chosen", "linux,initrd-start", "test", 4);
@@ -344,25 +358,24 @@ static void test_append(void)
     assert(!memcmp(before, abl, sizeof(abl)));
     for (unsigned i = 0; i < sizeof(skip)/sizeof(*skip); ++i) {
         unsigned size = strlen(skip[i])+1;
-        assert(!lfdt_needs_serial(skip[i], size));
+        assert(!lfdt_cmdline(skip[i], size, NULL));
         assert(!fdt_setprop(dst, c, key, skip[i], size));
-        assert(!lfdt_append_serial(dst, c, skip[i], size, tail, len, ram));
         check("/chosen", key, skip[i], size);
     }
     char line[4097] = "bootconfig ";
     for (int cap = 4096; cap <= 4097; ++cap) {
-        int size = cap - strlen(" " GOOD);
+        int size = cap - strlen(" " GOOD " " FLASH);
         memset(line+11, 'x', size-12);
         line[size-1] = 0;
         assert(!fdt_setprop(dst, c, key, line, size));
         const char *p = fdt_getprop(dst, c, key, NULL);
-        assert(!lfdt_append_serial(dst, c, p, size, tail, len, ram));
-        if (cap == 4096) strcpy(line+size-1, " " GOOD);
+        assert(lfdt_merge_bootconfig(dst, c, p, size, tail, len, ram) == (cap == 4096 ? 0 : -1));
+        if (cap == 4096) strcpy(line+size-1, " " GOOD " " FLASH);
         check("/chosen", key, line, cap == 4096 ? cap : size);
     }
     assert(!fdt_setprop(dst, c, key, flag, sizeof(flag)));
     assert(!fdt_pack(dst));
-    assert(lfdt_append_serial(dst, c, flag, sizeof(flag), tail, len, ram) < 0);
+    assert(lfdt_merge_bootconfig(dst, c, flag, sizeof(flag), tail, len, ram) < 0);
     check("/chosen", key, flag, sizeof(flag));
 }
 
@@ -481,6 +494,7 @@ static void CopyMem(void *dstp, const void *src, size_t n)
 static UNIXNU_ENTRY installer = {"installer", UniXNUEntryLinux, 1, PATH u"Image",
                                  PATH u"initramfs.img", PATH u"piano.dtb", PATH u"cmdline"};
 
+static int blocked, bad_range;
 static void bridge_input(UNIXNU_ENTRY *entry, UINTN address, const char *args,
                          int maps, int copies, const char *expected)
 {
@@ -490,7 +504,8 @@ static void bridge_input(UNIXNU_ENTRY *entry, UINTN address, const char *args,
     uint64_t start = __builtin_bswap64(address);
     uint64_t end = __builtin_bswap64(PIANO_INITRD_TOP - 17);
     assert(!fdt_setprop(abl, a, "bootargs", args, strlen(args)+1));
-    assert(!fdt_setprop(abl, a, "linux,initrd-start", &start, 8));
+    if (bad_range == 1) start = 0;
+    if (bad_range != 2) assert(!fdt_setprop(abl, a, "linux,initrd-start", &start, 8));
     assert(!fdt_setprop(abl, a, "linux,initrd-end", &end, 8));
     assert(!fdt_setprop(dst, c, "bootargs", "linux", 6));
     assert(!fdt_setprop(dst, c, "linux,initrd-start", "test", 4));
@@ -498,7 +513,7 @@ static void bridge_input(UNIXNU_ENTRY *entry, UINTN address, const char *args,
     assert(!fdt_setprop(dst, c, key, "stale", 6));
     uint8_t before[sizeof(abl)];
     memcpy(before, abl, sizeof(abl));
-    assert(PianoTransplantLinuxFdt(entry, dst) == EFI_SUCCESS);
+    assert(PianoTransplantLinuxFdt(entry, dst) == (blocked ? EFI_VOLUME_CORRUPTED : EFI_SUCCESS));
     assert(!pools && calls == maps && reads == copies);
     check("/chosen", key, expected, expected ? strlen(expected)+1 : 0);
     check("/chosen", "bootargs", "linux", 6);
@@ -512,7 +527,82 @@ static void bridge_case(const char *args, int maps, int copies, const char *expe
     bridge_input(&installer, PIANO_KERNEL_LOAD + 8192, args, maps, copies, expected);
 }
 
-static void test_bridge(void)
+static void load_config(const char *text)
+{
+    unsigned n = pack(text, strlen(text));
+    memcpy(memory.rest + sizeof(memory.rest) - 17 - n, tail, n);
+}
+
+static void test_state(const char *fixture)
+{
+    const char *bad[] = {
+        FLASH "\n" FLASH, STATE "\n" STATE, META "\n" META, SLOT "\n" SLOT, SUFFIX "\n" SUFFIX,
+        GOOD "\n" GOOD, FLASH "\nandroidboot.flash.locked=1", "androidboot.flash.locked=1",
+        "androidboot.verifiedbootstate=green", "androidboot.verifiedbootstate=yellow",
+        "androidboot.verifiedbootstate=red", "androidboot.vbmeta.device_state=locked",
+        "androidboot.slot=b", "androidboot.slot_suffix=_b", SLOT "\nandroidboot.slot_suffix=_b",
+        "androidboot.slot_suffix=_aX", "androidboot.flash.locked=00", "androidboot.slot=\"\"",
+        "androidboot.verifiedbootstate=\"orange \"", "androidboot.slot:=a", "x { y=1 }"
+    };
+    load_config(ASSIGN "DEMO0001\n" FLASH "\nandroidboot.verifiedbootstate = \"orange\"\n"
+                META "\n" SUFFIX "\nhwid.project=9\nandroidboot.extra=ignored");
+#define RECOVERED " " ASSIGN "DEMO0001 " FLASH " " STATE " " META " " SUFFIX
+    bridge_case(FLAG, 2, 2, FLAG RECOVERED);
+    if (fixture) {
+        FILE *out = fopen(fixture, "w");
+        assert(out && fputs(fdt_getprop(dst, fdt_path_offset(dst, "/chosen"), key, NULL), out) >= 0);
+        assert(!fclose(out));
+    }
+    bridge_case("bootconfig", 2, 2, "bootconfig" RECOVERED);
+#define READY FLAG " " GOOD " " FLASH
+    blocked = 1;
+    const char *overlap[] = {READY, FLAG " " STATE, FLAG " " META, FLAG " " SUFFIX};
+    for (unsigned i = 0; i < sizeof(overlap)/sizeof(*overlap); ++i)
+        bridge_case(overlap[i], 2, 2, overlap[i]);
+    blocked = 0;
+    bridge_case(FLAG " " GOOD, 2, 2, READY " " STATE " " META " " SUFFIX);
+    load_config("androidboot.slot=_a");
+    bridge_case(READY, 2, 2, READY " androidboot.slot=_a");
+    load_config("androidboot.extra=ignored");
+    bridge_case(READY, 2, 2, READY);
+    load_config(SUFFIX);
+#define QUOTED FLAG " androidboot.flash.locked=\"0\""
+    bridge_case(QUOTED, 2, 2, QUOTED " " SUFFIX);
+    bridge_case(READY " " SLOT, 2, 2, READY " " SLOT " " SUFFIX);
+    load_config(STATE);
+    bridge_case(FLAG, 2, 2, FLAG " " STATE);
+    load_config(GOOD);
+    bridge_case(FLAG, 2, 2, FLAG " " GOOD);
+    load_config(SLOT "\n" SUFFIX);
+    bridge_case(FLAG " " STATE, 2, 2, FLAG " " STATE " " SLOT " " SUFFIX);
+    bridge_case(READY, 2, 2, READY " " SLOT " " SUFFIX);
+    load_config("androidboot.slot_suffix=_b");
+    blocked = 1;
+    bridge_case(READY " " SLOT, 2, 2, READY " " SLOT);
+    load_config(META);
+    bridge_case(FLAG, 2, 2, FLAG);
+    load_config(SLOT "\n" SUFFIX);
+    bridge_case(READY " " SLOT, 2, 2, READY " " SLOT);
+    for (bad_range = 2; bad_range; --bad_range) bridge_case(READY, 0, 0, READY);
+    bridge_case(FLAG, 2, 2, FLAG);
+    load_config(STATE "\n" SLOT);
+    const char *invalid[] = {READY " " FLASH, READY " androidboot.slot_suffix=_b",
+        READY " androidboot.verifiedbootstate=green", READY " androidboot.vbmeta.device_state=locked",
+        FLAG " androidboot.flash.locked=1", FLAG " " ASSIGN, FLAG " " ASSIGN "?", READY " " GOOD};
+    for (unsigned i = 0; i < sizeof(invalid)/sizeof(*invalid); ++i)
+        bridge_case(invalid[i], 2, 2, invalid[i]);
+    for (unsigned i = 0; i < sizeof(bad)/sizeof(*bad); ++i) {
+        load_config(bad[i]);
+        bridge_case(READY, 2, 2, READY);
+        char mixed[256];
+        snprintf(mixed, sizeof(mixed), GOOD "\n" FLASH "\n%s", bad[i]);
+        load_config(mixed);
+        bridge_case(FLAG, 2, 2, FLAG);
+    }
+    blocked = 0;
+}
+
+static void test_bridge(const char *fixture)
 {
     UINTN base = PIANO_KERNEL_LOAD;
     hobs.r = (EFI_HOB_RESOURCE_DESCRIPTOR){{1,sizeof(hobs.r)},base,sizeof(memory),3};
@@ -526,11 +616,13 @@ static void test_bridge(void)
     mHandoffSeen = mHaveAndroid = 1;
     le32(memory.header+16, 8192);
     le32(memory.header+56, 0x644d5241);
+    test_state(fixture);
     const char cfg[] = "androidboot.flash.locked=0\n" GOOD;
     unsigned len = pack(cfg, strlen(cfg));
     uint8_t *payload = memory.rest + sizeof(memory.rest) - 17 - len;
     memcpy(payload, tail, len);
-    bridge_case(FLAG, 2, 2, FLAG " " GOOD);
+    bridge_case(FLAG, 2, 2, FLAG " " GOOD " " FLASH);
+    blocked = 1;
     *payload ^= 1;
     bridge_case(FLAG, 2, 2, FLAG);
     *payload ^= 1;
@@ -543,7 +635,9 @@ static void test_bridge(void)
     bridge_case(FLAG, 1, 0, FLAG);
     probe_size = sizeof(descriptors);
     retries = 1;
-    bridge_case(FLAG, 3, 2, FLAG " " GOOD);
+    blocked = 0;
+    bridge_case(FLAG, 3, 2, FLAG " " GOOD " " FLASH);
+    blocked = 1;
     retries = 2;
     bridge_case(FLAG, 3, 0, FLAG);
     retries = 0;
@@ -633,8 +727,8 @@ static void test_bridge(void)
     hobs.r.ResourceType = 0;
     bridge_case(FLAG, 0, 0, FLAG);
     hobs.r.ResourceType = EFI_RESOURCE_SYSTEM_MEMORY;
+    blocked = 0;
     bridge_case("v2", 0, 0, "v2");
-    bridge_case(FLAG " " ASSIGN, 0, 0, FLAG " " ASSIGN);
     bridge_input(NULL, base + 8192, FLAG, 0, 0, FLAG);
     installer.Type = 0;
     bridge_case(FLAG, 0, 0, FLAG);
@@ -658,9 +752,9 @@ static void test_bridge(void)
     bridge_case(FLAG, 0, 0, NULL);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-    test_bridge();
+    test_bridge(argc == 2 ? argv[1] : NULL);
     test_bounds();
     test_spans();
     test_footer();

@@ -190,7 +190,7 @@ STATIC BOOLEAN SnapshotTail(struct handoff *Handoff, struct lfdt_span Ram, struc
     return FALSE;
 }
 
-STATIC int RecoverInstallerSerial(CONST UNIXNU_ENTRY *Entry, struct handoff *Handoff, VOID *Tree)
+STATIC int RecoverInstallerBootconfig(CONST UNIXNU_ENTRY *Entry, struct handoff *Handoff, VOID *Tree)
 {
     if (!mHandoffSeen || !mHaveAndroid || !Entry || Entry->Type != UniXNUEntryLinux ||
         !Entry->Volume || !bh_str_eq(Entry->Id, BOOT_INSTALLER_ENTRY) ||
@@ -199,18 +199,20 @@ STATIC int RecoverInstallerSerial(CONST UNIXNU_ENTRY *Entry, struct handoff *Han
     INT32 Chosen = lfdt_subnode_offset(Tree, 0, "chosen"), Size = 0;
     CONST CHAR8 *Args = Chosen < 0 ? NULL : FdtGetProp(Tree, Chosen, "piano,abl-bootargs", &Size);
     struct lfdt_span Ram;
-    if (!lfdt_needs_serial(Args, Size) || !lfdt_initrd(Handoff->fdt, &Ram)) return 0;
+    if (!lfdt_cmdline(Args, Size, NULL)) return 0;
+    // An unreadable trailer could contradict otherwise sufficient cmdline evidence.
+    if (!lfdt_initrd(Handoff->fdt, &Ram)) return -1;
 
     UINTN Base = (UINTN)Handoff->fdt;
     struct lfdt_span Fdt = {Base, Base + FdtTotalSize(Handoff->fdt)};
-    if (!PIANO_KERNEL_LOAD || !lfdt_initrd_safe(Ram, PIANO_KERNEL_LOAD, PIANO_INITRD_TOP, 64, Fdt)) return 0;
+    if (!PIANO_KERNEL_LOAD || !lfdt_initrd_safe(Ram, PIANO_KERNEL_LOAD, PIANO_INITRD_TOP, 64, Fdt)) return -1;
     // Linux init/main.c: maximum text, footer and three bytes of alignment slack.
     UINTN Length = MIN(Ram.end - Ram.start, 32766 + 20 + 3);
     UINT8 *Buffer = AllocatePool(Length);
-    if (!Buffer) return 0;
-    int Result = 0;
+    if (!Buffer) return -1;
+    int Result = -1;
     if (SnapshotTail(Handoff, Ram, Fdt, Buffer, Length)) {
-        Result = lfdt_append_serial(Tree, Chosen, Args, Size, Buffer, Length, Ram);
+        Result = lfdt_merge_bootconfig(Tree, Chosen, Args, Size, Buffer, Length, Ram);
     }
     FreePool(Buffer);
     return Result;
@@ -223,7 +225,7 @@ EFI_STATUS PianoTransplantLinuxFdt(CONST UNIXNU_ENTRY *Entry, VOID *Tree)
         MenuCheckpoint("Menu linux FDT missing in handoff\n");
         if (lfdt_copy_bootargs(NULL, Tree) != 0) return EFI_VOLUME_CORRUPTED;
     } else if (linux_fdt_transplant(Handoff->fdt, Tree) != 0 ||
-               RecoverInstallerSerial(Entry, Handoff, Tree) != 0) {
+               RecoverInstallerBootconfig(Entry, Handoff, Tree) != 0) {
         MenuCheckpoint("Menu linux FDT transplant failed\n");
         return EFI_VOLUME_CORRUPTED;
     } else {

@@ -231,8 +231,51 @@ static inline int lfdt_prefix(const char *p, unsigned n, const char *key)
     return 1;
 }
 
+static inline int lfdt_word(char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '-';
+}
+
+/* tablet.py boot_identity permits only these state values. Both slot
+ * spellings must independently identify A. Never supply a missing value. */
+enum { LFDT_ID, LFDT_FLASH, LFDT_VERIFIED, LFDT_DEVICE, LFDT_SLOT, LFDT_SUFFIX };
+static const struct { const char *key, *value; } lfdt_keys[] = {
+    {LFDT_SERIAL, NULL}, {"androidboot.flash.locked", "0"},
+    {"androidboot.verifiedbootstate", "orange"}, {"androidboot.vbmeta.device_state", "unlocked"},
+    {"androidboot.slot", "a"}, {"androidboot.slot_suffix", "a"}
+};
+#define LFDT_KEYS (sizeof(lfdt_keys) / sizeof(*lfdt_keys))
+struct lfdt_words { const char *v[LFDT_KEYS]; unsigned len[LFDT_KEYS]; };
+
+static inline int lfdt_exact(const char *p, unsigned n, const char *word)
+{
+    unsigned i = 0;
+    while (i < n && word[i] && p[i] == word[i]) ++i;
+    return i == n && !word[i];
+}
+
+static inline int lfdt_record(struct lfdt_words *words, const char *key, unsigned k,
+                              const char *v, unsigned n)
+{
+    for (unsigned i = 0; i < LFDT_KEYS; ++i) {
+        if (!lfdt_exact(key, k, lfdt_keys[i].key)) continue;
+        if (words->v[i]) return 0;
+        if (i == LFDT_ID) {
+            if (n < 4 || n > 64) return 0;
+            for (unsigned j = 0; j < n; ++j) if (!lfdt_word(v[j])) return 0;
+        } else {
+            unsigned skip = i >= LFDT_SLOT && n && *v == '_';
+            if (!lfdt_exact(v + skip, n - skip, lfdt_keys[i].value)) return 0;
+        }
+        words->v[i] = v;
+        words->len[i] = n;
+    }
+    return 1;
+}
+
 /* Input is the validated, NUL-inclusive private property from lfdt_copy_bootargs. */
-static inline int lfdt_needs_serial(const char *args, unsigned size)
+static inline int lfdt_cmdline(const char *args, unsigned size, struct lfdt_words *words)
 {
     int flag = 0;
     if (!args || size < 2 || size > LFDT_ABL_ARGS_MAX || args[size - 1]) return 0;
@@ -243,23 +286,21 @@ static inline int lfdt_needs_serial(const char *args, unsigned size)
             if (args[i] < '!' || args[i] > '~') return 0;
             ++i;
         }
-        if (lfdt_prefix(args + start, i - start, LFDT_SERIAL "=")) return 0;
-        if (i - start == sizeof("bootconfig") - 1 && lfdt_prefix(args + start, i - start, "bootconfig")) flag = 1;
+        if (words) {
+            unsigned k = start;
+            while (k < i && args[k] != '=') ++k;
+            unsigned v = k < i ? k + 1 : i, n = i - v;
+            if (n >= 2 && args[v] == '"' && args[i-1] == '"') { ++v; n -= 2; }
+            if (!lfdt_record(words, args + start, k - start, args + v, n)) return 0;
+        }
+        if (lfdt_exact(args + start, i - start, "bootconfig")) flag = 1;
     }
     return flag;
 }
 
-static inline int lfdt_word(char c)
+static inline int lfdt_records(const char *p, unsigned n, struct lfdt_words *words)
 {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-           (c >= '0' && c <= '9') || c == '_' || c == '-';
-}
-
-/* Return a slice only after every record has passed the flat grammar. */
-static inline unsigned lfdt_serial(const char *p, unsigned n, const char **value)
-{
-    const char *end = p + n, *found = NULL;
-    unsigned size = 0;
+    const char *end = p + n;
     while (p < end) {
         const char *e = p;
         while (e < end && *e != '\n') {
@@ -276,7 +317,7 @@ static inline unsigned lfdt_serial(const char *p, unsigned n, const char **value
             ++p;
         }
         if (p == key || p[-1] == '.') return 0;
-        int target = p - key == sizeof(LFDT_SERIAL) - 1 && lfdt_prefix(key, p - key, LFDT_SERIAL);
+        unsigned k = p - key;
         while (p < e && LFDT_SPACE(*p)) ++p;
         if (p == e || *p++ != '=') return 0;
         while (p < e && LFDT_SPACE(*p)) ++p;
@@ -285,19 +326,16 @@ static inline unsigned lfdt_serial(const char *p, unsigned n, const char **value
         const char *v = p;
         while (p < e && *p != '"' && (quoted || (!LFDT_SPACE(*p) && *p != '#'))) {
             if (!quoted && (*p == '{' || *p == '}' || *p == ',' || *p == ';' || *p == '=' || *p == '\'')) return 0;
-            if (target && !lfdt_word(*p)) return 0;
             ++p;
         }
-        if (target && (found || p - v < 4 || p - v > 64)) return 0;
-        if (target) { found = v; size = p - v; }
+        if (!lfdt_record(words, key, k, v, p - v)) return 0;
         if (!quoted && p == v) return 0;
         if (quoted && (p == e || *p++ != '"')) return 0;
         while (p < e && LFDT_SPACE(*p)) ++p;
         if (p < e && *p != '#') return 0;
         p = next;
     }
-    if (found) *value = found;
-    return size;
+    return n != 0;
 }
 
 static inline lfdt_u32 lfdt_le32(const unsigned char *p)
@@ -308,7 +346,7 @@ static inline lfdt_u32 lfdt_le32(const unsigned char *p)
 /* Linux v6.6 init/main.c and include/linux/bootconfig.h. Snapshot ends
  * exactly at initrd-end. Never search earlier bytes for another footer. */
 static inline unsigned lfdt_bootconfig(const unsigned char *buf, unsigned len,
-                                       struct lfdt_span ram, const char **value)
+                                       struct lfdt_span ram, struct lfdt_words *words)
 {
     if (!buf || len < 20 || ram.start >= ram.end || len > ram.end - ram.start ||
         !lfdt_prefix((const char *)buf + len - 12, 12, "#BOOTCONFIG\n")) return 0;
@@ -319,22 +357,31 @@ static inline unsigned lfdt_bootconfig(const unsigned char *buf, unsigned len,
     for (unsigned i = 0; i < n; ++i) sum += text[i];
     if (sum != lfdt_le32(footer + 4)) return 0;
     for (unsigned i = 0; i < 4 && n && !text[n - 1]; ++i) --n;
-    return lfdt_serial((const char *)text, n, value);
+    return lfdt_records((const char *)text, n, words);
 }
 
-static inline int lfdt_append_serial(void *dst, lfdt_i32 chosen, const char *args, unsigned size,
-                                     const unsigned char *buf, unsigned len, struct lfdt_span ram)
+static inline int lfdt_merge_bootconfig(void *dst, lfdt_i32 chosen, const char *args, unsigned size,
+                                        const unsigned char *buf, unsigned len, struct lfdt_span ram)
 {
-    static const char prefix[] = " " LFDT_SERIAL "=";
+    struct lfdt_words cmd = {0}, cfg = {0};
     char line[LFDT_ABL_ARGS_MAX];
-    const char *value = NULL;
-    if (!lfdt_needs_serial(args, size)) return 0;
-    unsigned n = lfdt_bootconfig(buf, len, ram, &value);
-    if (!n || sizeof(prefix) - 1 + n > sizeof(line) - size) return 0;
+    if (!lfdt_cmdline(args, size, &cmd) || !lfdt_bootconfig(buf, len, ram, &cfg)) return -1;
     unsigned pos = 0;
     for (; pos < size - 1; ++pos) line[pos] = args[pos];
-    for (unsigned i = 0; prefix[i]; ++i) line[pos++] = prefix[i];
-    for (unsigned i = 0; i < n; ++i) line[pos++] = value[i];
+    for (unsigned i = 0; i < LFDT_KEYS; ++i) {
+        if (i != LFDT_ID && cfg.v[i] && cmd.v[i]) return -1;
+        if (!cfg.v[i] || cmd.v[i]) continue;
+        if (i != LFDT_ID && !cmd.v[LFDT_FLASH] && !cmd.v[LFDT_VERIFIED] &&
+            !cfg.v[LFDT_FLASH] && !cfg.v[LFDT_VERIFIED]) return -1;
+        unsigned k = 0;
+        while (lfdt_keys[i].key[k]) ++k;
+        if (k + 2 + cfg.len[i] >= sizeof(line) - pos) return -1;
+        line[pos++] = ' ';
+        for (unsigned j = 0; j < k; ++j) line[pos++] = lfdt_keys[i].key[j];
+        line[pos++] = '=';
+        for (unsigned j = 0; j < cfg.len[i]; ++j) line[pos++] = cfg.v[i][j];
+    }
+    if (pos == size - 1) return 0;
     line[pos++] = 0;
     return lfdt_setprop(dst, chosen, "piano,abl-bootargs", line, pos);
 }

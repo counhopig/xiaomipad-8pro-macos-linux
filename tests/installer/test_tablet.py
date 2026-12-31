@@ -162,6 +162,25 @@ class Tablet(unittest.TestCase):
                               ('android-macos', {'android': 1024}), ('android-linux-macos', {'linux': 1})]:
             self.assertRaises(ValueError, tablet.new_table, factory(), layout, sizes)
 
+    def test_efi_bootconfig_handoff(self):
+        source = REPO / 'firmware/boot-manager/tests/test_fdt_bootargs.c'
+        exe, fixture = self.root / 'bridge', self.root / 'args'
+        cc = shlex.split(os.environ.get('CC', 'cc'))
+        lib = subprocess.check_output([*cc, '-print-file-name=libfdt.so.1'], text=True).strip()
+        subprocess.run([*cc, '-std=c11', '-O1', '-fsanitize=address,undefined',
+                        '-fno-sanitize-recover=all', source, lib, '-o', exe], check=True)
+        subprocess.run([exe, fixture], check=True)
+        args = fixture.read_text()
+        self.assertEqual(tablet.boot_identity(args), SERIAL)
+        self.assertEqual(tablet.stock_device.slot_for(args, ['a']), 'a')
+        for active in ([], ['b'], ['a', 'b']):
+            self.assertRaises(ValueError, tablet.stock_device.slot_for, args, active)
+        for old, new in (('hwid.project=9', ''), ('locked=0', 'locked=1'), ('orange', 'green'),
+                         ('unlocked', 'locked'), ('_a', '_b'), ('_a', '_a androidboot.slot=b'),
+                         ('orange', 'orange androidboot.verifiedbootstate=orange'),
+                         ('androidboot.flash.locked=0 androidboot.verifiedbootstate=orange', '')):
+            self.assertRaises(ValueError, tablet.boot_identity, args.replace(old, new))
+
     def test_wrong_board_lock_serial_and_slot(self):
         good = 'hwid.project=9 androidboot.serialno=DEMO0001 androidboot.slot_suffix=_a androidboot.flash.locked=0'
         self.assertEqual(tablet.boot_identity(good), SERIAL)
