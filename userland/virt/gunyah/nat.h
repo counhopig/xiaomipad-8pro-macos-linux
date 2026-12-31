@@ -39,16 +39,19 @@ uint16_t get16(const uint8_t *p);
 void put16(uint8_t *p, uint16_t value);
 uint16_t checksum(const uint8_t *p, size_t n, uint32_t sum);
 
-enum { TCP_SLOTS = 64 };
+enum { TCP_SLOTS = 64, TCP_QUEUE = 16384, TCP_MSS = NAT_MTU - 40 };
 struct flow {
     int fd;
     enum { CONNECTING, SYN_RCVD, ESTABLISHED } state;
     uint8_t tuple[8];
     uint64_t start;
     uint32_t snd_una, snd_nxt, rcv_nxt;
-    uint16_t mss, window;
+    uint16_t mss, peer_win, queued;
+    uint8_t tx[TCP_QUEUE]; // Guest bytes awaiting host send
+    uint8_t flight[TCP_MSS]; // One outstanding segment, starting at snd_una
 };
 void tcp_out(struct flow *flows, const uint8_t *frame, size_t len, uint64_t now, int guest);
+int tcp_interest(const struct flow *f);
 void tcp_event(struct flow *f, int events, uint64_t now, int guest);
 // Caller owns the connected Unix datagram endpoint.
 int nat_loop(int guest, int (*stop)(void));

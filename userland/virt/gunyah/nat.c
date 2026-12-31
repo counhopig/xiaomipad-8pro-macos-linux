@@ -5,6 +5,7 @@
 #include "nat.h"
 #include <errno.h>
 #include <poll.h>
+#include <stdlib.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -26,7 +27,8 @@ static void input(int guest, struct mapping *map, struct flow *flows, uint64_t n
 int nat_loop(int guest, int (*stop)(void))
 {
     struct mapping map[UDP_SLOTS];
-    struct flow flows[TCP_SLOTS] = {0};
+    struct flow *flows = calloc(TCP_SLOTS, sizeof *flows);
+    if (!flows) return -1;
     for (int i = 0; i < TCP_SLOTS; i++) flows[i].fd = -1;
     struct pollfd p[1 + UDP_SLOTS + TCP_SLOTS] = {{.fd = guest, .events = POLLIN}};
     for (int i = 0; i < UDP_SLOTS; i++) map[i].fd = -1;
@@ -39,8 +41,9 @@ int nat_loop(int guest, int (*stop)(void))
         for (int i = 0; i < UDP_SLOTS; i++)
             p[i + 1] = (struct pollfd){.fd = map[i].fd, .events = POLLIN};
         for (int i = 0; i < TCP_SLOTS; i++) {
-            int fd = flows[i].state == CONNECTING ? flows[i].fd : -1;
-            p[1 + UDP_SLOTS + i] = (struct pollfd){.fd = fd, .events = POLLOUT};
+            // Keep established fds visible for POLLERR even at zero credit.
+            int fd = flows[i].state == SYN_RCVD ? -1 : flows[i].fd;
+            p[1 + UDP_SLOTS + i] = (struct pollfd){.fd = fd, .events = tcp_interest(&flows[i])};
         }
         // Recheck child lifetime within 100 ms even on a silent link.
         if (poll(p, 1 + UDP_SLOTS + TCP_SLOTS, 100) < 0) {
@@ -73,5 +76,6 @@ int nat_loop(int guest, int (*stop)(void))
         if (map[i].fd >= 0) close(map[i].fd);
     for (int i = 0; i < TCP_SLOTS; i++)
         if (flows[i].fd >= 0) close(flows[i].fd);
+    free(flows);
     return status;
 }
