@@ -230,6 +230,21 @@ inline void portFeed(Port &p, const uint8_t *bytes, size_t n)
   });
 }
 
+// Parking can leave retained bytes above the normal raw limit until the TTY drains.
+inline bool rawSnapshotFits(const Port &p, const RxStatus &rs)
+{
+  if (!rs.words || p.rawHave >= p.rawCap) return false;
+  size_t bytes = size_t(rs.words) * 4;
+  if (rs.last && rs.lastBytes < 4) bytes -= 4 - rs.lastBytes;  // unpackWord caps 5..7 at four.
+  return bytes <= p.rawCap - p.rawHave;
+}
+
+inline bool portFastYield(const Port &p, uint32_t rxStatus, bool progressed, bool txWork,
+                          bool controlPending, bool kicked)
+{
+  return progressed || txWork || controlPending || kicked || rawSnapshotFits(p, decodeRxStatus(rxStatus));
+}
+
 // Pops what the RX FIFO holds. Returns the bytes taken.
 inline size_t portPoll(Port &p)
 {
@@ -238,8 +253,7 @@ inline size_t portPoll(Port &p)
   if (!rs.words) return 0;
   // A raw owner must make room before popping any FIFO word. The GENI's hardware RFR
   // watermark holds the controller while the owner's downstream byte FIFO is full.
-  const size_t bytes = size_t(rs.words) * 4 - (rs.last ? 4 - rs.lastBytes : 0);
-  if (p.raw && (p.rawHave > p.rawCap || bytes > p.rawCap - p.rawHave)) {
+  if (p.raw && !rawSnapshotFits(p, rs)) {
     ++p.backpressurePolls;
     return 0;
   }

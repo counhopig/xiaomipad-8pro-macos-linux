@@ -205,6 +205,16 @@ paths = ["drivers/soc/bluetooth/"]
 run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/h4_decoder_replay.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "bluetooth-rx-backpressure"
+paths = ["drivers/soc/bluetooth/", "drivers/common/geni/", "boards/piano/board.toml"]
+run = '''
+python3 drivers/soc/wifi/board-header.py boards/piano/board.toml "$OUT/PianoWifiBoard.h"
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/rx_backpressure.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "bluetooth-uart-irq"
 paths = ["drivers/soc/bluetooth/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/uart_irq.cpp -o $OUT/t && $OUT/t"
