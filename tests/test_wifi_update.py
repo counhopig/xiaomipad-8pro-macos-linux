@@ -421,6 +421,16 @@ class NextLayout(unittest.TestCase):
     last = base + blocks + 8
     eoc = 0xfffffff
 
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.parser = Path(tmp.name) / 'layout'
+        ufs = ROOT / 'drivers/soc/ufs'
+        subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                        '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-I', ufs,
+                        ufs / 'tests/root_publication.cpp', '-o', cls.parser], check=True)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -488,19 +498,38 @@ class NextLayout(unittest.TestCase):
             for lba, offset, data in patches:
                 put(lba, data, offset)
 
-    def check(self, error=None, size=12288, records=None, standalone=False):
-        base = 0 if standalone else self.base
-        pins = [base+30, base+31] if records is None else records
-        raw = self.verify(self.image, size, pins, standalone=standalone)
+    def check(self, error=None, size=12288, records=(46, 47), *, b2_only=False,
+              uuid='000102030405060708090a0b0c0d0e0f', start=566):
+        cpp = subprocess.check_output([self.parser, '--layout', self.image, str(size)], text=True).strip()
+        raw = self.verify(self.image, size, records)
+        result = json.loads(raw)
+        # B2 additionally checks record pins, unused sectors and recovery credit.
+        expected = f'{uuid} {start} {size // 4096}'
         if error:
-            self.assertEqual(json.loads(raw), dict(verified=False, error=error))
+            self.assertEqual(result, dict(verified=False, error=error))
+            self.assertEqual(cpp, expected if b2_only else 'reject', error)
         else:
-            free = (self.blocks-544-9)*4096
-            expected = dict(verified=True, esp_lba=base, esp_blocks=self.blocks, cluster_bytes=4096,
-                            esp_partition_uuid=None if standalone else self.uid.hex(),
-                            container_lba=base+550, container_bytes=size, record_lbas=pins,
-                            free_bytes=free, headroom_bytes=free + 4096 - (480 << 20))
-            self.assertEqual(raw, json.dumps(expected, sort_keys=True, separators=(',', ':')))
+            self.assertTrue(result['verified'])
+            self.assertEqual(raw, json.dumps(result, sort_keys=True, separators=(',', ':')))
+            self.assertEqual(result['record_lbas'], [46, 47])
+            self.assertEqual(result['container_bytes'], size)
+            self.assertEqual(cpp, expected)
+            self.assertEqual(cpp, f"{result['esp_partition_uuid']} {result['container_lba']} "
+                                  f"{result['container_bytes'] // 4096}")
+        return result
+
+    def check_input(self, error, size=12288, standalone=False):
+        # Invalid API inputs and incomplete images have no shared range contract.
+        raw = self.verify(self.image, size, [46, 47], standalone=standalone)
+        self.assertEqual(json.loads(raw), dict(verified=False, error=error))
+
+    def test_relocated(self):
+        # Distinguish partition UUID from disk UUID and move NEXT to cluster 12.
+        self.table[16:32] = bytes(reversed(self.uid))
+        struct.pack_into('<H', self.folder, 250, 12)
+        struct.pack_into('<7I', self.fat, 32, 0, 0, 0, 0, 13, 14, self.eoc)
+        self.build()
+        self.check(uuid='0f0e0d0c0b0a09080706050403020100', start=570)
 
     def test_snapshot(self):
         def digest():
@@ -508,37 +537,45 @@ class NextLayout(unittest.TestCase):
                 return hashlib.file_digest(f, 'sha256').digest()
         self.build()
         before = digest()
-        self.check()
+        result = self.check()
+        free = (self.blocks-544-9)*4096
+        expected = dict(verified=True, esp_lba=16, esp_blocks=262144, cluster_bytes=4096,
+                        esp_partition_uuid=self.uid.hex(), container_lba=566, container_bytes=12288,
+                        record_lbas=[46, 47], free_bytes=free, headroom_bytes=free + 4096 - (480 << 20))
+        self.assertEqual(result, expected)
         self.check('Size', 8192)
         self.assertEqual(before, digest())
         self.assertEqual(API['PROVIDER'], {'write_provider': 'unsupported'})
         self.build(standalone=True)
-        self.check(standalone=True)
+        expected.update(esp_lba=0, esp_partition_uuid=None, container_lba=550, record_lbas=[30, 31])
+        self.assertEqual(self.verify(self.image, 12288, [30, 31], standalone=True),
+                         json.dumps(expected, sort_keys=True, separators=(',', ':')))
         self.check('Primary')
 
     def test_pins(self):
         self.build()
         self.check('Size', 8192)
         for size in (True, 0, -4096, 241 << 20, 12288.0):
-            self.check('Size', size)
-        self.check('Alignment', 12289)
+            self.check_input('Size', size)
+        self.check_input('Alignment', 12289)
         for pins in ([46, 46], [46], [False, 47], [46.0, 47]):
-            self.check('Records', records=pins)
+            self.check('Records', records=pins, b2_only=True)
         for offset in (-1, 0, 1, 2, 6, 7, 8, 32, 288, 544, 550, self.blocks):
-            self.check('RecordOverlap', records=[self.base+offset, 47])
-        self.check('Image', standalone=0)
+            self.check('RecordOverlap', records=[self.base+offset, 47], b2_only=True)
+        self.check_input('Image', standalone=0)
         self.bpb[48] = 10
         self.build()
         for offset in (10, 16):
-            self.check('RecordOverlap', records=[self.base+offset, 47])
-        self.build(patches=[(47, 4095, b'x')])
-        self.check('RecordUsed')
+            self.check('RecordOverlap', records=[self.base+offset, 47], b2_only=True)
+        for lba, offset in ((46, 0), (47, 4095)):
+            self.build(patches=[(lba, offset, b'x')])
+            self.check('RecordUsed', b2_only=True)
         self.assertIn('"Image"', self.verify(self.image.parent, 4096, [1, 2]))
         self.image.write_bytes(b'x')
-        self.check('Alignment')
+        self.check_input('Alignment')
         self.image.write_bytes(b'')
-        self.check('Bounds')
-        self.check('ReadError', standalone=True)
+        self.check_input('Bounds')
+        self.check_input('ReadError', standalone=True)
 
     def test_gpt(self):
         for here, code in ((1, 'Primary'), (self.last, 'Backup')):
@@ -588,11 +625,24 @@ class NextLayout(unittest.TestCase):
         first_used = end + 2*(cap//4096) - 1
         self.fat[first_used*4:] = b'\xff' * (len(self.fat)-first_used*4)
         self.build()
-        result = json.loads(self.verify(self.image, cap, [46, 47]))
+        result = self.check(size=cap)
         self.assertEqual(result['headroom_bytes'], 0)
         struct.pack_into('<I', self.fat, (first_used-1)*4, self.eoc)
         self.build()
-        self.check('Budget', cap)
+        self.check('Budget', cap, b2_only=True)
+
+    def test_recovery_presence(self):
+        # Space for future growth proves neither file exists.
+        original = self.folder
+        for primary, prev in ((False, True), (True, False), (False, False)):
+            self.folder = (original[:64] + original[64:96]*primary + original[96:128]
+                           + original[128:192]*prev + original[192:])
+            self.build()
+            self.assertGreater(self.check()['headroom_bytes'], 0)
+        self.folder = original + self.entry(b'bootpr~1bin', 11, 1, 'BOOT.PREV.BIN')
+        struct.pack_into('<I', self.fat, 44, self.eoc)
+        self.build()
+        self.check('Alias')
 
     def test_recovery_boundary(self):
         # One cluster short without PREV, exactly enough with a unique PREV.
@@ -601,10 +651,10 @@ class NextLayout(unittest.TestCase):
         original = self.folder
         self.folder = original[:128] + self.entry(b'OTHER   BIN', 7, 1) + original[192:]
         self.build()
-        self.check('Budget')
+        self.check('Budget', b2_only=True)
         self.folder = original
         self.build()
-        result = json.loads(self.verify(self.image, 12288, [46, 47]))
+        result = self.check()
         self.assertEqual(result['free_bytes'], (480 << 20)-4096)
         self.assertEqual(result['headroom_bytes'], 0)
         for start, attr in ((0, 32), (11, 16)):
@@ -618,7 +668,7 @@ class NextLayout(unittest.TestCase):
                 with self.subTest(attr=attr, pos=pos):
                     self.folder = original[:pos] + duplicate + original[pos:]
                     self.build()
-                    self.check('Alias')
+                    self.check('Alias', b2_only=True)
 
     def test_recovery_cap(self):
         cap = 240 << 20
@@ -627,7 +677,7 @@ class NextLayout(unittest.TestCase):
         for c in range(11, 11+count):
             struct.pack_into('<I', self.fat, 4*c, c+1 if c < 10+count else self.eoc)
         self.build()
-        result = json.loads(self.verify(self.image, 12288, [46, 47]))
+        result = self.check()
         self.assertEqual(result['headroom_bytes'], result['free_bytes'] - cap)
 
     def test_non_power_of_two_clusters(self):
@@ -643,7 +693,7 @@ class NextLayout(unittest.TestCase):
             self.check('Bpb')
         self.blocks -= 1
         self.build(standalone=True, patches=[(0, 32, struct.pack('<I', self.blocks))])
-        self.check('Bpb', standalone=True)
+        self.check_input('Bpb', standalone=True)
         self.blocks += 1
         for offset in (12, 13, 14, 16, 21, 34, 37, 44, 510):
             self.build(patches=[(self.base, offset, b'\0')])
@@ -652,7 +702,7 @@ class NextLayout(unittest.TestCase):
         self.check('Mirrors')
         self.fat[44:] = b'\xff' * (len(self.fat)-44)
         self.build()
-        self.check('Budget')
+        self.check('Budget', b2_only=True)
 
     def test_chains(self):
         original = self.fat[:]
@@ -698,11 +748,11 @@ class NextLayout(unittest.TestCase):
         self.check('Name')
         self.folder = original[:64] + original[96:128] + self.entry(b'BOOT    BIN', 7, 1, 'BOOT.PREV.BIN') + original[192:]
         self.build()
-        self.check('Alias')
+        self.check('Alias', b2_only=True)
         self.folder = original + self.entry(b'BOOTPR~2BIN', 11, 1, 'BOOT.PREV.BIN')
         struct.pack_into('<I', self.fat, 44, self.eoc)
         self.build()
-        self.check('Alias')
+        self.check('Alias', b2_only=True)
         self.folder = original
         self.efi[11] = 32
         self.build()
@@ -718,7 +768,7 @@ class NextLayout(unittest.TestCase):
             entry[11] = attr
             self.folder = original[:64] + entry + original[96:]
             self.build()
-            self.check('Name' if attr == 8 else 'Alias')
+            self.check('Name' if attr == 8 else 'Alias', b2_only=attr != 16)
         for alias, pos in ((b'BOOT    BIN', 64), (b'UNIXNU  EFI', 96)):
             self.folder = original[:pos] + original[pos+32:192] + self.entry(alias, 8, 12288, 'BOOT.NEXT.BIN')
             self.build()
@@ -733,17 +783,17 @@ class NextLayout(unittest.TestCase):
                 if name == 'BOOT.NEXT.BIN':
                     self.check('Size' if attr == 32 else 'Name')
                 else:
-                    self.check('Name' if attr == 8 else 'Alias')
+                    self.check('Name' if attr == 8 else 'Alias', b2_only=attr == 32)
             self.folder = original + self.entry(b'OTHER~1 BIN', 11, 1, name)
             struct.pack_into('<I', self.fat, 44, self.eoc)
             self.build()
-            self.check('Alias')
+            self.check('Alias', b2_only=name != 'BOOT.NEXT.BIN')
 
     def test_lfn_sequence(self):
         self.folder += self.entry(b'OTHER~1 BIN', 11, 1, 'Other filename.bin')
         struct.pack_into('<I', self.fat, 44, self.eoc)
         self.build()
-        self.assertTrue(json.loads(self.verify(self.image, 12288, [46, 47]))['verified'])
+        self.check()
         self.folder[288] = 2
         self.build()
         self.check('Name')
@@ -902,9 +952,12 @@ class Plan(unittest.TestCase):
 
     def test_layout(self):
         self.run_plan('layout', record_lbas=[46, 46])
-        for size in (12289, 12287):
+        for size in (8192, 12287, 12289, 16384):
             self.sign(size)
-            self.run_plan('size')
+            checks = self.run_plan('size')['checks']
+            for name in ('manifest', 'payload', 'layout'):
+                self.assertEqual(checks[name]['status'], 'pass')
+            self.assertEqual(checks['size']['reason'], 'unresolved payload/container framing')
         self.sign()
         self.disk.build(standalone=True)
         self.run_plan('full_disk', record_lbas=[30, 31], standalone=True)

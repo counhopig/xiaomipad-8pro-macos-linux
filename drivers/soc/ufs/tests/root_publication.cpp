@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <map>
 #include <strings.h>
 #include <vector>
@@ -27,10 +28,17 @@ void rootStage (const char *stage) { gRootDiagnostic.stage = stage; }
 struct Read { uint8_t lun; uint64_t lba; uint32_t blocks; };
 std::map<uint64_t, std::vector<uint8_t>> gBlocks;
 std::vector<Read> gReads;
+FILE *gImage;
 uint64_t gFailLba = UINT64_MAX;
 
 IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
 {
+  if (gImage) {
+    assert (!lun);
+    if (fseeko (gImage, lba * 4096, SEEK_SET) || fread (dst, 4096, blocks, gImage) != blocks)
+      return kIOReturnIOError;
+    return kIOReturnSuccess;
+  }
   gReads.push_back ({lun, lba, blocks});
   if (lba <= gFailLba && gFailLba < lba + blocks) return kIOReturnIOError;
   for (uint32_t i = 0; i < blocks; ++i) {
@@ -355,6 +363,25 @@ void testGptEntryGeometry ()
 
 int main (int argc, char **argv)
 {
+  // The Python suite supplies a sparse full disk and the expected container bytes.
+  if (argc == 4 && !strcmp (argv[1], "--layout")) {
+    gImage = fopen (argv[2], "rb");
+    if (!gImage || fseeko (gImage, 0, SEEK_END)) return 1;
+    auto bytes = ftello (gImage);
+    if (bytes <= 0 || bytes % 4096) return 1;
+    static EspNext::Scratch scratch;
+    EspNext::Range range;
+    auto error = EspNext::validate (scratch, bytes/4096-1, strtoul (argv[3], nullptr, 10), range);
+    fclose (gImage);
+    if (error == EspNext::ReadError) return 1;
+    if (error != EspNext::Ok) {
+      puts ("reject");
+    } else {
+      for (auto byte : range.uuid) printf ("%02x", unsigned (byte));
+      printf (" %llu %llu\n", (unsigned long long) range.startLba, (unsigned long long) range.blockCount);
+    }
+    return 0;
+  }
   if (argc == 2 && !strcmp (argv[1], "--esp-next")) return testEspNext ();
   assert (rootCrc32 (reinterpret_cast<const uint8_t *> ("123456789"), 9) == 0xcbf43926U);
   assert (crc32 (reinterpret_cast<const uint8_t *> ("123456789"), 9) == 0xcbf43926U);

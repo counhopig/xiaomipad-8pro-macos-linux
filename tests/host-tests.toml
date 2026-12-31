@@ -3026,5 +3026,6 @@ c++ -std=c++17 "${flags[@]}" -I"$OUT" -I"$power" -Idrivers/common/include tests/
 
 [[test]]
 name = "piano-wifi-update"
-paths = ["tools/piano-wifi-update", "userland/esp-update/", "tests/test_wifi_update.py"]
+paths = ["tools/piano-wifi-update", "userland/esp-update/", "tests/test_wifi_update.py",
+         "drivers/soc/ufs/EspNextLayout.h", "drivers/soc/ufs/RootLayout.h", "drivers/soc/ufs/tests/root_publication.cpp"]
 run = "python3 tests/test_wifi_update.py"

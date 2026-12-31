@@ -109,8 +109,10 @@ def diagnose(*, before, after, manifest, manifest_sig, release_key, payload,
           m and r)
     check('generation', lambda: require(r['generation'] < m['generation'], 'stale candidate'),
           m and r)
-    # Until framing is specified, leave any trailing space unresolved.
-    check('size', lambda: require(m['length'] == disk['container_bytes'], 'container length'),
+    # A1 hashes exactly the signed payload through EOF. B2 validates the FAT
+    # extent, not boot contents. No padding, trailing digest or truncation rule
+    # exists. Equal lengths alone cannot establish a structurally valid boot image.
+    check('size', lambda: require(m['length'] == disk['container_bytes'], 'unresolved payload/container framing'),
           m and disk)
     for name, capture in (('before', before), ('after', after)):
         check(name, lambda: status(capture), m and r and type(capture) is dict
