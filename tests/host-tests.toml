@@ -2693,6 +2693,14 @@ paths = ["userland/virt/"]
 run = "python3 -B userland/virt/tests/nat_host.py"
 
 [[test]]
+name = "gunyah-fs-walk"
+paths = ["userland/virt/gunyah/fs_walk.h", "userland/virt/tests/fs_walk_host.c"]
+run = """
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/virt/tests/fs_walk_host.c -o "$OUT/walk"
+cd "$OUT" && ./walk
+"""
+
+[[test]]
 name = "gunyah-memory"
 paths = ["userland/virt/", "drivers/soc/virt/"]
 needs = ["RUSTC"]
