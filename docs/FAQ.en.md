@@ -116,6 +116,8 @@ VideoToolbox has an 8K HEVC observation and a client-controlled low-latency rate
 
 This port does not support Docker Desktop. [Row-hj reported in #44](https://github.com/counhopig/xiaomipad-8pro-macos-linux/issues/44) that on 2.0.0 (`7dcc47c9e391`) with macOS 27.3, Docker Desktop 4.103.0 exited during its compatibility check when querying `kern.hv_support` returned `unknown oid`. [Stock Gunyah runs at EL2 and XNU at EL1](ARCHITECTURE.en.md). Returning 0 would not provide hardware acceleration.
 
+You can also build the [Gunyah Alpine guest](GUNYAH.en.md) with `--docker` for guest administrators to run Docker inside Linux. This path remains unverified on the tablet.
+
 For light workloads, the reporter ran `hello-world` with Colima 0.10.3 and QEMU 11.2.0 using TCG software emulation. Startup can take several minutes and containers run slowly. With the Docker CLI installed, try these settings for a new VM.
 
 ```sh

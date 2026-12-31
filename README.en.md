@@ -12,7 +12,7 @@
 [![QQ Group](https://img.shields.io/badge/QQ%20Group-1138820925-12B7F5)](#community)
 [![license](https://img.shields.io/badge/license-PolyForm_NC_AND_MITNC_1.1-blue)](LICENSE)
 
-[中文](README.md) · [Quickstart](docs/HOW-TO-START.en.md) · [Install and recover](docs/INSTALL.en.md) · [Runbook](docs/INSTALL-RUNBOOK.en.md) · [Release notes](CHANGELOG.en.md)
+[中文](README.md) · [Quickstart](docs/HOW-TO-START.en.md) · [Install and recover](docs/INSTALL.en.md) · [Runbook](docs/INSTALL-RUNBOOK.en.md) · [Linux VM and Docker](docs/GUNYAH.en.md) · [Release notes](CHANGELOG.en.md)
 
 </div>
 

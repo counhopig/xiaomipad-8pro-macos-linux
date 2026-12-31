@@ -116,6 +116,8 @@ VideoToolbox 有 8K HEVC 实测和客户端低延迟码率控制路径，8 位�
 
 当前移植不支持 Docker Desktop。[Row-hj 在 #44 中报告](https://github.com/counhopig/xiaomipad-8pro-macos-linux/issues/44)，在 2.0.0（`7dcc47c9e391`）和 macOS 27.3 上，Docker Desktop 4.103.0 查询 `kern.hv_support` 时遇到 `unknown oid`，后端在兼容性检查阶段退出。[原厂 Gunyah 运行在 EL2，XNU 运行在 EL1](ARCHITECTURE.md)。即使让查询返回 0，也无法提供硬件虚拟化加速。
 
+也可以在 [Gunyah Alpine 虚拟机](GUNYAH.md)内运行 Docker。构建镜像时加 `--docker`，由客体管理员操作。此路径尚未在平板上验证。
+
 如果只需运行轻量容器，报告者用 Colima 0.10.3 和 QEMU 11.2.0 的 TCG 软件模拟跑通了 `hello-world`。启动可能需要几分钟，运行也很慢。已安装 Docker CLI 的用户可用以下配置新建虚拟机。
 
 ```sh

@@ -1,0 +1,44 @@
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+# Alpine Linux and Docker on Gunyah
+
+[中文](GUNYAH.md)
+
+These steps target main and remain unverified on the tablet. On piano running macOS, supply separate `gh-nat` and `gh-linux` executables. The latter needs the `com.apple.security.hypervisor` entitlement to launch a guest through `Sm8750Gunyah`.
+
+## Build offline on Linux
+
+Use a disposable arm64 Linux builder with trusted inputs. Run the commands as root from the repository’s top directory. Install Python 3.11+, GNU tar, LLVM 21.1.8, kernel build tools, cpio and e2fsprogs. Unpack `yzddmr6/linux-sm8750` at `e87020348141086978e542fcd9661fbf4359e82a` (7.4.0-rc2) into `linux-sm8750/`.
+
+Supply static arm64 BusyBox with `switch_root`, one single-line Ed25519 public key, an Alpine 3.22 aarch64 minirootfs and a matching signed APK snapshot (tar.gz with indexes, packages and dependencies under `main/aarch64/` and `community/aarch64/`). Set the two digest variables below to the trusted SHA-256 values for the respective archives. Omit `--docker` for plain Alpine.
+
+~~~sh
+guest=userland/virt/guest
+python3 "$guest/kernel-oci.py" --src linux-sm8750 --out kernel
+(cd kernel && sha256sum -c SHA256SUMS)
+bash "$guest/alpine-vm.sh" --minirootfs alpine.tar.gz --sha256 "$ALPINE_SHA256" \
+  --apk-cache apk.tar.gz --apk-sha256 "$APK_SHA256" --busybox busybox \
+  --ssh-pubkey dev.pub --out vm --docker
+(cd vm && sha256sum -c SHA256SUMS)
+~~~
+
+Use fresh output directories. Outside the source tree, `kernel-oci.py` checks the cleaned source digest, merges `oci-7.4.fragment` into tinyconfig and validates the built-in configuration and arm64 Image. `alpine-vm.sh` installs packages with offline apk, checks Docker package pins when enabled and records versions in `vm/versions`.
+
+## Launch on macOS
+
+Copy `kernel/arch/arm64/boot/Image`, `vm/initramfs-switchroot.gz` and `vm/alpine.ext4` to the directory containing both executables on macOS. Launch from that directory. Disk writes persist, so use the file with one guest at a time.
+
+~~~sh
+./gh-nat --forward 2222:22 -- ./gh-linux Image initramfs-switchroot.gz \
+  --cpus 2 --mem-mb 2048 --console --disk-rw alpine.ext4
+~~~
+
+- `--cpus` accepts 1, 2 or 4 (default 1). `--mem-mb` accepts even values from 512 through 2048 MiB (default 512).
+- `gh-linux` sets the device tree properties `/chosen/rng-seed` (32 random bytes) and `/chosen/piano,utc-seconds` (host Unix time) automatically. Early userspace sets the clock from a valid timestamp, mounts `/dev/vda` as writable ext4 and uses `switch_root` to hand PID 1 to Alpine’s `/sbin/init`. Read-only `--disk` cannot boot this image.
+
+Unprivileged `gh-nat` provides user-mode IPv4 DHCP, UDP, DNS and TCP NAT and supplies `--net-fd` automatically. There is no `--net` flag. Each `--forward host_port:guest_port` listens for TCP on `127.0.0.1` only. Omit the address. Use up to 16 rules with ports 1–65535 and distinct host ports. There is no raw host bridge or virtio-fs folder sharing.
+
+In another macOS terminal run `ssh -p 2222 dev@127.0.0.1`. Compare the Ed25519 fingerprint with the guest console before accepting the host key. SSH allows only `dev` with public-key authentication. Passwords and root SSH login are disabled.
+
+With `--docker`, OpenRC starts rootful Docker with `overlay2` on ext4, unified cgroup2 (`cgroupfs`) and `iptables-nft`. The daemon listens only on the guest’s `/var/run/docker.sock`. The builder grants no Docker access to `dev`. If you already have guest administrator access, run `piano-docker-check` to verify the configuration.
+
+To serve HTTP on the Mac’s loopback interface, add a second `--forward 8080:8080` before `--`. For a trusted arm64 image serving port 80, run `docker run -p 10.0.2.15:8080:80 IMAGE` as a guest administrator. This publishes on the guest’s DHCP address. Connect from macOS at `127.0.0.1:8080`.
