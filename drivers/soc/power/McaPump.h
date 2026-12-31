@@ -698,6 +698,27 @@ class McaPump {
         return lo == 5000u && hi >= 19000u && hi <= 21000u && ma > 5000u;
     }
 
+    // The initial 5 V / 3 A RDO also occurs on 5 V-only sources. Use only
+    // the list published with this contract, never staged or unmapped rows.
+    static uint32_t initialFixed9Ma(const Sm8750ChargeContract &c, uint64_t now) {
+        if (c.rdo != 0x1304b12cu || !c.generation || c.stage != Sm8750ContractIdle ||
+            !sm8750_contract_fresh(&c, now) ||
+            (c.pdo_origin != SM8750_CONTRACT_PDO_UCSI && c.pdo_origin != SM8750_CONTRACT_PDO_FIRMWARE)) return 0;
+        Sm8750ContractDecoded d{};
+        if (!sm8750_contract_decode(c.source_pdo, c.pdos, c.rdo, &d) ||
+            d.protocol != SM8750_CONTRACT_FIXED || d.mv != 5000u ||
+            c.object != d.object || c.protocol != d.protocol || c.mv != d.mv ||
+            c.ma != d.ma || c.source_ma != d.source_ma) return 0;
+        for (unsigned i = 1; i < c.pdos; ++i) {
+            const uint32_t p = c.source_pdo[i];
+            // Publication only decodes the selected 5 V PDO. Apply the same fixed current limits here.
+            const uint32_t ma = (p & 1023u) * 10u;
+            if (!(p >> 30) && ((p >> 10) & 1023u) * 50u == 9000u && ma >= 100u && ma <= 5000u)
+                return ma;
+        }
+        return 0;
+    }
+
     static bool bestApdo(const Sm8750ChargeContract &c, const uint32_t (*unmapped)[3],
                          uint32_t &minMv, uint32_t &maxMv, uint32_t &ma,
                          bool allowPrivateUnmapped = true) {
@@ -1311,9 +1332,15 @@ public:
             m->uv >= 4000000u && m->uv < 6000000u) {
             uint32_t mippsLo = 0, mippsHi = 0, mippsMa = 0;
             const bool hasApdo = bestApdo(c, unmapped, mippsLo, mippsHi, mippsMa, true);
-            if (hasApdo && startDetach_.suppressed(now, mippsLo, mippsHi, mippsMa)) {
+            // A fixed fingerprint is for probe backoff only. Equal endpoints
+            // distinguish it from an APDO and never populate the pump offer.
+            if (!hasApdo) {
+                mippsMa = initialFixed9Ma(c, now);
+                if (mippsMa) mippsLo = mippsHi = 9000u;
+            }
+            if (mippsMa && startDetach_.suppressed(now, mippsLo, mippsHi, mippsMa)) {
                 startDetachSuppressed_ = true;
-            } else if (hasApdo || (c.rdo && c.rdo != 0x1304b12cu)) {
+            } else if (mippsMa || (c.rdo && c.rdo != 0x1304b12cu)) {
                 uint8_t challenge[16] = {};
                 uint32_t keyChoice = 0;
                 read_random(challenge, sizeof(challenge));

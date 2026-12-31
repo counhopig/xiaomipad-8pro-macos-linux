@@ -72,7 +72,7 @@ struct Session {
     unsigned reads = 0, service = 1;
     bool failedRead = false, pauseReads = false;
 
-    Session() {
+    explicit Session(bool initialTick = true) {
         memset(Bus::reg, 0, sizeof(Bus::reg));
         Bus::maps = Bus::closes = Bus::disables = Bus::failMap = 0;
         Bus::failOcp = false;
@@ -105,7 +105,7 @@ struct Session {
         pump.setBoardGeneration(1);
         pump.syncBuckFromControl(icl, fcc);
         drain();
-        tick();
+        if (initialTick) tick();
     }
     bool in(const char *state) const { return strcmp(pump.stateName(), state) == 0; }
     void drain() {
@@ -134,13 +134,13 @@ struct Session {
         }
         assert(false);
     }
-    void tick(unsigned ms = 250) {
+    uint32_t rows[7][3] = {{5000, 11000, 5000}};
+    void tick(unsigned ms = 250, bool refresh = true) {
         now += ms;
-        if (!source.notify_pending) {
+        if (refresh && !source.notify_pending) {
             ++source.seq;
             source.updated_ms = now;
         }
-        const uint32_t rows[7][3] = {{5000, 11000, 5000}};
         pump.observeLink(now, service, source, &sample);
         pump.measure(now, service, source, sample.ua ? &sample : nullptr, now);
         pump.step(now, service, source, &sample, packs, rows, now, 100, false, true, false, true, true,
@@ -1145,6 +1145,179 @@ static void ucsiTraceAndMippsGoneReasons() {
     assert(m3.error == PIANO_MIPPS_E_GONE && m3.gone_reason == PIANO_MIPPS_GONE_VBUS_LOW);
     assert(m3.gone_vbus_uv == 3200000u && m3.last_cmd == 1u);
     assert(strcmp(piano_mipps_gone_name(m3.gone_reason), "vbus-low") == 0);
+}
+
+struct InitialPd : Session {
+    PianoMippsKeys keys{};
+    InitialPd() : Session(false) {
+        keys.count = 1;
+        pump.setMippsKeys(keys);
+        rows[0][0] = rows[0][1] = rows[0][2] = 0;
+        sample = {5000000, 491000, 500, 500, PIANO_CHG_T_PD, 0, 1, 0, 2, 1, 0, 0, 37, 0, 5200};
+        source.initialized = 1;
+        source.enabled = 0xd8050000;
+        source.stage_flags = 11u << 16;
+        source.stage_connected = source.stage_sink = source.stage_pd = 1;
+        source.stage_rdo = 0x1304b12cu;
+        source.stage_pdos = 2;
+        source.stage_pdo[0] = (100u << 10) | 300u;
+        source.stage_pdo[1] = (180u << 10) | 300u;
+        sm8750_contract_publish(&source, now);
+        assert(source.valid && source.object == 1 && source.mv == 5000);
+        pauseReads = true;
+    }
+    unsigned field(const char *name) {
+        unsigned result = ~0u;
+        pump.report([&](const char *k, unsigned v) { if (!strcmp(k, name)) result = v; },
+                    [](const char *, const char *) {});
+        return result;
+    }
+    enum Reply { Success, Refuse, Timeout, Gone };
+    void probe(Reply mode) {
+        tick();
+        assert(pump.mippsBusy() && !pump.ownsVolt() && !field("MiPpsVerified"));
+        unsigned cmd = 0, starts = 0, stops = 0;
+        uint8_t msg[20]{};
+        for (int i = 0; i < 500 && pump.mippsBusy(); ++i) {
+            now += 20;
+            uint32_t prop, val;
+            bool write;
+            uint8_t blob[16]{}, size = 0;
+            if (!pump.nextMcaOp(now, prop, val, write, blob, size)) continue;
+            if (write && prop == PIANO_MIPPS_PROP_VERIFY_PROCESS) {
+                if (val) ++starts;
+                else ++stops;
+            }
+            if (write && prop >= PIANO_MIPPS_PROP_VDM_BASE && prop < PIANO_MIPPS_PROP_VDM_BASE + 8)
+                cmd = prop - PIANO_MIPPS_PROP_VDM_BASE + 1;
+            if (write && prop == PIANO_MIPPS_PROP_AUTH && size == 16)
+                for (unsigned j = 0; j < 16; ++j) msg[j] = blob[j ^ 3];
+            uint8_t reply[16]{};
+            if (!write) {
+                if (prop == PIANO_MIPPS_PROP_VERSION) val = 1;
+                if (prop == PIANO_MIPPS_PROP_VBUS) val = mode == Gone ? 0 : 5000000;
+                if (prop == PIANO_MIPPS_PROP_UVDM_STATE) val = mode == Timeout ? 0 : cmd;
+                if (prop == PIANO_MIPPS_PROP_ADAPTER_ID) val = 0x1234;
+                if (prop == PIANO_MIPPS_PROP_AUTH) {
+                    uint8_t digest[32];
+                    msg[18] = 0x12;
+                    msg[19] = 0x34;
+                    piano_mipps_hmac_sha256(keys.k[0].key, sizeof(keys.k[0].key), msg, sizeof(msg), digest);
+                    for (unsigned j = 0; j < 16; ++j) reply[j] = digest[j ^ 3];
+                }
+            }
+            const bool ok = mode != Refuse || write || prop != PIANO_MIPPS_PROP_VERSION;
+            pump.onMcaOpDone(prop, val, write, ok, now, reply, !write && prop == PIANO_MIPPS_PROP_AUTH ? 16 : 4, false);
+        }
+        assert(!pump.mippsBusy() && starts == 1 && stops == 1);
+        if (mode == Timeout) assert(strstr(pump.traceText(), "err=command not answered"));
+        if (mode == Refuse) assert(strstr(pump.traceText(), "err=firmware transport failed"));
+        assert(field("MiPpsVerified") == (mode == Success));
+        assert(pump.takePdoRefresh() == (mode == Success) && !pump.takePdoRefresh());
+        assert(!requests && !Bus::on());
+    }
+    void reconnect(unsigned delay) {
+        source.connected = source.sink = 0;
+        tick();
+        drain();
+        assert(!field("MiPpsVerified") && !pump.mippsBusy());
+        now += delay;
+        sm8750_contract_publish(&source, now);
+    }
+};
+
+static void initialFixedMiPps() {
+    auto ucsi9V = [](unsigned ma, bool probe) {
+        InitialPd s;
+        s.source.features = 16;
+        s.source.stage_pdo[1] = (180u << 10) | (ma / 10u);
+        sm8750_contract_publish(&s.source, s.now);
+        assert(s.source.valid && s.source.object == 1 && s.source.pdo_origin == SM8750_CONTRACT_PDO_UCSI);
+        s.tick();
+        assert(s.pump.mippsBusy() == probe && !s.field("MiPpsVerified") && !s.requests);
+    };
+    ucsi9V(10, false);
+    ucsi9V(90, false);
+    ucsi9V(100, true);
+    ucsi9V(5000, true);
+    ucsi9V(5010, false);
+    ucsi9V(10230, false);
+
+    auto excluded = [](auto change) {
+        InitialPd s;
+        change(s.source);
+        s.tick();
+        assert(!s.pump.mippsBusy() && !s.field("MiPpsVerified") && !s.requests);
+    };
+    excluded([](auto &c) { c.pdos = 1; }); // stale 9 V slot beyond count
+    excluded([](auto &c) { c.pdos = 8; });
+    excluded([](auto &c) { c.source_pdo[1] = c.source_pdo[0]; });
+    excluded([](auto &c) { c.source_pdo[1] = 180u << 10; });
+    excluded([](auto &c) { c.source_pdo[1] |= 1u << 30; });
+    excluded([](auto &c) { c.source_pdo[0] = 100u << 10; });
+    excluded([](auto &c) { c.source_pdo[0] = c.source_pdo[1]; c.mv = 9000; });
+    excluded([](auto &c) { c.object = 2; });
+    excluded([](auto &c) { c.generation = 0; });
+    excluded([](auto &c) { ++c.generation; c.valid = 0; c.unmapped = 1; });
+    excluded([](auto &c) { c.pdo_origin = SM8750_CONTRACT_PDO_NONE; });
+    excluded([](auto &c) { c.stage = Sm8750ContractVerify; });
+    excluded([](auto &c) { c.notify_pending = 1; });
+    excluded([](auto &c) { c.connector_event = 1; });
+    excluded([](auto &c) { c.pd = 0; });
+    {
+        InitialPd s;
+        s.pump.init(false);
+        s.pump.setMippsKeys(s.keys);
+        s.tick();
+        assert(!s.pump.mippsBusy() && !strstr(s.pump.traceText(), "mipps-start"));
+    }
+    {
+        InitialPd s;
+        s.source.features = 16;
+        sm8750_contract_publish(&s.source, s.now);
+        s.now += SM8750_CONTRACT_FRESH_MS + 1;
+        s.tick(0, false);
+        assert(!s.pump.mippsBusy());
+        s.probe(InitialPd::Success);
+        s.source.features = 0;
+        s.source.stage_pdos = 3;
+        s.source.stage_pdo[2] = (12u << 28) | (110u << 17) | (36u << 8) | 82u;
+        sm8750_contract_publish(&s.source, s.now);
+        s.sample.type = PIANO_CHG_T_PPS;
+        s.pauseReads = false;
+        s.reach("cc");
+        assert(s.requests && Bus::on() && s.field("MiPpsVerified"));
+    }
+    for (auto mode : {InitialPd::Refuse, InitialPd::Timeout}) {
+        InitialPd s;
+        s.probe(mode);
+        McaPolicy policy{};
+        UsbcPanState pan{};
+        pan.subscribed = 1;
+        McaDecision decision{};
+        for (unsigned i = 0; i < 12; ++i) {
+            s.tick(1000);
+            assert(!s.pump.mippsBusy() && !s.pump.mayStart() && !s.pump.ownsVolt());
+            decision = policy.evaluate(s.source, pan, s.sample, s.packs, s.now, 500, 0, false,
+                                       nullptr, false, false, false, HvKind::None, false);
+        }
+        assert(decision.safe && decision.askHvKind == HvKind::FixedPd && decision.fixed9Object == 2);
+        s.reconnect(500);
+        s.probe(mode);
+    }
+    {
+        InitialPd s;
+        s.probe(InitialPd::Gone);
+        s.reconnect(500);
+        s.probe(InitialPd::Gone);
+        s.reconnect(500);
+        s.tick();
+        assert(s.field("StartDetachSuppressed") == 1 && !s.pump.mippsBusy() && !s.pump.mayStart());
+        s.reconnect(6000);
+        s.probe(InitialPd::Success);
+        s.reconnect(500);
+        s.probe(InitialPd::Refuse);
+    }
 }
 
 static void mippsGoneBackoffAndBootArg() {
@@ -2345,6 +2518,7 @@ int main() {
     beforeStart();
     xiaomi45wAndDetachBackoff();
     ucsiTraceAndMippsGoneReasons();
+    initialFixedMiPps();
     mippsGoneBackoffAndBootArg();
     mippsSettleAndTrace();
     mippsZeroReportedId(true);
