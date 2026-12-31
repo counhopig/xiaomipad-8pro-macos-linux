@@ -953,15 +953,17 @@ static void telemetry(uint64_t clock) {
 
 #endif
 #if PIANO_POWER_ALLOW_OPLUS_BATTMGR || PIANO_POWER_USE_BQ27Z561
-/* Hold the system awake while the AP supervises a charge: asleep, nothing
- * ends it at full or follows the temperature regions. A CPU assertion makes
- * IOPMrootDomain cancel any sleep transition (checkSystemCanSleep:
- * kPMCPUAssertion), lid sleep included, and stay in dark wake instead. A
- * computer port, a full or held battery do not need it. */
+/* Legacy charging excludes computer ports. MCA can supervise even a 500 mA
+ * port. CPU alone vetoes suspend after IOPMrootDomain can already enter
+ * DarkWake (0xf -> 0x9) on idle, stranding the panel off. Clamp system idle
+ * too, leaving display sleep and demand/lid requests intact. Drop both
+ * together once detach cleanup or charge supervision completes. */
 static void keepAwake(bool want) {
     IOPMrootDomain *root = IOService::getPMRootDomain();
     if (!root || want == (awake != 0)) return;
-    if (want) awake = root->createPMAssertion(kIOPMDriverAssertionCPUBit, kIOPMDriverAssertionLevelOn,
+    if (want) awake = root->createPMAssertion(kIOPMDriverAssertionCPUBit |
+                                              kIOPMDriverAssertionPreventSystemIdleSleepBit,
+                                              kIOPMDriverAssertionLevelOn,
                                               runtime.service, "org.piano.driver.PianoPower.charging");
     else { root->releasePMAssertion(awake); awake = 0; }
 }
@@ -1357,12 +1359,11 @@ static bool pollDirectGauges(uint64_t now) {
         // Preserve an OTG indication before considering any 5 V handback.
         inspectGuardLocked(pendingGuard, runtime.count);
         runtime.pumpBusy = mcaPump.switching() || mcaPump.ownsVolt();
-        const bool pendingSleep = runtime.sleepHandover;
-        runtime.supervised = control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady() ||
-                             control.isSleepHandover() || pendingSleep;
+        const bool supervised = needsSupervisionLocked();
+        runtime.supervised = supervised;
         if (!runtime.supervised) IOLockWakeup(runtime.lock, &runtime.supervised, false);
         IOLockUnlock(runtime.lock);
-        keepAwake(control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady() || pendingSleep);
+        keepAwake(supervised);
         publishPumpDiag();
     }
     if (!valid) {

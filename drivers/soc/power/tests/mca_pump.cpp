@@ -2319,6 +2319,8 @@ static void testCtrl2Glitches() {
 
 int main() {
     testCtrl2Glitches();
+    worker::assertionLifetime();
+    worker::offlineBoardWriteTimeout();
     worker::shutdownSession();
     worker::bypassFailures();
     worker::sleepCachedLimits();

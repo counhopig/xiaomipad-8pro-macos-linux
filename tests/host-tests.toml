@@ -832,6 +832,13 @@ cpdir="$power/PianoCharging/PianoPower"
 for unit in ChargePumpSession PianoMca ChargeMipps; do
     cc -std=c11 "${flags[@]}" -I"$cpdir" -I"$cpdir/../include" -c "$cpdir/$unit.c" -o "$OUT/$unit.o"
 done
+# Compile the driver's assertion code against the worker's fake root domain.
+{
+    sed -n '/^static void keepAwake(bool want) {$/,/^}$/p' "$power/PianoPower.cpp"
+    echo 'static void workerExit() {'
+    sed -n '/if (runtime.lifecycle.exitRequested()) {/,/finishWorkerExit()/ { /keepAwake(/p; }' "$power/PianoPower.cpp"
+    echo '}'
+} > "$OUT/KeepAwake.inc"
 c++ -std=c++20 "${flags[@]}" "$power/tests/mca_pump.cpp" \
     "$OUT/buck.o" "$OUT/ChargePumpSession.o" "$OUT/PianoMca.o" "$OUT/ChargeMipps.o" -o "$OUT/pump"
 "$OUT/pump"

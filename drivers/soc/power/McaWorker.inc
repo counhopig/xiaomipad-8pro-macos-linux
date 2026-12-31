@@ -185,6 +185,12 @@ static void shutdownVoltageLocked(uint64_t issued, uint32_t uv) {
     IOLockWakeup(runtime.lock, &runtime.supervised, false);
 }
 
+static bool needsSupervisionLocked() {
+    return control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady() ||
+           (control.recovering() && !control.syncingFloor()) ||
+           control.isSleepHandover() || runtime.sleepHandover;
+}
+
 // True reserves the battery owner for a write, its own readback or a
 // recovery check. No other MCA transaction can consume its reply.
 static bool serviceControl(uint64_t now, bool ready) {
@@ -207,6 +213,8 @@ static bool serviceControl(uint64_t now, bool ready) {
         uint8_t pData[16] = {}; uint8_t pLen = 0;
         bool unknown = false;
         if (control.takePumpOpDone(pProp, pVal, pWr, pOk, pAt, pData, &pLen, &unknown)) {
+            // Consuming a write clears pumpUnresolved(), even on an offline timeout.
+            controlChanged |= pWr;
             const bool wasOwning = mcaPump.ownsVolt();
             const bool wasBoardDone = mcaPump.boardConfigured();
             if (pOk && pWr) {
@@ -402,6 +410,7 @@ static bool serviceControl(uint64_t now, bool ready) {
     }
     if (stale && decision.safe)
         reportPolicy({!online ? "offline" : !running ? "stop" : !cool ? "connector" : lostSink ? "detach" : "health"});
+    const bool wasAwake = awake != 0;
     if ((mcaPump.enabled() || mcaPump.boardCfgEnabled()) && online && !control.busy()) {
         mcaPump.setBoardGeneration(session.pd);
         uint32_t opProp = 0, opVal = 0; bool opWrite = false;
@@ -467,7 +476,9 @@ static bool serviceControl(uint64_t now, bool ready) {
         control.send(busInput,now,sendControl);
         controlChanged = true;
     }
-    if (controlChanged) {
+    // A rejected offer or cancelled pump op can acquire the assertion
+    // without changing control state. Reconcile that new hold as well.
+    if (controlChanged || (!wasAwake && awake)) {
         discardFailedBypass(); // Expiry or synchronous submission failure in this pass.
         controlChanged = false;
         bool sleepOkLog = false;
@@ -481,9 +492,7 @@ static bool serviceControl(uint64_t now, bool ready) {
             sp = control.sleepPlan();
             sleepOkLog = control.sleepHandedOver();
         }
-        const bool supervised = control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady() ||
-                                (control.recovering() && !control.syncingFloor()) ||
-                                control.isSleepHandover() || runtime.sleepHandover;
+        const bool supervised = needsSupervisionLocked();
         runtime.supervised = supervised;
         if (!runtime.supervised) IOLockWakeup(runtime.lock,&runtime.supervised,false);
         IOLockUnlock(runtime.lock);

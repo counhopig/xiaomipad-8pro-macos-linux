@@ -38,14 +38,37 @@ static McaControl control;
 static McaPump mcaPump;
 static McaProtection lastHealth;
 static McaReadings lastMcaReadings;
-static bool hasLastMcaReadings, hasLastHealth, awake, controlChanged, cpBootOn;
+static bool hasLastMcaReadings, hasLastHealth, controlChanged, cpBootOn;
 static uint32_t lastMcaReadingsEvent, reviewedEvent, seenControls, floorEvent, reviewedGeneration, reviewedDrops;
 static uint64_t raiseUntil, floorUntil, directGaugeRefresh, reviewedAt, lastHealthAt, lastMcaReadingsAt, nowMs;
 
 static bool active() { return true; }
 static bool reviewing() { return true; }
 static uint64_t uptimeMs() { return nowMs; }
-static void keepAwake(bool value) { awake = value; }
+static constexpr unsigned kIOPMDriverAssertionCPUBit = 1, kIOPMDriverAssertionPreventSystemIdleSleepBit = 2;
+static constexpr unsigned kIOPMDriverAssertionLevelOn = 255;
+static uint64_t awake;
+static struct IOPMrootDomain {
+    uint64_t id = 0, serial = 100;
+    unsigned attempts = 0, releases = 0, mask = 0;
+    bool fail = false;
+    uint64_t createPMAssertion(unsigned bits, unsigned level, Runtime::Service *owner, const char *name) {
+        assert(bits == 0x03);
+        assert(!locked && !id && level == kIOPMDriverAssertionLevelOn);
+        assert(owner == runtime.service && !strcmp(name, "org.piano.driver.PianoPower.charging"));
+        ++attempts;
+        if (fail) return 0;
+        mask = bits;
+        return id = ++serial;
+    }
+    void releasePMAssertion(uint64_t held) {
+        assert(!locked && held && held == id);
+        ++releases;
+        id = mask = 0;
+    }
+} domain;
+struct IOService { static IOPMrootDomain *getPMRootDomain() { return &domain; } };
+#include "KeepAwake.inc"
 static void clearLastMcaReadings() { hasLastMcaReadings = false; }
 static void reportPolicy(McaDecision d) { decision = d; if (!d.safe) policy.invalidate(); }
 static void inspectGuardLocked(McaInput::GuardRead, unsigned) {}
@@ -109,6 +132,8 @@ static void exchange(unsigned prop, unsigned value, bool reject = false, bool re
 }
 
 static void reset() {
+    keepAwake(false);
+    controlChanged = false;
     runtime = {};
     session = {};
     seenControls = 0;
@@ -131,6 +156,70 @@ static void reset() {
         lastHealth.pack[i].voltageMv = 4031;
         lastHealth.pack[i].tempDeciC = 300;
     }
+}
+
+static void assertionLifetime() {
+    reset();
+    Runtime::Service service;
+    runtime.service = &service;
+    keepAwake(true);
+    const auto held = awake;
+    keepAwake(true);
+    assert(held && awake == held && domain.attempts == 1 && domain.mask == 3);
+    workerExit();
+    keepAwake(false);
+    assert(!awake && !domain.mask && domain.releases == 1);
+
+    decision = {"step", 500, 500, true};
+    domain.fail = true;
+    assert(!serviceControl(nowMs, true) && !awake && !control.busy() && !pbat_le32(packet));
+    assert(domain.attempts == 2 && !domain.mask && domain.releases == 1);
+    domain.fail = false;
+
+    // No control change when a requested FCC cannot be raised at the 100 mA floor.
+    decision = {"fcc", 500, 0, true};
+    decision.fcc = 1000;
+    assert(!serviceControl(nowMs, true) && !control.dirty());
+    assert(domain.attempts == 3 && !awake && !domain.mask && domain.releases == 2);
+
+    lastMcaReadings.type = PIANO_CHG_T_SDP;
+    for (auto &pack : lastHealth.pack) pack.currentMa = -200;
+    decision = {"step", 500, 500, true};
+    exchange(kPropIcl, 500);
+    const auto sdp = awake;
+    assert(sdp && domain.mask == 3 && control.dirty());
+    session.contract.connected = session.contract.sink = 0;
+    exchange(kPropIcl, 500, false, true);
+    exchange(kPropIcl, 100);
+    assert(awake == sdp);
+    exchange(kPropIcl, 100, false, true);
+    assert(!serviceControl(nowMs, true) && !runtime.supervised && !awake && !domain.mask);
+    runtime.service = nullptr;
+
+    reset();
+    assert(control.startPumpOp(kPropIcl, 100, true));
+    submit(kPropIcl, 100);
+    assert(control.pumpUnresolved() && !control.dirty() && awake && domain.mask == 3);
+    respond(100);
+    assert(!serviceControl(nowMs, true) && !control.pumpUnresolved() && !awake);
+}
+
+static void offlineBoardWriteTimeout() {
+    reset();
+    mcaPump.init(false, true); // Board setup without pump gauge publication.
+    submit(kPropCpState, 1);
+    assert(runtime.ticket.possible && runtime.supervised && awake && domain.mask == 3);
+    const auto releases = domain.releases;
+    memset(packet, 0, sizeof packet); // Link lost without an ACK.
+    runtime.up = false;
+    nowMs += 3100;
+    assert(serviceControl(nowMs, false) && control.pumpUnresolved());
+    assert(runtime.supervised && awake && domain.mask == 3);
+    // The next pass consumes the timed-out write, even while offline.
+    assert(!serviceControl(nowMs, false) && !control.pumpUnresolved());
+    assert(!runtime.supervised && !awake && !domain.mask);
+    for (unsigned i = 0; i < 1000; ++i) assert(!serviceControl(++nowMs, false));
+    assert(!runtime.supervised && !awake && !domain.mask && domain.releases == releases + 1);
 }
 
 static void enterSleep() {
@@ -410,6 +499,8 @@ static void repeatSleepRecovery(bool hv) {
         exchange(kPropChgEnable, 0);
         assert(control.isBypassOwned());
     }
+    const auto held = awake;
+    assert(held && domain.mask == 3);
     const auto start = nowMs;
     enterSleep();
     submit(hv ? kPropPdFixed : kPropChgEnable, hv ? 5000 : 1);
@@ -424,6 +515,7 @@ static void repeatSleepRecovery(bool hv) {
     assert(nowMs == start + 2601 && !control.isHvOwned() && !control.isBypassOwned());
     assert(control.due(nowMs) && !control.writing() && control.expected() == 500);
     assert(runtime.supervised && control.dirty() && control.sleepFaulted());
+    assert(awake == held);
     rollbackIcl(500);
     checkRetiredSleep();
     assert(!runtime.sleepHandover && !control.sleepFaulted() && !control.sleepHandedOver());
@@ -521,6 +613,7 @@ static void sleepRaiseTimeout() {
     c.source_pdo[0] = ((5000u / 50u) << 10) | (3000u / 10u);
     decision = {"step", 3000, 500, true};
     submit(kPropIcl, 500);
+    const auto held = awake;
     enterSleep();
     assert(serviceControl(nowMs, true) && control.isSleepHandover());
     respond(500);
@@ -530,11 +623,12 @@ static void sleepRaiseTimeout() {
     memset(packet, 0, sizeof packet); // no ACK
     nowMs += 3000;
     exchange(kPropIcl, 500, false, true);
+    assert(held && held == awake && domain.mask == 3);
     assert(runtime.supervised && control.dirty() && control.sleepFaulted());
     exchange(kPropIcl, 100);
     exchange(kPropIcl, 100, false, true);
     exchange(kPropFcc, 500);
-    assert(!serviceControl(nowMs, true) && !runtime.supervised && !control.dirty());
+    assert(!serviceControl(nowMs, true) && !awake && !runtime.supervised && !control.dirty());
 }
 
 static void sleepSourceChanges() {
@@ -586,6 +680,7 @@ static void sleepSourceChanges() {
         exchange(kPropFcc, 2000);
         submit(kPropIcl, 2000);
         assert(!floorEvent && runtime.ticket.event == runtime.sleepEvent);
+        assert(awake && domain.mask == 3);
         if (changed) ++runtime.events;
         respond(2000);
         if (changed) {
@@ -595,7 +690,7 @@ static void sleepSourceChanges() {
             exchange(kPropIcl, 100, false, true);
             exchange(kPropFcc, 500);
         } else assert(control.sleepHandedOver());
-        assert(!serviceControl(nowMs, true) && !runtime.supervised && !control.dirty());
+        assert(!serviceControl(nowMs, true) && !awake && !runtime.supervised && !control.dirty());
     }
 }
 
