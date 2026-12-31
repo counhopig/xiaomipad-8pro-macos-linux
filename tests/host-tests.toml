@@ -2671,6 +2671,11 @@ paths = ["drivers/soc/virt/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/virt drivers/soc/virt/tests/abi_host.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "gunyah-nat"
+paths = ["userland/virt/"]
+run = "python3 -B userland/virt/tests/nat_host.py"
+
+[[test]]
 name = "gunyah-linux"
 paths = ["userland/virt/", "drivers/soc/virt/"]
 needs = ["RUSTC"]
