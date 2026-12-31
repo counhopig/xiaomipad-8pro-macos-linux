@@ -223,7 +223,8 @@ static int serve(uint8_t *mem, int flags)
 {
     struct region shared = {mem, GUEST_RAM, ram_bytes};
     console.shared = block.shared = net.shared = &shared;
-    pthread_t reader, receiver;
+    pthread_t reader, receiver, watcher;
+    int watching = 0;
     int listening = 0;
     int started = 0, ok = 0;
     int connected = hvc && !SYS(pipe(kick));
@@ -235,11 +236,17 @@ static int serve(uint8_t *mem, int flags)
             started = hvc;
             if (net_fd >= 0)
                 listening = !check("pthread_create net", pthread_create(&receiver, NULL, net_receive, NULL));
-            if (net_fd < 0 || listening) ok = run_cpus();
+            if (raw_console)
+                watching = !check("pthread_create WINCH", pthread_create(&watcher, NULL, watch_size, NULL));
+            if ((!raw_console || watching) && (net_fd < 0 || listening)) ok = run_cpus();
         }
         else report("console fcntl", errno);
     }
     if (!ok) finish(0);
+    if (watching) {
+        pthread_kill(watcher, SIGWINCH);
+        if (check("pthread_join WINCH", pthread_join(watcher, NULL))) ok = 0;
+    }
     if (listening && check("pthread_join net", pthread_join(receiver, NULL))) ok = 0;
     if (started && check("pthread_join reader", pthread_join(reader, NULL))) ok = 0;
     if (connected) {
@@ -305,8 +312,10 @@ static int boot(int image, int archive)
         sigaddset(&signals, SIGTSTP);
         sigaddset(&signals, SIGTTIN);
         sigaddset(&signals, SIGTTOU);
+        sigaddset(&signals, SIGWINCH); // Block before spawning, then exclude from Stop.
     }
     if (check("pthread_sigmask signals", pthread_sigmask(SIG_BLOCK, &signals, NULL))) return 1;
+    if (raw_console) sigdelset(&signals, SIGWINCH);
     if (ram_bytes > SIZE_MAX - unit) return report("RAM length", EOVERFLOW);
     size_t span = (size_t)ram_bytes + unit;
     void *hole = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -334,7 +343,10 @@ static int boot(int image, int archive)
             struct termios saved;
             int restore = 0;
             int ready = !raw_console || enter_raw(&saved, &restore);
-            if (ready && raw_console) read_console_size();
+            if (ready && raw_console) {
+                read_console_size();
+                resized = false;
+            }
             if (ready && !SYS(fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK)))
                 ok = serve(mem, in);
             else finish(0);

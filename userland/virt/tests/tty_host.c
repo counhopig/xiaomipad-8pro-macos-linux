@@ -2,6 +2,7 @@
 // Run each case in a fresh session with a real controlling terminal.
 #include <assert.h>
 #include <stdlib.h>
+#include <signal.h>
 #include <pthread.h>
 #include <poll.h>
 #include <unistd.h>
@@ -21,9 +22,12 @@ static ssize_t input_read(int, void *, size_t);
 #define pthread_create spawn
 #define poll test_poll
 #define read input_read
+static int wait_signal(const sigset_t *, int *);
+#define sigwait wait_signal
 #define main launch
 #include "../gunyah/linux.c"
 #undef main
+#undef sigwait
 #undef poll
 #undef read
 #undef pthread_create
@@ -33,11 +37,24 @@ static const char *test;
 #define CASE(s) (!strcmp(test, s))
 static int master, opened, stops, sets, injected;
 static struct termios original;
+static atomic_int winches, rings;
+
+static int wait_signal(const sigset_t *set, int *sig)
+{
+    int rc = sigwait(set, sig);
+    if (!rc && *sig == SIGWINCH) ++winches;
+    return rc;
+}
+
+static void window(unsigned, unsigned);
 
 static int test_poll(struct pollfd *fds, nfds_t n, int timeout)
 {
     if (CASE("full") && n == 2 && fds[0].fd == STDOUT_FILENO && !injected) {
         injected = 1;
+        window(196, 56);
+        for (int i = 0; i < 500 && !winches; ++i) usleep(1000);
+        assert(winches && !finished);
         assert(!kill(getpid(), SIGTERM));
     }
     return poll(fds, n, timeout);
@@ -56,6 +73,10 @@ static int set_attrs(int fd, int when, const struct termios *attrs)
 
 static int spawn(pthread_t *thread, const pthread_attr_t *attr, void *(*fn)(void *), void *arg)
 {
+    if (fn == watch_size && CASE("watcher")) {
+        injected = 1;
+        return EAGAIN;
+    }
     if (fn == receive && CASE("reader")) {
         assert(fcntl(0, F_GETFL) & O_NONBLOCK);
         injected = 1;
@@ -88,7 +109,12 @@ static void unchanged(void)
 int gh_open(uint32_t *c) { *c = ++opened; return 0; }
 int gh_stop(uint32_t c) { assert(c == 1); ++stops; return 0; }
 int gh_close(uint32_t c) { assert(c == 1); return 0; }
-int gh_ring(uint32_t c, uint32_t label) { (void)c; (void)label; abort(); }
+int gh_ring(uint32_t c, uint32_t label)
+{
+    assert(CASE("off") && c == 1 && label == GUEST_BELL);
+    ++rings;
+    return 0;
+}
 int gh_create(uint32_t c, uint64_t size, uint64_t addr)
 {
     assert(c == 1);
@@ -114,6 +140,30 @@ static void window(unsigned cols, unsigned rows)
     assert(!ioctl(0, TIOCSWINSZ, &ws));
 }
 
+static void store_mmio(uint32_t at, uint32_t value)
+{
+    struct Sm8750GunyahEvent e = {kSm8750GunyahEventWrite, GUEST_VIRTIO + at, 4, value};
+    assert(access_console(&e));
+}
+
+static void negotiate(unsigned size)
+{
+    store_mmio(0x20, size);
+    store_mmio(0x24, 1);
+    store_mmio(0x20, VIRTIO_REQUIRED >> 32);
+    store_mmio(0x70, 3 | VIRTIO_FEATURES_OK);
+    assert(mmio(0x70, 4) == (3 | VIRTIO_FEATURES_OK));
+}
+
+static void await_size(unsigned cols, unsigned rows)
+{
+    for (int i = 0; i < 500 && !finished; ++i) {
+        if (mmio(0x100, 4) == (rows << 16 | cols)) return;
+        usleep(1000);
+    }
+    abort();
+}
+
 static void check_size(void)
 {
     assert(mmio(0x10, 4) == 1 && mmio(0xfc, 4) == 1);
@@ -134,16 +184,45 @@ static void check_size(void)
     for (unsigned i = 0; i < sizeof invalid / sizeof *invalid; ++i)
         assert(!access_console(&invalid[i]));
     assert(!mmio(0x70, 4));
-    read_console_size();
+    unsigned ready = 3 | VIRTIO_FEATURES_OK | VIRTIO_DRIVER_OK;
+    negotiate(1);
     window(0, 25);
-    read_console_size();
     window(80, 0);
-    read_console_size();
-    assert(mmio(0xfc, 4) == 1 && mmio(0x100, 4) == (43u << 16 | 132));
     window(300, 50);
-    read_console_size();
-    assert(mmio(0xfc, 4) == 2);
-    assert(mmio(0x100, 2) == 300 && mmio(0x102, 2) == 50);
+    await_size(300, 50);
+    assert(mmio(0xfc, 4) == 2 && !rings && !mmio(0x60, 4));
+    store_mmio(0x70, ready);
+    assert(mmio(0x60, 4) == VIRTIO_INT_CONFIG && rings == 1);
+    store_mmio(0x64, VIRTIO_INT_CONFIG);
+    pthread_mutex_lock(&lock);
+    virtio_raise(&console, VIRTIO_INT_USED);
+    pthread_mutex_unlock(&lock);
+    for (unsigned i = 1; i <= 128; ++i) window(300 + i, 50 + i);
+    await_size(428, 178);
+    assert(mmio(0xfc, 4) > 2 && rings == 3);
+    assert(mmio(0x60, 4) == (VIRTIO_INT_USED | VIRTIO_INT_CONFIG));
+    store_mmio(0x64, VIRTIO_INT_CONFIG);
+    assert(mmio(0x60, 4) == VIRTIO_INT_USED);
+    window(155, 32);
+    await_size(155, 32);
+    store_mmio(0x64, VIRTIO_INT_USED);
+    assert(mmio(0x60, 4) == VIRTIO_INT_CONFIG && rings == 4);
+    store_mmio(0x70, 0);
+    assert(!mmio(0x60, 4) && !mmio(0x70, 4));
+    await_size(155, 32);
+    negotiate(0);
+    store_mmio(0x70, ready);
+    window(81, 24);
+    await_size(81, 24);
+    assert(!mmio(0x60, 4) && rings == 4);
+    store_mmio(0x70, 0);
+    negotiate(1);
+    store_mmio(0x70, ready);
+    assert(!mmio(0x60, 4));
+    window(82, 25);
+    await_size(82, 25);
+    assert(mmio(0x60, 4) == VIRTIO_INT_CONFIG && rings == 5);
+    window(83, 26); // Exit with a possible resize still in flight.
 }
 
 int gh_run(uint32_t c, uint32_t cpu, struct Sm8750GunyahEvent *e)
@@ -153,7 +232,11 @@ int gh_run(uint32_t c, uint32_t cpu, struct Sm8750GunyahEvent *e)
     if (CASE("default") || CASE("nonblock"))
         assert(!mmio(0x10, 4) && !mmio(0xfc, 4) && !mmio(0x100, 4));
     if (CASE("off")) check_size();
-    if (CASE("default")) unchanged();
+    if (CASE("default")) {
+        window(100, 30);
+        assert(!mmio(0xfc, 4) && !mmio(0x100, 4) && !winches);
+        unchanged();
+    }
     else {
         struct termios active;
         assert(!tcgetattr(0, &active));
@@ -178,12 +261,23 @@ int gh_run(uint32_t c, uint32_t cpu, struct Sm8750GunyahEvent *e)
             if (CASE("eof")) assert(write(master, "x", 1) == 1);
             else {
                 if (CASE("full")) {
+                    // Swap in a real pipe after the raw foreground check.
+                    int saved = dup(1), fds[2];
+                    assert(saved >= 0 && !pipe(fds) && dup2(fds[1], 1) == 1);
+                    assert(!fcntl(1, F_SETFL, O_NONBLOCK));
                     char fill[4096] = {0};
                     while (write(1, fill, sizeof fill) > 0) {}
                     assert(errno == EAGAIN);
                     static const uint8_t more[65536];
+                    pthread_mutex_lock(&lock); // Same as console TX.
                     assert(!transmit(more, sizeof more));
+                    pthread_mutex_unlock(&lock);
+                    assert(dup2(saved, 1) == 1);
+                    close(saved);
+                    close(fds[0]);
+                    close(fds[1]);
                 } else {
+                    window(140, 46);
                     int sig = CASE("hup") ? SIGHUP : CASE("job") ? SIGTSTP : CASE("int") ? SIGINT : SIGTERM;
                     assert(!kill(getpid(), sig));
                 }
@@ -250,7 +344,7 @@ static void exercise(void)
     int rejected = CASE("background") || CASE("split") || CASE("pipe");
     assert(opened == !rejected && stops == !rejected);
     assert(sets == (rejected || CASE("default") ? 0 : 2));
-    assert(injected == (CASE("reader") || CASE("eof") || CASE("full")));
+    assert(injected == (CASE("watcher") || CASE("reader") || CASE("eof") || CASE("full")));
     assert(rc == !(CASE("off") || CASE("bytes") || CASE("nonblock") || CASE("default")));
     if (!CASE("default")) {
         assert(!pthread_sigmask(SIG_SETMASK, NULL, &after));

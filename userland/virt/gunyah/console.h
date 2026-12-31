@@ -52,6 +52,18 @@ static struct device console = {
     .type = VIRTIO_CONSOLE, .queues = 2, .notify = notify, .interrupt = interrupt
 };
 
+static bool resized;
+
+static void signal_size(void)
+{
+    const unsigned ready = VIRTIO_DRIVER_OK | VIRTIO_FEATURES_OK;
+    if (resized && (console.accepted & 1) &&
+        (console.status & (ready | VIRTIO_NEEDS_RESET)) == ready) {
+        resized = false;
+        virtio_raise(&console, VIRTIO_INT_CONFIG);
+    }
+}
+
 // Virtio 1.2 section 5.3.4: little-endian columns then rows.
 static void read_console_size(void)
 {
@@ -59,15 +71,39 @@ static void read_console_size(void)
     struct winsize ws;
     if (ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) || !ws.ws_col || !ws.ws_row) return;
     const uint16_t next[] = {ws.ws_col, ws.ws_row};
-    pthread_mutex_lock(&lock);
     if (memcmp(size, next, sizeof size)) {
         memcpy(size, next, sizeof size);
         console.features |= 1; // VIRTIO_CONSOLE_F_SIZE
         console.config = (const uint8_t *)size;
         console.config_bytes = sizeof size;
         ++console.generation;
+        resized = true;
     }
-    pthread_mutex_unlock(&lock);
+}
+
+// TX can hold lock until wait_stop hangs up wakeup. Keep that waiter
+// independent of this thread, including while a resize is pending.
+static void *watch_size(void *unused)
+{
+    (void)unused;
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGWINCH);
+    while (!finished) {
+        int sig;
+        if (check("sigwait WINCH", sigwait(&set, &sig))) {
+            finish(0);
+            break;
+        }
+        pthread_mutex_lock(&lock);
+        if (!finished) {
+            read_console_size();
+            signal_size();
+        }
+        pthread_mutex_unlock(&lock);
+        if (failed) finish(0);
+    }
+    return NULL;
 }
 
 static int access_console(struct Sm8750GunyahEvent *e)
@@ -81,6 +117,13 @@ static int access_console(struct Sm8750GunyahEvent *e)
         e->value = virtio_read(&console, at, e->width);
     } else if (e->event == kSm8750GunyahEventWrite) {
         virtio_write(&console, at, (uint32_t)e->value);
+        if (raw_console && at == 0x70) {
+            if (!(uint32_t)e->value) {
+                // Reset discards pending interrupts. Re-probe sees the current size.
+                read_console_size();
+                resized = false;
+            } else signal_size();
+        }
         e->value = 0;
         // RX descriptors may have been posted before DRIVER_OK.
         if (at == 0x70) notify(&console, 0);
