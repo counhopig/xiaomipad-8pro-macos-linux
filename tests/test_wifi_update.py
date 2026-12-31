@@ -6,7 +6,9 @@ import os
 from pathlib import Path
 import plistlib
 import runpy
+import struct
 import subprocess
+import zlib
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -265,6 +267,360 @@ class Receipt(unittest.TestCase):
         self.evidence['loaded_bytes'] += 1
         with self.assertRaisesRegex(ValueError, 'ota-status changed'):
             self.api['check_after_stream'](before, self.status)
+
+
+class NextLayout(unittest.TestCase):
+    verify = staticmethod(runpy.run_path(str(DEVICE.with_name('next_layout.py')))['verify'])
+    base, blocks, block = 16, 262144, 4096
+    uid = bytes(range(16))
+    last = base + blocks + 8
+    eoc = 0xfffffff
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.image = Path(tmp.name) / 'lun'
+        self.table = bytearray(16384)
+        self.table[:16] = bytes.fromhex('28732ac11ff8d211ba4b00a0c93ec93b')
+        self.table[16:32] = self.uid
+        struct.pack_into('<QQ', self.table, 32, self.base, self.base + self.blocks - 1)
+        self.table[56:77] = 'macos_esp\0'.encode('utf-16le') + b'X'
+        self.bpb = bytearray(self.block)
+        struct.pack_into('<HBHBHHB', self.bpb, 11, self.block, 1, 32, 2, 0, 0, 248)
+        struct.pack_into('<IIIIHH', self.bpb, 32, self.blocks, 256, 0, 2, 1, 6)
+        self.bpb[510:512] = b'\x55\xaa'
+        self.fat = bytearray(1 << 20)
+        struct.pack_into('<11I', self.fat, 0, self.eoc-7, *([self.eoc]*7), 9, 10, self.eoc)
+        self.root = self.entry(b'efi        ', 3)
+        self.efi = self.entry(b'DARWIN     ', 4)
+        self.folder = (self.entry(b'.          ', 4) + self.entry(b'..         ', 3)
+                       + self.entry(b'BOOT    BIN', 5, 10) + self.entry(b'UNIXNU  EFI', 6, 2)
+                       + self.entry(b'BOOTPR~1BIN', 7, 1, 'BOOT.PREV.BIN')
+                       + self.entry(b'BOOTNE~1BIN', 8, 12288, 'Boot.Next.Bin'))
+
+    @staticmethod
+    def entry(alias, start, size=0, name=None):
+        short = bytearray(struct.pack('<11sB14xHI', alias, 32 if size else 16, start, size))
+        if not name:
+            return short
+        checksum = 0
+        for c in alias:
+            checksum = ((checksum & 1)*128 + checksum//2 + c) % 256
+        for i in range(0, len(name), 13):
+            part = name[i:i+13]
+            if len(part) < 13:
+                part = (part + '\0').ljust(13, '\uffff')
+            data = part.encode('utf-16le')
+            seq = i//13 + 1
+            if i+13 >= len(name):
+                seq |= 64
+            short = bytearray(struct.pack('<B10sBxB12s2x4s', seq, data[:10], 15, checksum,
+                                          data[10:22], data[22:])) + short
+        return short
+
+    def build(self, standalone=False, patches=(), first=6, mismatch=False, header=None):
+        base = 0 if standalone else self.base
+        with self.image.open('wb') as f:
+            def put(lba, data, offset=0):
+                f.seek(lba*self.block + offset)
+                f.write(data)
+            f.truncate((self.blocks if standalone else self.last+1)*self.block)
+            if not standalone:
+                for here, other, table in ((1, self.last, 2), (self.last, 1, self.last-4)):
+                    h = bytearray(struct.pack('<8sIIIIQQQQ16sQIII', b'EFI PART', 65536, 92, 0, 0,
+                                              here, other, first, self.last-5,
+                                              bytes(16) if mismatch and here == 1 else self.uid, table, 128, 128,
+                                              zlib.crc32(self.table)))
+                    if header and here == header[0]:
+                        _, offset, value = header
+                        h[offset:offset+len(value)] = value
+                    struct.pack_into('<I', h, 16, zlib.crc32(h))
+                    put(here, h)
+                    put(table, self.table)
+            for offset, data in ((0, self.bpb), (32, self.fat), (288, self.fat),
+                                 (544, self.root), (545, self.efi), (546, self.folder)):
+                put(base+offset, data)
+            for lba, offset, data in patches:
+                put(lba, data, offset)
+
+    def check(self, error=None, size=12288, records=None, standalone=False):
+        base = 0 if standalone else self.base
+        pins = [base+30, base+31] if records is None else records
+        raw = self.verify(self.image, size, pins, standalone=standalone)
+        if error:
+            self.assertEqual(json.loads(raw), dict(verified=False, error=error))
+        else:
+            free = (self.blocks-544-9)*4096
+            expected = dict(verified=True, esp_lba=base, esp_blocks=self.blocks, cluster_bytes=4096,
+                            esp_partition_uuid=None if standalone else self.uid.hex(),
+                            container_lba=base+550, container_bytes=size, record_lbas=pins,
+                            free_bytes=free, headroom_bytes=free + 4096 - (480 << 20))
+            self.assertEqual(raw, json.dumps(expected, sort_keys=True, separators=(',', ':')))
+
+    def test_snapshot(self):
+        def digest():
+            with self.image.open('rb') as f:
+                return hashlib.file_digest(f, 'sha256').digest()
+        self.build()
+        before = digest()
+        self.check()
+        self.check('Size', 8192)
+        self.assertEqual(before, digest())
+        self.assertEqual(API['PROVIDER'], {'write_provider': 'unsupported'})
+        self.build(standalone=True)
+        self.check(standalone=True)
+        self.check('Primary')
+
+    def test_pins(self):
+        self.build()
+        self.check('Size', 8192)
+        for size in (True, 0, -4096, 241 << 20, 12288.0):
+            self.check('Size', size)
+        self.check('Alignment', 12289)
+        for pins in ([46, 46], [46], [False, 47], [46.0, 47]):
+            self.check('Records', records=pins)
+        for offset in (-1, 0, 1, 2, 6, 7, 8, 32, 288, 544, 550, self.blocks):
+            self.check('RecordOverlap', records=[self.base+offset, 47])
+        self.check('Image', standalone=0)
+        self.bpb[48] = 10
+        self.build()
+        for offset in (10, 16):
+            self.check('RecordOverlap', records=[self.base+offset, 47])
+        self.build(patches=[(47, 4095, b'x')])
+        self.check('RecordUsed')
+        self.assertIn('"Image"', self.verify(self.image.parent, 4096, [1, 2]))
+        self.image.write_bytes(b'x')
+        self.check('Alignment')
+        self.image.write_bytes(b'')
+        self.check('Bounds')
+        self.check('ReadError', standalone=True)
+
+    def test_gpt(self):
+        for here, code in ((1, 'Primary'), (self.last, 'Backup')):
+            for offset in (0, 10, 12, 20, 24, 32, 80, 84):
+                self.build(header=(here, offset, b'Z'))
+                self.check(code)
+        self.build(header=(self.last, 72, struct.pack('<Q', self.last-3)))
+        self.check('Bounds')
+        self.build(patches=[(lba, 100, b'Z') for lba in (2, self.last-4)])
+        self.check('Tables')
+        self.build(mismatch=True)
+        self.check('Backup')
+        self.build(first=5)
+        self.check('Bounds')
+        for lba, offset, code in ((1, 16, 'Primary'), (self.last, 16, 'Backup'),
+                                  (2, 100, 'Tables'), (self.last-1, 4095, 'Tables')):
+            self.build(patches=[(lba, offset, b'Z')])
+            self.check(code)
+        original = self.table[:]
+        for offset, data, code in ((0, b'Z', 'Guid'), (16, bytes(16), 'Guid'),
+                                   (32, b'\x05', 'Bounds'), (75, b'X', 'MissingEsp')):
+            self.table = original[:]
+            self.table[offset:offset+len(data)] = data
+            self.build()
+            self.check(code)
+        self.table = original[:]
+        self.table[128:256] = original[:128]
+        self.table[144] = 99
+        self.build()
+        self.check('Overlap')
+        struct.pack_into('<QQ', self.table, 160, 7, 8)
+        for pad in (0, 88):
+            self.table[204] = pad
+            self.build()
+            self.check('DuplicateEsp')
+        self.table[144] = 0
+        self.build()
+        self.check('Guid')
+
+    def test_budget_boundary(self):
+        cap = 240 << 20
+        struct.pack_into('<I', self.folder, 252, cap)
+        end = 8 + cap//4096
+        for c in range(8, end):
+            struct.pack_into('<I', self.fat, 4*c, c+1 if c+1 < end else self.eoc)
+        # Two existing single-cluster files reduce the growth reservation.
+        first_used = end + 2*(cap//4096) - 1
+        self.fat[first_used*4:] = b'\xff' * (len(self.fat)-first_used*4)
+        self.build()
+        result = json.loads(self.verify(self.image, cap, [46, 47]))
+        self.assertEqual(result['headroom_bytes'], 0)
+        struct.pack_into('<I', self.fat, (first_used-1)*4, self.eoc)
+        self.build()
+        self.check('Budget', cap)
+
+    def test_recovery_boundary(self):
+        # One cluster short without PREV, exactly enough with a unique PREV.
+        n = 11 + 2*(240 << 20)//4096 - 1
+        self.fat[4*n:] = b'\xff' * (len(self.fat)-4*n)
+        original = self.folder
+        self.folder = original[:128] + self.entry(b'OTHER   BIN', 7, 1) + original[192:]
+        self.build()
+        self.check('Budget')
+        self.folder = original
+        self.build()
+        result = json.loads(self.verify(self.image, 12288, [46, 47]))
+        self.assertEqual(result['free_bytes'], (480 << 20)-4096)
+        self.assertEqual(result['headroom_bytes'], 0)
+        for start, attr in ((0, 32), (11, 16)):
+            if start:
+                # Keep the free count unchanged when allocating the directory.
+                struct.pack_into('<I', self.fat, 4*start, self.eoc)
+                struct.pack_into('<I', self.fat, 4*n, 0)
+            duplicate = self.entry(b'BOOTPR~2BIN', start, 0, 'Boot.Prev.Bin')
+            duplicate[43] = attr
+            for pos in (128, 192):
+                with self.subTest(attr=attr, pos=pos):
+                    self.folder = original[:pos] + duplicate + original[pos:]
+                    self.build()
+                    self.check('Alias')
+
+    def test_recovery_cap(self):
+        cap = 240 << 20
+        count = cap//4096 + 1
+        self.folder[64:96] = self.entry(b'BOOT    BIN', 11, cap+1)
+        for c in range(11, 11+count):
+            struct.pack_into('<I', self.fat, 4*c, c+1 if c < 10+count else self.eoc)
+        self.build()
+        result = json.loads(self.verify(self.image, 12288, [46, 47]))
+        self.assertEqual(result['headroom_bytes'], result['free_bytes'] - cap)
+
+    def test_non_power_of_two_clusters(self):
+        # Three sectors per cluster still leave enough FAT32 data clusters.
+        self.bpb[13] = 3
+        struct.pack_into('<III', self.fat, 32, self.eoc, 0, 0)
+        self.build(patches=[(self.base+547, 0, self.efi), (self.base+550, 0, self.folder)])
+        self.check('Bpb')
+
+    def test_volume(self):
+        for offset in (17, 19, 22, 40, 42, 48, 50):
+            self.build(patches=[(self.base, offset, b'\x20')])
+            self.check('Bpb')
+        self.blocks -= 1
+        self.build(standalone=True, patches=[(0, 32, struct.pack('<I', self.blocks))])
+        self.check('Bpb', standalone=True)
+        self.blocks += 1
+        for offset in (12, 13, 14, 16, 21, 34, 37, 44, 510):
+            self.build(patches=[(self.base, offset, b'\0')])
+            self.check('Bpb')
+        self.build(patches=[(self.base+543, 4095, b'Z')])
+        self.check('Mirrors')
+        self.fat[44:] = b'\xff' * (len(self.fat)-44)
+        self.build()
+        self.check('Budget')
+
+    def test_chains(self):
+        original = self.fat[:]
+        for cluster, link, code in ((0, 0, 'Bpb'), (1, 0x7ffffff, 'Dirty'), (1, 0xbffffff, 'HardError'),
+                                    (9, self.eoc, 'Truncated'), (10, 8, 'Loop'), (9, self.eoc-8, 'BadCluster'),
+                                    (9, 262144, 'Cluster'), (9, 11, 'Fragmented'), (10, 11, 'LongChain'),
+                                    (15, 9, 'CrossLink'), (3, 3, 'Loop')):
+            self.fat = original[:]
+            struct.pack_into('<I', self.fat, 44, self.eoc)
+            struct.pack_into('<I', self.fat, cluster*4, link)
+            self.build()
+            self.check(code)
+
+    def test_directory_limits(self):
+        # 32 full clusters plus one entry exceed the per-directory alias bound.
+        for c in [4, *range(11, 43)]:
+            struct.pack_into('<I', self.fat, c*4, 11 if c == 4 else c+1 if c < 42 else self.eoc)
+        for folders in (False, True):
+            entries = bytearray()
+            for i in range(4096 if folders else 4097):
+                e = self.entry(f'{i:011}'.encode(), 50+i if folders else 0)
+                if folders:
+                    struct.pack_into('<I', self.fat, (50+i)*4, self.eoc)
+                else:
+                    e[11] = 32
+                entries += e
+            self.folder = entries[:4096]
+            self.build(patches=[(self.base+553, 0, entries[4096:])])
+            self.check('Bounds')
+
+    def test_directory_structure(self):
+        original = self.folder[:]
+        for offset, value in ((11, 32), (64, 1), (75, 8), (107, 8), (107, 64), (107, 128), (204, 1), (218, 1)):
+            self.folder = original[:]
+            self.folder[offset] = value
+            self.build()
+            self.check('Name')
+        self.folder = original + original[192:224]*2 + b"\xe5"*32
+        self.build()
+        self.check('Name')
+        self.folder = original.ljust(4096-32, b'\xe5') + original[192:224]
+        self.build()
+        self.check('Name')
+        self.folder = original[:64] + original[96:128] + self.entry(b'BOOT    BIN', 7, 1, 'BOOT.PREV.BIN') + original[192:]
+        self.build()
+        self.check('Alias')
+        self.folder = original + self.entry(b'BOOTPR~2BIN', 11, 1, 'BOOT.PREV.BIN')
+        struct.pack_into('<I', self.fat, 44, self.eoc)
+        self.build()
+        self.check('Alias')
+        self.folder = original
+        self.efi[11] = 32
+        self.build()
+        self.check('Name')
+        self.efi[11], self.efi[28] = 16, 1
+        self.build()
+        self.check('Name')
+
+    def test_protected_names(self):
+        original = self.folder
+        for attr in (8, 16, 32):
+            entry = self.entry(b'BOOT    BIN', 0)
+            entry[11] = attr
+            self.folder = original[:64] + entry + original[96:]
+            self.build()
+            self.check('Name' if attr == 8 else 'Alias')
+        for alias, pos in ((b'BOOT    BIN', 64), (b'UNIXNU  EFI', 96)):
+            self.folder = original[:pos] + original[pos+32:192] + self.entry(alias, 8, 12288, 'BOOT.NEXT.BIN')
+            self.build()
+            self.check('Alias')
+        for name, pos, end in (('BOOT.BIN', 64, 96), ('BOOT.PREV.BIN', 128, 192),
+                               ('BOOT.NEXT.BIN', 192, 256)):
+            for attr in (8, 16, 32):
+                entry = self.entry(b'OTHER~1 BIN', 0, 0, name)
+                entry[43] = attr
+                self.folder = original[:pos] + entry + original[end:]
+                self.build()
+                if name == 'BOOT.NEXT.BIN':
+                    self.check('Size' if attr == 32 else 'Name')
+                else:
+                    self.check('Name' if attr == 8 else 'Alias')
+            self.folder = original + self.entry(b'OTHER~1 BIN', 11, 1, name)
+            struct.pack_into('<I', self.fat, 44, self.eoc)
+            self.build()
+            self.check('Alias')
+
+    def test_lfn_sequence(self):
+        self.folder += self.entry(b'OTHER~1 BIN', 11, 1, 'Other filename.bin')
+        struct.pack_into('<I', self.fat, 44, self.eoc)
+        self.build()
+        self.assertTrue(json.loads(self.verify(self.image, 12288, [46, 47]))['verified'])
+        self.folder[288] = 2
+        self.build()
+        self.check('Name')
+
+    def test_names(self):
+        original = self.folder[:]
+        for offset, value, code in ((26, 3, 'Name'), (192, 66, 'Name'), (192, 64, 'Name'),
+                                    (205, 0, 'Name'), (193, 1, 'Name'), (235, 16, 'Name'),
+                                    (235, 8, 'Name'), (252, 1, 'Alignment'), (250, 4, 'Alias'),
+                                    (224, 0, 'Name'), (224, 1, 'Name'), (192, 0, 'MissingPath')):
+            self.folder = original[:]
+            self.folder[offset] = value
+            self.build()
+            self.check(code)
+        for entry, code in ((self.entry(b'BOOTNE~2BIN', 11, 4096, 'BOOT.NEXT.BIN'), 'Alias'),
+                            (self.entry(b'bootne~1bin', 11, 4096), 'Alias'),
+                            (self.entry(b'OTHER   BIN', 9, 8192), 'CrossLink'),
+                            (self.entry(b'OTHER   BIN', 8, 12288), 'Alias'),
+                            (self.entry(b'OTHER      ', 10), 'CrossLink')):
+            self.folder = original + entry
+            self.build()
+            self.check(code)
 
 
 class Device(unittest.TestCase):
