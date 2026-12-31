@@ -5,6 +5,32 @@
 
 > 本仓采用独立版本号（自 **`1.0.0`** 起），记录 `counhopig/xiaomipad-8pro-macos-linux` 在小米平板 8 Pro（`piano`）上的演进；下方 `0.11.0` 及更早版本为上游 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 的历史记录（原样保留）。小米平板 8 Pro 的实际支持情况以[本仓硬件状态](README.md#硬件支持状态)为准。
 
+## 2.4.3
+
+2026-12-31 · **正式版** · 小米平板 8 Pro（`piano`）· macOS 27.3（`26C62`）
+
+### Gunyah 硬件虚拟化（独立工具，默认不打包）
+
+- 无需特权的用户态 `gh-nat` 提供 DHCP、UDP 转发、DNS 代理和 TCP 转发。`--forward` 仅在 `127.0.0.1` 监听 TCP。
+- `gh-linux` 支持 `--cpus 1|2|4` 和 `--mem-mb`（512 至 2048 MiB 的偶数值），通过 `/chosen/rng-seed` 和 `/chosen/piano,utc-seconds` 向客户机传递随机种子和 UTC 时间。
+- `kernel-oci.py` 和 `oci-7.4.fragment` 提供可复现的 arm64 OCI 客户机内核构建流程。`alpine-vm.sh` 离线构建 Alpine Linux 镜像，用 `switch_root` 切换到 ext4 根文件系统，SSH 仅接受密钥认证。可用 `--docker` 加入以 root 运行的 Docker。见 [Gunyah 指南](docs/GUNYAH.md)。
+- `virtio_blk` 流式处理大型多段请求，并公布 `VIRTIO_BLK_F_SIZE_MAX` 和 `VIRTIO_BLK_F_SEG_MAX` 限制。（#225）
+- 可选的 `--raw-console` 通过 `VIRTIO_CONSOLE_F_SIZE` 提供初始终端尺寸，收到 `SIGWINCH` 后实时更新。（#224、#228、#230）
+
+### 启动管理器与 Android 启动头 v4
+
+- `UniXNU.efi` 可从经校验的 v4 `bootconfig` 补回安装器缺失的序列号。写入前统一校验 ABL 与 `bootconfig` 中的解锁和槽位状态，拒绝重复的状态键。解锁要求不变。（问题 #189，#208、#210、#213）
+
+### Wi-Fi / SSH ESP OTA 只读检查
+
+- `receipt.py` 验证签名安装回执，要求回执中的恢复镜像身份与 PREV 实测证据匹配。引导程序流式计算 `BOOT.PREV.BIN` 的 SHA-256，`PianoBootMailbox` 和 `boot-switch --ota-status` 提供该测量结果。（#199、#205、#206、#212、#226）
+- `next_layout.py` 离线检查 `macos_esp` 上的 `BOOT.NEXT.BIN` 布局和恢复空间。`plan.py` 根据离线启动证据对签名候选包执行只读诊断。（#222、#227）
+- NEXT 加载器保留已测量的字节范围，宿主机模拟覆盖重试和回退。NEXT 试启动仍禁用，`write_provider` 仍为 `unsupported`。（#229）
+
+### Touch ID / Goodix 路线 B 准备检查
+
+- `piano-fp-cli doctor` 仅通过元数据检查 sudo 准备情况，不调用传感器。`validate-assets.pl --report` 离线检查全部 16 个文件，一次列出所有缺失或无效项。中英文常见问题文档均介绍了这项文件检查。（#219、#220）
+
 ## 2.4.2
 
 2026-12-31 · **正式版** · 小米平板 8 Pro（`piano`）· macOS 27.3（`26C62`）

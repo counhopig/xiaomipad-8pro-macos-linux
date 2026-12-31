@@ -5,6 +5,32 @@
 
 > `counhopig/xiaomipad-8pro-macos-linux` uses independent versioning starting at **`1.0.0`** for Xiaomi Pad 8 Pro (`piano`); section `0.11.0` and earlier are preserved verbatim from upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro.
 
+## 2.4.3
+
+2026-12-31 · **Stable release** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)
+
+### Gunyah hardware virtualization (standalone tools, excluded from the default bundle)
+
+- Unprivileged user-mode `gh-nat` provides DHCP, UDP forwarding, DNS proxying and TCP forwarding. The `--forward` option listens for TCP only on `127.0.0.1`.
+- `gh-linux` supports `--cpus 1|2|4` and `--mem-mb` (even values from 512 to 2048 MiB). It passes a random seed and UTC time to the guest via `/chosen/rng-seed` and `/chosen/piano,utc-seconds`.
+- `kernel-oci.py` and `oci-7.4.fragment` provide a reproducible arm64 guest kernel recipe for OCI containers. `alpine-vm.sh` builds an Alpine Linux image offline with `switch_root` to an ext4 root and key-only SSH. Add `--docker` for rootful Docker. See the [Gunyah guide](docs/GUNYAH.en.md).
+- `virtio_blk` streams large multi-segment requests and advertises limits via `VIRTIO_BLK_F_SIZE_MAX` and `VIRTIO_BLK_F_SEG_MAX`. (#225)
+- The opt-in `--raw-console` reports the initial terminal size via `VIRTIO_CONSOLE_F_SIZE` and updates it live on `SIGWINCH`. (#224, #228, #230)
+
+### Boot manager and Android boot header v4
+
+- `UniXNU.efi` can recover a missing installer serial from validated v4 `bootconfig`. It checks unlock and slot state across ABL and `bootconfig` before a single write and rejects duplicate state keys. Unlock requirements remain unchanged. (Issue #189, #208, #210, #213)
+
+### Read-only Wi-Fi / SSH ESP OTA checks
+
+- `receipt.py` verifies signed installation receipts and requires the recovery image identity to match measured PREV evidence. The bootloader streams `BOOT.PREV.BIN` through SHA-256 and exposes the measurement through `PianoBootMailbox` and `boot-switch --ota-status`. (#199, #205, #206, #212, #226)
+- `next_layout.py` checks the `BOOT.NEXT.BIN` layout and recovery space on `macos_esp` offline. The read-only planner `plan.py` checks signed candidates against offline boot evidence. (#222, #227)
+- The NEXT loader preserves the measured byte range. Host simulations cover retries and fallback. NEXT trial boot remains disabled and `write_provider` remains `unsupported`. (#229)
+
+### Touch ID / Goodix Route B readiness
+
+- `piano-fp-cli doctor` checks sudo readiness using metadata alone, without calling the sensor. `validate-assets.pl --report` checks all 16 files offline and reports every missing or invalid item in one pass. Both FAQs document this asset check. (#219, #220)
+
 ## 2.4.2
 
 2026-12-31 · **Stable release** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)
