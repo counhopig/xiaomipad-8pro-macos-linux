@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Optional SMP and hvc0 example. Sign with com.apple.security.hypervisor.
 #include "../GuestTree.h"
+#include "diagnostic.h"
 #include "../../../drivers/soc/virt/Sm8750GunyahNamed.h"
 #include <errno.h>
 #include <stdatomic.h>
@@ -39,15 +40,6 @@ static int raw_console;
 static int hvc, net_fd = -1;
 static int termination_signal;
 static int stopped, wakeup[2] = {-1, -1};
-
-// One best-effort write, even when stderr shares a full pipe with stdout.
-static void diagnostic(const char *line, size_t bytes)
-{
-    int flags = fcntl(STDERR_FILENO, F_GETFL);
-    if (flags < 0 || fcntl(STDERR_FILENO, F_SETFL, flags | O_NONBLOCK)) return;
-    (void)write(STDERR_FILENO, line, bytes);
-    (void)fcntl(STDERR_FILENO, F_SETFL, flags);
-}
 
 static int report(const char *step, unsigned long long code)
 {
