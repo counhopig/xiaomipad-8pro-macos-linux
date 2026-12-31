@@ -31,10 +31,13 @@ DEV_BINARIES = ('usr/local/bin/piano-bt-probe', 'usr/local/bin/piano-abi-probe')
 REQUIRED = (
     *BINARIES, *DEV_BINARIES,
     f'Applications/{STATUS_APP}.app/Contents/Info.plist',
+    f'Applications/{STATUS_APP}.app/Contents/_CodeSignature/CodeResources',
     f'Applications/{STATUS_APP}.app/Contents/Resources/AppIcon.icns',
     f'Applications/{STATUS_APP}.app/Contents/Resources/en.lproj/Localizable.strings',
     f'Applications/{STATUS_APP}.app/Contents/Resources/zh-Hans.lproj/Localizable.strings',
+    f'Applications/{STATUS_APP}.app/Contents/Resources/zh-Hant.lproj/Localizable.strings',
     'Applications/HardwareDiag.app/Contents/Info.plist',
+    'Applications/HardwareDiag.app/Contents/_CodeSignature/CodeResources',
     'Applications/HardwareDiag.app/Contents/Resources/AppIcon.icns',
     'usr/local/libexec/PianoCameraExtension.systemextension/Contents/Info.plist',
     'usr/local/libexec/PianoCameraExtension.systemextension/Contents/_CodeSignature/CodeResources',

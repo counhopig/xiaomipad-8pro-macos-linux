@@ -81,10 +81,7 @@ def build(work):
         '-framework', 'AppKit', '-framework', 'QuartzCore', '-framework', 'CoreBluetooth',
         *common_frameworks,
     ], check=True)
-    subprocess.run([
-        signer, 'sign', '--config-file', '/dev/null', '--binary-identifier', 'org.piano.hardware-diag',
-        str(app_bin),
-    ], check=True)
+    subprocess.run([signer, 'sign', '--config-file', '/dev/null', contents.parent], check=True)
     app_bin.chmod(0o755)
 
     subprocess.run([

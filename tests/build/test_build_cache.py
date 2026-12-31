@@ -1370,6 +1370,22 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual(build_mod['video_version'](), v0)
         test_file.write_text(orig_test)
 
+    def test_desktop_builders_sign_complete_apps(self):
+        signed = []
+
+        def run(args, check):
+            if args[0] == 'ld':
+                Path(args[args.index('-o') + 1]).touch()
+            elif args[:2] == ['rcodesign', 'sign']:
+                signed.append(Path(args[-1]))
+
+        with patch.dict(os.environ, SDK='sdk', CC='clang', LD='ld', SIGNER='rcodesign'), \
+                patch.object(subprocess, 'run', run), patch.object(sys, 'path', sys.path.copy()):
+            for source in ('diag', 'menubar'):
+                runpy.run_path(str(REPO / 'userland' / source / 'build.py'))['build'](self.root)
+        self.assertCountEqual([p.relative_to(self.root / 'install').as_posix() for p in signed],
+                              ['Applications/HardwareDiag.app', 'Applications/PianoStatus.app', 'usr/local/bin/hardware-diag'])
+
     def test_piano_torch_installs_as_an_executable(self):
         entries = runpy.run_path(str(REPO / 'tools/build-support/utilities.py'))['install_entries']
         command = self.root / 'usr/local/bin/piano-torch'

@@ -83,10 +83,7 @@ def build(work):
         '-framework', 'CoreServices', '-framework', 'ApplicationServices', '-framework', 'IOKit',
         '-lobjc', '-lSystem',
     ], check=True)
-    subprocess.run([
-        signer, 'sign', '--config-file', '/dev/null', '--binary-identifier', 'org.piano.status',
-        str(binary),
-    ], check=True)
+    subprocess.run([signer, 'sign', '--config-file', '/dev/null', contents.parent], check=True)
     binary.chmod(0o755)
 
     launch = root / 'Library/LaunchAgents/org.piano.status.plist'

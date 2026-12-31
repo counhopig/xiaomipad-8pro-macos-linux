@@ -6,9 +6,11 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
 import runpy
 import stat
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -216,6 +218,43 @@ class Distribution(Temporary):
             self.hydrate()
         self.assertFalse(self.target.exists())
 
+    @unittest.skipUnless(all(os.environ.get(k) for k in ('SDK', 'CC', 'LD', 'SIGNER')),
+                         'requires macOS SDK, cross compiler, linker and rcodesign')
+    def test_signed_apps_survive_release_round_trip(self):
+        work = self.output / 'utilities'
+        for source in ('diag', 'menubar'):
+            subprocess.run([sys.executable, ROOT / 'userland' / source / 'build.py', work], check=True)
+
+        prefix = 'utilities/install/Applications/'
+        apps = self.output / prefix
+        # Keep the other synthetic products, but select these apps with the real release layout.
+        layout = P['_layout']('userland', {}, {}, None)
+        self.layout['userland'].update((p, mode) for p, mode in layout.items() if p.startswith(prefix))
+        self.dist = self.root / 'signed'
+        self.dist.mkdir()
+        self.write(self.dist)
+        self.hydrate()
+        restored = self.target / prefix
+        self.assertEqual({p.relative_to(apps) for p in apps.rglob('*') if p.is_file()},
+                         {p.relative_to(restored) for p in restored.rglob('*') if p.is_file()})
+        for name in ('HardwareDiag', 'PianoStatus'):
+            contents = restored / f'{name}.app' / 'Contents'
+            binary = contents / 'MacOS' / name
+            directory = subprocess.check_output([os.environ['SIGNER'], 'extract', '--config-file', '/dev/null',
+                                                 'code-directory-raw', binary])
+            # CodeDirectory special slots precede the page hashes in reverse order.
+            offset, _, slots = struct.unpack_from('>III', directory, 16)
+            self.assertEqual(directory[36:38], bytes((32, 2)))  # SHA-256
+            self.assertGreaterEqual(slots, 3)
+            for slot, path in ((1, 'Info.plist'), (3, '_CodeSignature/CodeResources')):
+                file = contents / path
+                self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o644)
+                start = offset - slot * 32
+                self.assertEqual(directory[start:start + 32], hashlib.sha256(file.read_bytes()).digest(), path)
+            sealed = plistlib.loads((contents / '_CodeSignature/CodeResources').read_bytes())['files2']
+            for path, record in sealed.items():
+                self.assertEqual(hashlib.sha256((contents / path).read_bytes()).digest(), record['hash2'], path)
+
     def test_deterministic_artifacts_and_hydrate(self):
         second = self.root / 'other'
         second.mkdir()
@@ -325,6 +364,10 @@ class MemberPaths(unittest.TestCase):
             layout = P['_layout'](role, build, components, files.__getitem__)
             if role == 'userland':
                 self.assertIn(KEYBOARD, layout)
+                apps = 'utilities/install/Applications/'
+                for name in ('HardwareDiag', 'PianoStatus'):
+                    self.assertEqual(layout[f'{apps}{name}.app/Contents/_CodeSignature/CodeResources'], 0o644)
+                self.assertEqual(layout[apps + 'PianoStatus.app/Contents/Resources/zh-Hant.lproj/Localizable.strings'], 0o644)
             for name in layout:
                 with self.subTest(role=role, name=name):
                     self.assertEqual(P['_safe'](name), name)
