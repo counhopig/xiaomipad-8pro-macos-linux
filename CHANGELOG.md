@@ -59,7 +59,7 @@
 
 ### 启动管理器与 Android 启动头 v4
 
-- `UniXNU.efi` 可从经校验的 v4 `bootconfig` 补回安装器缺失的序列号。写入前统一校验 ABL 与 `bootconfig` 中的解锁和槽位状态，拒绝重复的状态键。解锁要求不变。（问题 #189，#208、#210、#213）
+- `UniXNU.efi` 可从经校验的 v4 `bootconfig` 补回安装器缺失的序列号。先校验 ABL 与 `bootconfig` 中的解锁和槽位状态，拒绝重复的状态键。仅在需要补充参数时更新一次设备树属性 `piano,abl-bootargs`。解锁要求不变。（问题 #189，#208、#210、#213）
 
 ### Wi-Fi / SSH ESP OTA 只读检查
 
@@ -77,11 +77,11 @@
 
 ### 屏幕键盘
 
-- 一键切换停靠、悬浮和分体布局。拖动紧凑悬浮键盘底部的把手即可移动键盘。系统会记住相对位置，旋转屏幕后自动将键盘限制在可见区域内。（#184）
+- 一键切换停靠、桌面悬浮和横屏分体布局，触控板模式固定停靠。拖动紧凑悬浮键盘底部的把手即可移动键盘。系统会记住相对位置，旋转屏幕后自动将键盘限制在可见区域内。（#184）
 
 ### 睡眠、唤醒与外设
 
-- 从进入睡眠起算，超过 45 秒后，若新的电源键、开盖或实体键盘输入到达时系统处于稳定的 DarkWake 状态，仍可触发完整唤醒。（#183，跟进 #180）
+- 从进入睡眠起算，至少 45 秒后，若延迟不足 1 秒的电源键、开盖或实体键盘输入到达时系统处于稳定的 DarkWake 状态，仍可触发完整唤醒。（#183，跟进 #180）
 - `Sm8750UsbHost` 报告首次 SPI 133 中断风暴，并合并记录 Apple xHCI 状态变化。时钟关闭时，寄存器采样推迟到恢复后，若最终仍无法采样，则标记为不可用。（#182）
 - 蓝牙 H4 接收缓冲区放不下 FIFO 中的待收数据时，避免 CPU 忙等重试。计算所需空间时，`RX_LAST_VALID` 为 5–7 按 4 字节处理。此项调整仅涉及传输调度，A2DP 音频断续问题仍待验证。（#188）
 - 物理拆下磁吸键盘保护套时，`PianoKeyboard` 清除 `CoverPower.h` 中的 `touchSeen_` 标志，让重新连接的键盘可以再次回退到鼠标模式。（#195）
@@ -511,6 +511,8 @@
 - **USB xHCI、SecureToken、Launchd、内核调度、ADT、UFS/SMMU、背光与系统默认策略**（`d084b62a`、`8171b747`、`27b1f694`、`18c90612`、`f1ccfa28`、`4f6f1aff`、`f25f087f`、`f6def741`、`910955c1`）：为 `26C5035r` 内核集合启用 `xhci-abi.py route-ir0` 将 `AppleUSBXHCI` 全部 15 处 TRB/`addTD` 字面量中断器（IR 1/2）改路由至 SM8750 唯一接通 GIC 的 0 号中断器（构建与冷/热 KC 字节一致验证通过，实机 `Sm8750UsbHost` 正常上线）；在 `boards/piano/board.toml` 声明 `/defaults/no-effaceable-storage = 1` 并在 `KeyStoreStandIn` 实现软件 FileVault SecureToken（`aks_fv_*` selector `74..78, 84, 85`，保留 handle `-6`，实机确认 ADT 属性与 `AppleKeyStore` 就绪）；`PianoBacklight` 改用独立工作线程并去重无变化请求，消除 CoreBrightness 渐变期间抢占系统 `thread_call` 线程池导致 `NativeUfs` 饥饿的风险（实机验证 `piano-backlight-applied=Yes` 零错误）；保留蓝牙扩展扫描（移除 `DisableScanEnhancements` 种子并开机清理）并将「屏幕共享」锁定在标准模式（`preventHighPerformanceConnections=1`，实机已验）；`piano-osk` 支持无外接键盘时手动重开、`PianoStatus` 新增「锁定旋转」（`org.piano.sm8750-rotated`）并修正弹窗动态高度与中英 144/144 词条对齐；移植上游 `7e91e2a7` 精确 7 项有害后台服务禁用表（`image/disabled-jobs` + `project-links.sh`，二次开机实测 7 项进程全部清零），移除 `k27-deny-exec` 与 XNU 补丁 `0035`，保留 Spotlight/应用程序/SMB/SSO；合入 ARM64 EL0 `mach_absolute_time` 快速路径、SM8750 6+2 Oryon 拓扑/12 MiB L2 ADT、WindowServer 合成线程组 clutch 调度、`persona`/`work_interval` 接口与 `KeyStoreStandIn` handle `-6`；`NativeUfs` 启用每 bank 独立 SMMU ASID（`bank=82 asid=82`）、150 ms Auto-Hibern8（`AHIT=0xc96`）与硬件一致性 DMA，配合 `NativeRamBlock` 5 stages 实机 `F_NOCACHE` 128 MiB 测得写 `1,609.5 MiB/s` / 读 `1,275.5 MiB/s` 且零故障。
 - **图形、Metal、Turnip、显示、Wi-Fi 与视频**（`c5c52fc0`、`2fed00a7`、`22a92f85`、`e417cdf3`、`89b9bc8b`、`95e36529`、`a67d6820`、`0317e76c`、`81174737`、`89b5d247`、`3f679b75`、`9b33889d`、`a80fb801`、`0fecdccb`、`353a4dee`）：补齐 28 补丁 `metal2vulkan`（与上游 `v0.14.0` 100% 补丁对齐，新增 `ycbcr-in-place-codes-and-read.patch` 支持 RGB8/RGB10 4:2:0 码值与 `texture2d.read()`）并在 macOS 全局默认启用零拷贝两平面 4:2:0 YCbCr 就地采样与 `kIOSurfaceYCbCrMatrix` / `iosurfacePlane` 透传（保留零 `setenv` 与 `/private/var/ngpu/debug/no-ycbcr-planes` 文件门控，实机验证非 WindowServer 客户端 1920×1080 `420v` BT.709 格式 500 走就地通路且 `plane=1` 返回准确）；加固 Wi-Fi 固件密钥安装完成校验（状态字、单播/组播位与不确定态围栏重载）并 volatile 擦除 Apple80211 IOUC 凭据缓冲（实机 `en0` 正常关联在线）；DPU 为 3200×2136 4×800 分割通道补齐精确 QSEED4 缩放范围与 10×33 原厂 QSEED3LITE LUT 表（实机 `119.875–120.876 Hz`、`sm8750-dpu-underruns=0`）；消除应用打开 Metal 设备时的插件 `setenv` 竞争；Turnip `0001..0060` 实机 WindowServer 物理占用 ~484–534 MiB；新增 `Sm8750VideoService.bundle` 只读联合挂载至 `/System/Library/Video/Plug-Ins` 支持 `VTDecoderXPCService` 沙盒硬解，并补齐 16 路并发宏块预算、多路编码会话、多 SPS/PPS 与 HEIC 网格解码（实机验证 `avc1`/`hvc1`/`av01` 硬解就绪）；`Sm8750Gpu` 放宽 512 GiB 地址空间（实机 WindowServer 63.5 GiB / 应用 7.0 GiB）、休眠清 `CX_MISC_INT_0_MASK`、660 MHz 唤醒提频与 1000 ms 空闲邮箱唤醒；Display 优化 `DisplayHold`/翻页/ICC/`FrameInfo`；Wi-Fi 修复 AWDL A-MSDU、默认 STA 省电并去轮询；Video 静默常规 SMMU 日志并改用 `IOMalloc` 账本。
 - **相机、闪光灯与默认启用项**（`68a28150`、`3c6f2caf`、`6ee9f8db`、`88285b48`、`f54462d5`）：将 `PianoCamera`（与顶层模拟器）`CameraSmmuWindow` 升级为按需分配的三级 4 KiB L3 页表并移除开机 `reserveDma()`，回收开机常驻的 **16 MiB 物理连续内存**；实机验证开机零预留，前摄 OV32D40（`3264×1836`，`8 MiB` / 2048 个离散 4 KiB 页 + 6 页 L3 页表 24 KiB）与后摄 S5KJN1（`4080×3072`，`16 MiB` / 4096 个离散 4 KiB 页 + 10 页 L3 页表 40 KiB）均实时抓取 AE 收敛 RAW10 帧、`guard intact`、0 SMMU 故障且结束即完整释放内存并拉低全部 4 路相机 GPIO；默认启用 `sm8750-video=6 sm8750-video-vt=1`、`sm8750-torch=2` 与 `sm8750-camera=5`（仅 Hexagon NPU 仍待适配）。
+
+> 以下为上游 `yzddmr6/onepluspad-2pro-macos` 历史记录，`#249`、`#250` 等编号均属上游仓库。
 
 ## 0.11.0
 

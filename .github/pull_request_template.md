@@ -1,10 +1,10 @@
-<!-- Fill every section with evidence. 不适用时说明原因。 -->
+<!-- 逐节提供证据，不适用时说明原因。 Fill every section with evidence. Explain any inapplicable section. -->
 
-设计 issue / Design issue: <!-- 先达成设计共识，缺证据、扩大权限或隔离边界、非测试增删超过 300 行或超过两个模块时须关联设计议题。 Link the agreed RFC for missing evidence, wider privilege or containment, over 300 non-test changed lines or more than two modules. Otherwise explain why. -->
+设计 issue / Design issue: <!-- 先达成设计共识，缺证据、扩大权限或隔离边界、非测试增删超过 300 行或超过两个模块时须关联设计议题。无需 RFC 时说明原因。 Link the agreed RFC for missing evidence, wider privilege or containment, over 300 non-test changed lines or more than two modules. Otherwise explain why. -->
 
 ## 现象与根因 / Symptom and root cause
 
-<!-- 给出同机实证、版本和首次偏离处。 Cite same-device evidence, pinned piano DT or HyperOS interface and first divergence, e.g. WN8030, dual BQ27Z561 or stock Mac17,11 on the same build. -->
+<!-- 给出同机实证、固定版本的 piano 设备树或 HyperOS 接口和首次偏离处，例如 WN8030、双 BQ27Z561 或同构建原厂 Mac17,11。 Cite same-device evidence, pinned piano DT or HyperOS interface and first divergence, e.g. WN8030, dual BQ27Z561 or stock Mac17,11 on the same build. -->
 
 ## 改动 / Change
 
@@ -20,8 +20,10 @@
 
 ## AI 协助 / AI assistance
 
-<!-- 披露获准工具、模型及范围，署名须真实。 Disclose permitted tools, models and scope or None. Genuine Co-Authored-By credit is optional. Never forge Signed-off-by, Tested-by or Reviewed-by. Anthropic and Claude are excluded. -->
+<!-- 披露获准工具、模型及范围，未使用填 None。可选填真实的 Co-Authored-By，禁止伪造 Signed-off-by、Tested-by 或 Reviewed-by。项目禁用 Anthropic 和 Claude 工具。 Disclose permitted tools, models and scope or None. Genuine Co-Authored-By credit is optional. Never forge Signed-off-by, Tested-by or Reviewed-by. Anthropic and Claude are excluded. -->
 
 ## 来源与许可 / Sources and licensing
 
-<!-- 列出来源、作者、版本、许可与授权，逐文件核对 SPDX、配套声明及分发条件。仅提供脱敏摘录，不提交固件、Apple 载荷、备份、私有头文件或含密钥产物。 Cite authors, revisions and permission. PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1 applies to covered originals. Combined distributions must meet all applicable terms. File SPDX and sidecars take precedence. Use only redacted excerpts. Never supply firmware, Apple assets, device backups, secret headers or keyed outputs. -->
+<!-- 列出来源、作者、版本、许可与授权，逐文件核对 SPDX、配套声明及分发条件。受覆盖的原创内容适用 PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1。组合分发须满足全部适用条款，文件 SPDX 和配套声明优先。仅提供脱敏摘录，不提交固件、Apple 载荷、备份、私有头文件或含密钥产物。 Cite sources, authors, revisions, licenses and permission. PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1 applies to covered originals. Combined distributions must meet all applicable terms. File SPDX and sidecars take precedence. Use only redacted excerpts. Never supply firmware, Apple assets, device backups, secret headers or keyed outputs. -->
+
+<!-- Goodix 仅报脱敏状态。禁止收集、上传或分享 TA、初始化载荷、校准文件、指纹模板或数据库及原始诊断。 Report only sanitized Goodix status. Never collect, upload or share the TA, init payloads, calibration files, fingerprint templates or databases, or raw diagnostics. -->

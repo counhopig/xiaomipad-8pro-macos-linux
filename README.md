@@ -20,6 +20,8 @@
 
 ## 快速开始
 
+[截至 v2.4.5](CHANGELOG.md)，引导程序能从 v4 `bootconfig` 补齐缺失的安装器序列号并拒绝重复状态键。CPU 温度首次达到或超过 94°C 即限制睿频，充电监管期间阻止空闲睡眠。67 W 充电器的首次 MiPPS 探测（#253）和 CC→CV 前并联支路卸载（#256）仅通过主机测试，仍待实机复测。
+
 **安全四条**。遇到报错先停下。只运行 `tools/install preflight`，可把默认脱敏结果贴给 AI 或提交到 Issue。不要附加镜像、安装包或 `--show-serial`。
 
 1. 不刷写 `boot_a` 或 `boot_b`，不强切槽位。
@@ -31,32 +33,15 @@
 >
 > **v2.0.0 实测范围**　BOE 样机已从 RAM 启动安装器并识别触控，也已用无密钥公开组件配合本机固件启动 macOS。真机未做全新擦盘安装、重装或恢复 Android。请先确认同版正式资产已发布并核验，勿混用不同版本。
 
-1. 仅限 `piano`。确认已解锁、Android A 能独立启动、OTA 合并已结束、两颗电量计均 ≥30%。按[平板检查](docs/INSTALL.md#准备)核对 Fastboot 序列号 `SERIAL`、型号和槽位。已有样机是 16 GB / 512 GB、BOE 3200×2136。CSOT 及其他容量组合需另验。
-2. 从 [piano 发布页](https://github.com/counhopig/xiaomipad-8pro-macos-linux/releases) 取同版 `installer.img` 和 `installer-manifest.json`，分别核对发布元数据的 SHA-256，再按清单核对机型、版本和镜像。用数据线连接装有 Fastboot 的电脑。进入引导程序 Fastboot，在下载目录临时启动。**禁止刷入 `boot_a`。**
+1. 仅限 `piano`。确认已解锁、Android A 能独立启动、OTA 合并已结束、两颗电量计均 ≥30%、安装时可用内存至少 3 GiB。按[平板检查](docs/INSTALL.md#准备)核对 Fastboot 序列号 `SERIAL`、型号和槽位。已有样机是 16 GB / 512 GB、BOE 3200×2136。CSOT 及其他容量组合需另验。
+2. 从 [piano 发布页](https://github.com/counhopig/xiaomipad-8pro-macos-linux/releases) 取同版 `installer.img` 和 `installer-manifest.json`，分别核对发布元数据的 SHA-256，再按清单核对机型、版本和镜像。按[安装与恢复](docs/INSTALL.md)临时启动、核对清除范围，或按需刷新 EFI 安装器。只有机主可在平板最终确认页长按两秒开始写入。
+3. 安装器联网取得配套公开组件及 Apple 恢复镜像所需成员，在本机组装 macOS 27.3（26C62，Mac17,11 内核集合）和[清单中的本机模块](boards/piano/kc-modules.txt)。机主固件从 `super`、`modem_a`、`bluetooth_a` 只读采集，配合 `persist` 和本机信息校准。完成后分别检查 macOS 冷启动、Android A 和槽位状态。
 
-```sh
-fastboot -s "$SERIAL" boot installer.img
-```
+[构建指南](docs/BUILD.md)区分六文件公开目录、另发的安装器镜像与清单，以及私有产物。公开件不带 Apple 资产、专有固件或密钥。私有安装包须匹配实际磁盘布局。既有安装先读[升级](docs/INSTALL.md#升级)，分开判断 System/Preboot、引导和 ESP，再单独授权主机执行。PianoStatus 仅提示版本，Apple 系统更新不受支持。
 
-3. 等待平板显示安装界面。核对设备和版本，选择双启动或另给 Linux 预留空分区，分配空间，选择地区和管理员账户，连接 Wi-Fi。核对「将清空」和「保留」，仅机主在最终确认页**长按 2 秒**开始写入。接好电源。触控、网络或校验失败时停止，按[安装与恢复](docs/INSTALL.md)转主机检查。
-4. 安装器联网取得配套公开组件及 Apple 恢复镜像所需成员，在本机组装 macOS 27.3（26C62，Mac17,11 内核集合）和 [34 个本机模块](boards/piano/kc-modules.txt)。机主固件从 `super`、`modem_a`、`bluetooth_a` 只读采集，配合 `persist` 和本机信息校准。完成后分别检查 macOS 冷启动、Android A 和槽位状态。
+[实验性 Wi-Fi OTA](docs/WIFI-OTA-DESIGN.md) 仅支持只读 SSH 诊断（`write_provider=unsupported`、`can_stage=false`、`trial=NULL`），不能暂存更新、写入 ESP 或启动 NEXT。
 
-```text
-机主 → 核验同版 installer.img → 平板触控确认 → 在 UFS 上安装
-主机 → 核验预编译组件或从源码构建 → 私有安装包 → 新装或重装预览后停止
-已有系统 → 同 macOS 构建且检查通过可在平板更新 → 跨构建或需重建引导则交主机
-```
-
-[构建指南](docs/BUILD.md)区分六文件公开目录、另发的安装器镜像与清单，以及私有产物。公开件不带 Apple 资产、专有固件或密钥。私有安装包须匹配实际磁盘布局。既有安装先读[升级](docs/INSTALL.md#升级)，分开判断 System/Preboot、引导和 ESP，再单独授权主机执行。PianoStatus 直接读取 main 的 `CHANGELOG.md` 和 `CHANGELOG.en.md` 提示版本，不安装更新。平板安装器另查发布资产。Apple 系统更新不受支持。
-
-**从电脑补装或更新 EFI 入口。** 已安装 macOS、A 槽正常且没有中断的安装或更新时，进入引导加载器 Fastboot。请选择支持 USB 独占启动且先于触屏初始化确认 EFI 的版本。主机会联网读取 GitHub 对应版本的发布元数据，核对两个本地文件后临时启动 USB 独占副本。EFI 使用原始镜像中的已验证部件。无需安装包。
-
-```sh
-python3 tools/install update-installer --serial "$SERIAL" \
-  --installer-image installer.img --installer-manifest installer-manifest.json
-```
-
-默认只预览并返回 Fastboot。核对版本与可用空间后，在同一命令末尾加 `--execute`，仅发布到 `macos_esp`。命令不改 GPT、`boot_a`、`super` 或 `disk.img`。重启后在 UniXNU 选择「安装与更新」。EFI 确认先于触屏初始化。缺少校准缓存且 Android 快照未合并时，触屏仍可能不可用。请保留回退文件，在 Android 中处理 OTA。
+代理和评审仅用隔离的无密钥输入。机主私有构建可能自动读取本地密钥并计算摘要。详见[构建参数](docs/BUILD.md)。`boot` 和 `desktop` 默认 300 秒后复位，持续运行需传 `--reset-after 0`。`bundle` 内部已设置该值，拒绝外部传入。
 
 ## v2.0.0 真机验证
 
@@ -97,7 +82,7 @@ python3 tools/install update-installer --serial "$SERIAL" \
 
 ## 上游项目与致谢
 
-本项目直接基于以下三个核心开源仓库整合移植，特此致谢：
+感谢以下三个开源项目及[上游赞助者](SPONSORS.md)的支持。
 
 1. **[`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos)**（移植基于 `v0.11.0`，TurnipMetal 1.0.0 来自 `b3a3e7f5`）
    - 提供完整的纯 Linux + Docker XNU 工具链、KernelCollection 链接器、ADT 生成、系统盘构建/签名/信任缓存管线、安装框架以及共享 SM8750 SoC 驱动架构、TurnipMetal 和 Adreno 830 驱动。
@@ -115,13 +100,9 @@ python3 tools/install update-installer --serial "$SERIAL" \
 - [PianoPower](drivers/soc/power/README.md) 桌面默认 `piano-power-policy=1`。公开无密钥版保留 5 V、符合条件的 9/12 V 固定 PD、QC、9 V PPS、充电上限和旁路。SC8541 电荷泵默认关闭。显式开启 `piano-power-cp=1` 且通过电源与温控检查后，标准 PPS 2:1 电源预算上限为 5000 mA。仅小米 MiPPS 5 A → 6 A 扩展需本地 `mipps_keys_local.h`、兼容适配器和认证成功，上限 6000 mA。`piano-power-mipps=0` 可禁认证。
 - Iris VPU 3.5 默认启用 VideoToolbox。8 位编码支持 8K 级尺寸和客户端低延迟码率控制。最多 16 路共享宏块与吞吐预算。所有 kext（含平台及相机）以 `-Werror -Wframe-larger-than=2048` 限制单帧，不能保证整个调用栈安全。
 - **PianoStatus 与 PianoBootMailbox**
-  - PianoStatus 的 Liquid Glass 控制中心分为概览、供电和硬件三页。概览可配置启动切换，供电显示功率和双电池，硬件显示 GPU。三页共用「下次启动」提示。
-  - 概览和供电同步显示 80%、85%、100% 和旁路。驱动确认标准预设后隐藏重复说明。不可用、自定义未选中、等待、错误或超时时保留左对齐详情。
-  - 菜单栏读数采用紧凑对称留白。「未限频 · 最高 1100 MHz」中的频率是 GPU 上限。面板隐藏仅有 `--` 的详情行和缺少接口的网络行，已有名称的接口即使流量为零也可显示。未知功率不等于零。
-  - 优先显示实测输入，合格时由驱动合并 Buck 与泵功率。带符号的「电池」是电池净功率。协商档位仅为额定值，泵 ADC 不再相加。
-  - 启动时以驱动回读为准，登录不自动写回。不一致时可点「恢复已保存的设置 · 80%」（数值随设置变化）。硬件页只读显示已注册插件。旋转锁独立控制。
+  - 菜单栏以驱动回读为准，登录时不自动恢复设置。功率读数与充电控制见 [FAQ](docs/FAQ.md)。
   - 确认后请求一次 Android A 或 Fastboot。PMIC `PPID 0x071` 下，Android 请求写 SDAM2 `0x50`，Fastboot 重启原因写 `0x48`。取消重启或重启报错后重开面板，若「下次启动」仍有目标，点「取消」清除并复核。
-  - `piano-osk` 区分可编程鼠标和打字键盘，接入实体键盘盖可抑制误弹。
+  - PianoStatus 可调出 `PianoTouchKeyboard`。支持停靠、横屏分体和仅桌面可用的悬浮布局，触控板模式回到停靠。拖动底部把手后会保存相对位置，旋转时键盘保持在可见区内。
 - **[小米平板上的 TurnipMetal](docs/METAL.md)**。桌面包含一套已签名的驱动包和编译器插件。驱动与内核共用 `gpu_abi.h`，显示和视频编码只等待所读表面的 GPU 写入完成。GPU ABI 为 2，7 是提交方法编号。
   - 默认启用输入预唤醒。最后一次触摸后，GPU 在 300 ms 内请求至少 734 MHz，温控和功耗上限优先。
   - 内核集合、驱动、编译器和信任缓存必须配套，详见[平板验收和回退](docs/METAL.md#平板验收和回退)。
@@ -144,7 +125,7 @@ python3 tools/install update-installer --serial "$SERIAL" \
 | 🟡 | 实验性 USB-C DisplayPort | `sm8750-dp` 默认开启，供社区试用。未接显示器时已连续启动 3 次并验证 `pmset displaysleepnow` 后唤醒。外接显示器和整机睡眠唤醒（`pmset sleepnow`）仍待实测。若 USB-C 转接器或扩展坞影响启动，**先拔掉转接器或扩展坞**，恢复正常启动。随后从双启动 Ubuntu 或 RAM 安装器编辑 `macos_esp` 上的 `EFI/UniXNU/unixnu.toml`，或回退到 `v2.1.1`。在 `id = "macos"` 的 `[[entry]]` 中，若已有 `args`，**在原值的结束引号前追加 ` sm8750-dp=0`**。重复的 `args` 键可能导致加载器无法解析 TOML。仅在该键不存在时添加 `args = "sm8750-dp=0"`。无需重建 `BOOT.BIN` 即可停用 DP 的路径仅在加载器和驱动代码中核对过，尚未在实机上复测。|
 | ✅ | 视频硬编解码（Iris VPU 3.5） | `Sm8750Video`（`sm8750-video=6 sm8750-video-vt=1`），加载 `vpu35_4v.mbn`，已实机验证 PAS 9 鉴权、10/10 休眠唤醒及零拷贝 VideoToolbox 1080p H.264（311/212 fps）与 4K HEVC（213/172 fps）硬件编解码（需复测 TurnipMetal 与 `CVMetalTextureCache`、Core Image 的互操作），已收口 `Bringup::v3()`/`releaseResidentSession()`/VT 消息路径大栈帧根治冷启 `vn_rdwr` 栈溢出 Panic，并补齐 `Sm8750VideoService.bundle`（只读联合挂载 `/System/Library/Video/Plug-Ins` 支持 `VTDecoderXPCService` 沙盒硬解，实机验证 `avc1`/`hvc1`/`av01` 硬解就绪）、16 路并发宏块预算、多路编码与 HEIC 网格解码，静默常规 SMMU 日志并将账本迁至 `IOMalloc`。 |
 | ✅ | 触控屏（NT36532E） | `drivers/board/piano/touch`：默认 SPI2 **19.2 MHz**（`piano-touch-khz=19200`；默认 `piano-touch-bus=0` 下 GENI 失败回退至同引脚 GPIO 模拟 SPI，`--development --boot-arg piano-touch-khz=9600` 用于手动降频）+ GPIO100 双模组识别、BOE 固件 `v0x13` 下载与 HW-CRC 校验；默认纯原生多点直触（`piano-touch-mt=0`，1–10 指直通 `PianoTouchScreen`，不再发布虚拟触控板或旧 `PianoTouchHID` 设备，保留 `piano-touch-mt=1` 显式启用），预分配复用 HID 上报缓冲（`fScreenReportBuf`）并在 `handleReport()` 前触发 GPU slumber 预唤醒；通过 `NativeGopDisplay` publish 通知零轮询绑定 `displayUUID`，默认内置 `piano-touch-flip=2` 修复 BOE 面板 Y 轴方向。公开驱动可从 ESP 读取核验过的本机固件。 显示唤醒后重新学习失效的矩阵基线，避免残留按压帧造成误触（#34）。 |
-| ⚪ | 手写笔 | PR1 仅提供笔报告和解算基础，默认 `piano-touch-stylus=0`。BOE 实机平面转置和 HID Pen 接入仍待 PR2a/PR2b。 |
+| 🟡 | 手写笔 | 默认 `piano-touch-stylus=0`。BOE 可选鼠标事件路径，完整 HID Pen 仍待验证。 |
 | ✅ | WCN7860 | OS4 桌面 `en0` 链路为 2402 Mbps、−25 dBm。`sm8750-wifi-ps=1` · `machdep.sm8750_wifi_ps`。关联后按需启用省电，AWDL 活跃时抑制。蓝牙 H4 已注册，配对和音频串流未经真机验证。 已为 AirDrop 校验 `en0` 父节点、准备 AirLink TX 池，并默认设置 `PINPairingAirDrop = 0`。`piano` 端到端传输仍待实测。 |
 | ✅ | 扬声器与麦克风 | 四路 FourSemi FS19xx 功放（本机 `fs19xx.fsm`）与 VA DMIC 麦克风已实测可用，逐声道定位待复测。 |
 | ✅ | [WN8030](drivers/board/piano/keyboard/README.md) | 三槽触控板。`piano-keyboard-backlight=50` (0–100) · `piano-keyboard-backlight-idle=30` (0–3600 s)。0 秒禁用超时。 |
@@ -155,6 +136,9 @@ python3 tools/install update-installer --serial "$SERIAL" \
 | ✅ | 键盘盖事件与 USB Host | `Sm8750Sensors` 监听 `Sm8750DisplayFollow` 和 `PianoKeyboard` 的 `piano-keyboard-attached`、`piano-keyboard-hall` 属性。USB Host 使用共享 SPI 133 中断，正常会话无固定超时，确认拔出或角色丢失后交还控制器。实机鼠标枚举耗时 0.6 s，1,400 次中断、零轮询。USB 3.2 存储吞吐量仍待测。 |
 | 🟡 | 内置摄像头与闪光灯 | 默认启用 `sm8750-camera=5` 和 `sm8750-torch=2`。[相机](drivers/soc/camera/INTEGRATION.md)使用按需分配的 4 KiB L3 SMMU 页表，本版未实测内置摄像头采集。此前 BOE 样机已通过[闪光灯](drivers/soc/torch/README.md) `on/off/flash` 测试，含 400 mA 硬件定时脉冲。 |
 | ⚪ | Hexagon NPU | macOS 尚无已验证的推理路径。CDSP 保留区与现有传感器和音频内存分配冲突。 |
+| 🟡 | 虚拟化 | 默认安装包不含[独立 Gunyah 工具](docs/GUNYAH.md)。 |
+
+[Goodix 指纹](docs/FAQ.md)的匹配来源无法认证，原生 Touch ID（Route C）已禁用。Route B 默认关闭，仅适用于机主本地图形会话的 `sudo`，保留密码回退，不能解锁屏幕，也没有 SEP 保护。个人桌面构建的 `--fingerprint-helpers` 只暂存助手，不启用认证或录入指纹。`piano-fp-cli doctor` 只查元数据，`validate-assets.pl --report` 离线检查同机同固件的 16 个文件，两者均不能证明实时匹配成功。
 
 BOE 和 CSOT 路径均按启动几何判断 QSEED4 资格，全屏 `VIG0+VIG1 → LM0+LM1`（2×1600）和 4×800 均可。`DMA4+DMA5` 独立硬件光标另需四个混合器。双混合器 BOE 默认 `native-gop-display-hw-cursor=0`，WindowServer 合成光标，仍可直接翻页。
 
@@ -166,14 +150,14 @@ BOE 和 CSOT 路径均按启动几何判断 QSEED4 资格，全屏 `VIG0+VIG1 �
 
 ## 默认账户与内置工具
 
-以下为无自定义配方的新 Data 默认值。
+以下为无自定义配方的新 Data 默认值。账户和工具用法见[入门指南](docs/HOW-TO-START.md)。
 
 | 项目 | 默认值 | 说明 |
 |---|---|---|
 | 默认管理员账户 | **`admin`** | 管理员权限，默认自动登录 |
 | 默认密码 | **`admin`** | 首次进入桌面后请在「系统设置 → 用户与群组」修改 |
 | 设备名称 | `Xiaomi Pad 8 Pro (XXXX)` | LocalHostName 为 `Xiaomi-Pad-8-Pro-XXXX`。后缀取 Wi-Fi MAC 末四位，缺失时由 UUID 派生。 |
-| 菜单栏 | **`PianoStatus.app`** | CPU、内存、网速、输入或电池净功率、协议与温度。充电设置以驱动为准，登录不自动写回，可手动恢复。取消重启后检查「下次启动」。 |
+| 菜单栏 | **`PianoStatus.app`** | 供电、硬件、下次启动与屏幕键盘 |
 | 硬件与传感器检测 | **`HardwareDiag.app`** / `hardware-diag` | 应用可测试触控、按键、显示、音频、Wi-Fi 和 BLE。执行 `hardware-diag --json --bench` 后检查 `metal_test` 和 `storage_bench` 的结果。 |
 
 ---

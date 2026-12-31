@@ -5,12 +5,15 @@
 
 这是使用自编内核和驱动的开发移植，不能提供原厂 Apple 设备的安全保证。请勿在此系统保存敏感数据。
 
-- 仅 root 可打开 `Sm8750Gunyah` 虚拟机连接。请使用可信客体和可丢弃的磁盘镜像。VMM 以 root 身份运行，使用 vmnet 网络，默认可写磁盘，`-r` 才是只读。所有虚拟机的客体与共享内存合计最多预留宿主 RAM 的一半。连接关闭或进程死亡触发清理，资源管理器无法确认收回的页保持锁定并占用配额，直至重启。
+- 旧版 `piano-virt`（`Sm8750Gunyah` type 0）要求 root，使用 vmnet，默认写盘，`-r` 改为只读。
+- [独立 `gh-linux`](docs/GUNYAH.md)（type 1）检查调用任务的 `com.apple.security.hypervisor` 授权。`--disk` 只读，`--disk-rw` 持久写入，`--seed-ro` 另挂只读项目盘。`--share-ro` 只读导出实时目录，目录树不得含秘密、挂载别名或并发写入。网络可选 `gh-nat`。
+- 仅使用可信客体与可丢弃的镜像。所有虚拟机的客体与共享内存合计最多预留宿主 RAM 的一半。连接关闭或进程死亡触发清理，资源管理器无法确认收回的页保持锁定并占用配额，直至重启。
 - 保持引导程序解锁。持久启动使用算法 NONE 的 AVB 哈希页脚。`tools/boot-hook.py --no-android --bundle … --boot-manager …` 生成未封印的开发镜像。发布的 `installer.img` 是填充到 96 MiB 的 Android v2 RAM 镜像，带 AVB SHA-256 页脚（算法 NONE）。这只能校验完整性，不能建立厂商或 Apple 认证启动链，外部签名也无法补足 Apple 信任链。切勿把安装镜像刷入 `boot_a`。带种子的启动使用 `rootauth=0`。
 - [板级配置](boards/piano/board.toml) 使用开发启动策略（`lp-sip0=2`、`lp-sip1=1`），不启用 Apple CTRR，boot manifest hash 为占位值。不能据此宣称完整 SIP、密封启动或 Apple 安全启动保护。
 - 内核集合及信任缓存由本地构建组装，允许项目驱动和图形组件；支持 ad-hoc 签名的 arm64 程序。保留 AMFI 参数不等于恢复原厂信任链，也不表示所有 AMFI 检查都被关闭。
 - 无自定义配方的新 Data 默认 admin/admin 自动登录。构建前配置私有账户和登录选项，或首次登录后立即运行 `passwd` 并单独检查自动登录。保护配方和种子。启动更新保留账户。平板安装器即使选自定义账户也会开启自动登录。仅改密码不会关闭自动登录。
 - 无 Secure Enclave。AppleCredentialManager 使用软件模式（`acm_fastsim=1`）。AppleKeyStore 通过未封印的 ESP 身份包装蓝牙及用户密钥包。丢失 `IDENTITY.BIN` 或 Data 文件可能使配对和钥匙串失效。不提供硬件证明、硬件通行密钥、防重放或硬件隔离。
+- [Goodix 指纹](docs/FAQ.md)的匹配来源无法认证，原生 Touch ID（Route C）已禁用。Route B 默认关闭，仅适用于机主本地图形会话的 `sudo`，保留密码回退，不能解锁屏幕，也没有 SEP 保护。个人桌面构建的 `--fingerprint-helpers` 只暂存助手，不启用认证或录入指纹。`piano-fp-cli doctor` 只查元数据，`validate-assets.pl --report` 离线检查同机同固件的 16 个文件，两者均不能证明实时匹配成功。
 - 软件 SecureToken 需要 root 和 FileVault 权限，控制台验证另需域选择。密码派生使用 100,000 轮 PBKDF2-HMAC-SHA512，访问令牌绑定与软件密钥包包装各自独立。未加密 APFS 使用公开占位包装，无硬件尝试限速。
 - Apple 账户已可登录，但不支持「查找我的 Mac」、FileVault 或 iCloud 高级数据保护。软件密钥包和 SecureToken 无法提供 SEP 支持的 LocalPolicy 和设备所有者凭据。没有持久硬件 NVRAM 控制器，预留的 `macos_nvram` 也不提供此能力。`piano-persist.sh` 仅从 Data 回放部分变量。App Store 下载与 iCloud 同步待验。
 - 锁定查询取决于设备、会话或已解析的用户句柄。`sm8750-keystore-grace-period` 支持立即、限时或禁用锁定。免密解锁要求密钥包仍解锁。密码核对依赖 root 可修改的本地影子记录。带密码更改宽限期时校验会话用户。
@@ -23,6 +26,7 @@
 - 持久 NativeUfs 仅写核实过的 macos APFS 存储。System 只读，RAM 启动时 Data 也可能可写。主机更新还可能写 ESP、boot_a 与 A 槽 GPT 属性。
 - 主机 `tools/install install` 新装和重装只预览。RAM 安装器有独立写盘权限。机主在平板最终确认页长按 2 秒即开始写入，新装清除 Android 用户数据，重装清除 macOS 数据。先在设备外保存个人文件和独立可恢复的原厂备份。跨构建并排替换及已有系统换钩子的 UEFI 试启动交给主机。详见[安装与恢复](docs/INSTALL.md)。
 - 在线安装依赖 GitHub Releases/API、Apple 恢复文件及解密材料。PianoStatus 从 `main` 直接读取双语更新日志用于提示版本和展示说明，不执行安装。
+- [实验性 Wi-Fi OTA](docs/WIFI-OTA-DESIGN.md) 仅支持只读 SSH 诊断（`write_provider=unsupported`、`can_stage=false`、`trial=NULL`），不能暂存更新、写入 ESP 或启动 NEXT。
 - [安装器校时](docs/ARCHITECTURE.md#ram-安装器)只读 PMIC RTC，修改 RAM 系统时间。仅在低于 `CLOCK_FLOOR` 或上次未确认时，首次 HTTPS HEAD 暂缓证书时间检查。两次请求均验证 CA 链、主机名和日期范围并拒绝重定向。设时后须通过全新默认 TLS 握手和 60 秒误差检查。失败时不标记网络就绪，保留 `/run/installer/clock-unconfirmed` 并在条件允许时按单调时钟补偿回滚。此例外不适用于下载。
 - `EFI/DARWIN/firmware/current/COMPLETE` 记录 17 项机主文件的长度与 SHA-256，供后续一致性检查。可写 ESP 上的清单无法证明来源。仅使用本机原厂分区的文件，后续 OTA 仍受路径、结构和长度限制。保密 `/run/installer-setup.log`。
 
@@ -31,6 +35,8 @@
 ## 报告问题
 
 如可用，请走[私密报告](https://github.com/counhopig/xiaomipad-8pro-macos-linux/security/advisories/new)，提供版本、影响与脱敏的最小复现。无响应期限承诺。公开复现不带密钥。严禁打开、读取、复制、粘贴、散列、收集、提交或上传 MiPPS 私有头文件。
+
+代理和评审仅用隔离的无密钥输入。机主私有构建可能自动读取本地密钥并计算摘要。Goodix 仅报脱敏状态。禁止收集、上传或分享 TA、初始化载荷、校准文件、指纹模板或数据库及原始诊断。
 
 机主可在本机核验自己的备份和原厂固件，包括必要的摘要校验。仅分享脱敏的最少几行，移除 SSID、地址、序列号、身份、路径、账户和凭据。报告、评审和发布均不得包含完整日志、诊断归档、备份、固件、校准、Apple 载荷或含密钥产物。只有 [Option A 六个文件与独立安装镜像及清单](docs/BUILD.md#option-a-公开组件)经来源、许可、声明及源码提供复核后才可作为发布候选。
 

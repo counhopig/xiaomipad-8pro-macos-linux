@@ -6,6 +6,9 @@ body:
   - type: markdown
     attributes:
       value: |
+        Goodix 仅报脱敏状态。禁止收集、上传或分享 TA、初始化载荷、校准文件、指纹模板或数据库及原始诊断。
+        Report only sanitized Goodix status. Never collect, upload or share the TA, init payloads, calibration files, fingerprint templates or databases, or raw diagnostics.
+
         提交前请检索现有 [Issues](https://github.com/counhopig/xiaomipad-8pro-macos-linux/issues) 避免重复报告。日志采集方法见 [FAQ：怎么取日志](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/docs/FAQ.md#怎么取日志)；安全漏洞请勿公开提交，请通过 [SECURITY](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/SECURITY.md) 私密渠道报告。
         Please search existing [Issues](https://github.com/counhopig/xiaomipad-8pro-macos-linux/issues) before filing. See [FAQ: How to collect logs](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/docs/FAQ.en.md#how-to-collect-logs) for diagnostics; report security vulnerabilities privately per [SECURITY](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/SECURITY.en.md).
   - type: dropdown
@@ -13,6 +16,9 @@ body:
     attributes:
       label: 受影响子系统 / Affected Subsystem
       options:
+        - 虚拟化 / Virtualization
+        - Goodix 指纹 / Goodix Fingerprint
+        - Wi-Fi OTA 只读诊断 / Wi-Fi OTA Read-Only Diagnostics
         - 启动菜单与安装器 / Boot Manager & Installer
         - 显示、GPU 与桌面合成 / Display, GPU & Compositor
         - 性能、调度与温控 / Performance, Scheduler & Thermal
@@ -38,14 +44,14 @@ body:
     id: route
     attributes:
       label: 操作路径与构建来源 / Operation and build source
-      description: 平板新装、重装、同构建更新或刷新安装器，主机预览、更新或恢复。注明公开预编译或源码构建，以及无密钥版能否复现 / Specify tablet install, reinstall, same-build update or installer refresh, or host preview, update or recovery. Include prebuilt or source and whether a public keyless build reproduces it.
+      description: 平板新装、重装、同构建更新或刷新安装器，主机预览、更新、恢复或只读 SSH 诊断。注明公开预编译或源码构建，以及无密钥版能否复现 / Specify tablet install, reinstall, same-build update or installer refresh, or host preview, update, recovery or read-only SSH diagnostics. Include prebuilt or source and whether a public keyless build reproduces it.
     validations:
       required: true
   - type: input
     id: stage
     attributes:
       label: 故障阶段与脱敏错误码 / Failed stage and sanitized code
-      description: 如涉及暂存更新，请注明目标版本。固件只报代次状态（完整、缺失或未知），不附文件 / Include any staged target version. Report firmware generation status only (complete, missing or unknown). Omit files.
+      description: 仅在实际暂存更新时注明目标版本。只读 SSH 诊断（live-plan）不能暂存。固件只报代次状态（完整、缺失或未知），不附文件 / Include the target version only if an update was staged. Read-only SSH diagnostics (live-plan) cannot stage updates. Report firmware generation status only (complete, missing or unknown). Omit files.
   - type: input
     id: hardware
     attributes:

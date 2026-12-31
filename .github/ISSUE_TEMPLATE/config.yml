@@ -3,4 +3,4 @@ blank_issues_enabled: false
 contact_links:
   - name: 安全问题 / Security vulnerability
     url: https://github.com/counhopig/xiaomipad-8pro-macos-linux/security/advisories/new
-    about: 私密报告漏洞 / Report a vulnerability privately
+    about: 私报渠道可用时请使用，切勿公开提交 / Use private reporting if available. Never file publicly.

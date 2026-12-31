@@ -6,9 +6,12 @@ body:
   - type: markdown
     attributes:
       value: |
+        Goodix 仅报脱敏状态。禁止收集、上传或分享 TA、初始化载荷、校准文件、指纹模板或数据库及原始诊断。
+        Report only sanitized Goodix status. Never collect, upload or share the TA, init payloads, calibration files, fingerprint templates or databases, or raw diagnostics.
+
         在编写大规模或跨模块代码前，请先阅读 [CONTRIBUTING.md](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/CONTRIBUTING.md) 与 [ARCHITECTURE.md](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/docs/ARCHITECTURE.md)，使用本模板对齐架构边界、参照依据与拆分方案，避免实现后返工。
         Read [CONTRIBUTING.en.md](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/CONTRIBUTING.en.md) and [ARCHITECTURE.en.md](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/docs/ARCHITECTURE.en.md) before writing code. Use this RFC to align on ownership, references, and PR splitting up front.
-        设计共识须由人确认。仅提供脱敏证据，设备操作须另行明确授权具体目标和动作。
+        设计共识须由维护者确认。仅提供脱敏证据，设备操作须另行明确授权具体目标和动作。
         Maintainers confirm design agreement. Provide redacted evidence only. Device operations require separate authorization for the exact target and action.
   - type: textarea
     id: gap

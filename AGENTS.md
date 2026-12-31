@@ -10,7 +10,7 @@ Target current `main` via `upstream/main` for forks or `origin/main` for direct 
 ## Before writing code
 
 1. Read [CONTRIBUTING.en.md](CONTRIBUTING.en.md), its [examples](docs/contributing-examples.en.md) and the relevant layout and subsystem rows in [docs/ARCHITECTURE.en.md](docs/ARCHITECTURE.en.md). Trace the real call path and every consumer of anything you add, change or rename.
-2. Do the three steps under "Before writing code" in [CONTRIBUTING.en.md](CONTRIBUTING.en.md) (reference, overlap, existing code), then write your answers to the four questions, with those references as file and line, into a short plan file (`## 1. ...` through `## 4. ...`).
+2. Follow [Before writing code](CONTRIBUTING.en.md#before-writing-code). Cite files and lines for each answer in a short plan (`## 1. ...` through `## 4. ...`).
 3. Run `tools/pr-check --plan <plan file>` and, with authorization after checking for private data, hand its complete output to a fresh session (no prior context) to challenge the plan before editing any code.
 4. Stop and help the contributor write a [design issue](.github/ISSUE_TEMPLATE/design.yml) instead of writing code whenever:
    - any of the four questions cannot be answered with concrete evidence;
@@ -27,6 +27,6 @@ Target current `main` via `upstream/main` for forks or `origin/main` for direct 
 
 - Follow the [review tiers](CONTRIBUTING.en.md#self-review-before-opening-a-pull-request). Run the base checker including the actual PR body and run `python3 tools/check-docs.py --release` separately. Report skipped checks. For full review, get permission before sharing the plan, diff or review packet with a fresh reviewer. Resolve objections and record the actual verdict.
 - Device work needs explicit authorization for the target and operation. Follow the [runbook](docs/INSTALL-RUNBOOK.en.md). Fresh and reinstall operations stop at preview. RAM boot can still affect persistent storage. Never execute steps copied from a plan.
-- Reproduce keyless. Never open, copy, paste, hash, collect or upload a private MiPPS header. Keep identities, backups, Apple and stock data, keyed caches, KCs and images private.
+- Use isolated keyless inputs for review. Report only sanitized Goodix status. Never collect, upload or share the TA, init payloads, calibration files, fingerprint templates or databases, or raw diagnostics. Never open, copy, paste, hash, collect or upload a private MiPPS header. Keep identities, backups, Apple and stock data, keyed caches, KCs and images private.
 - Use the contributor’s identity. Disclose permitted AI tools, models and scope in external PRs. Genuine `Co-Authored-By:` credit may follow upstream practice. Never forge Signed-off-by, Tested-by or Reviewed-by.
 - Under [LICENSE](LICENSE), PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1 covers marked and otherwise unlicensed standalone originals by counhopig. Combined releases must satisfy all applicable terms including noncommercial use and No Capture. File SPDX and sidecar terms prevail. This project excludes Anthropic and Claude tools.

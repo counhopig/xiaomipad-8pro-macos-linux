@@ -6,6 +6,9 @@ body:
   - type: markdown
     attributes:
       value: |
+        Goodix 仅报脱敏状态。禁止收集、上传或分享 TA、初始化载荷、校准文件、指纹模板或数据库及原始诊断。
+        Report only sanitized Goodix status. Never collect, upload or share the TA, init payloads, calibration files, fingerprint templates or databases, or raw diagnostics.
+
         查阅 README 硬件状态、代码、补丁、议题和所有 PR（含草稿）。缺证据、扩大权限或隔离边界、非测试增删超过 300 行或超过两个模块时，按 CONTRIBUTING 先达成设计共识。
         Check README hardware status, code, patches, issues and PRs including drafts. Follow CONTRIBUTING and agree on a design first for missing evidence, wider privilege or containment, over 300 non-test changed lines or more than two modules.
   - type: dropdown
@@ -13,6 +16,9 @@ body:
     attributes:
       label: 能力所属领域 / Capability Domain
       options:
+        - 虚拟化 / Virtualization
+        - Goodix 指纹 / Goodix Fingerprint
+        - Wi-Fi OTA 只读诊断 / Wi-Fi OTA Read-Only Diagnostics
         - 硬件外设与传感器驱动 / Hardware Peripheral & Sensor Driver
         - 图形、显示与多媒体加速 / Graphics, Display & Media Acceleration
         - 电源管理、快充协议与待机续航 / Power, Fast Charging & Standby
@@ -38,5 +44,5 @@ body:
     attributes:
       label: 重复性与合规确认 / Deduplication & Compliance
       options:
-        - label: 已查重并移除私密数据 / I searched hardware status, issues and draft PRs and excluded secrets, firmware and private device data
+        - label: 已检索硬件状态、议题和草稿 PR，并移除秘密、固件和设备隐私数据 / I searched hardware status, issues and draft PRs and excluded secrets, firmware and private device data
           required: true

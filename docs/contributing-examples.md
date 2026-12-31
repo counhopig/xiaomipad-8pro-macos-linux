@@ -14,7 +14,7 @@
 | 通用等待 | `UfsSleepClocks.h:92–106,162–180` 分别核对 bit 15、可投票时钟与忙状态的 2000/200 µs 轮询条件。 |
 | 猜测掌压 | WN8030 报告 0x19 先查 tip 位 0，再查 confidence 掩码 0x04，保留点击取消。见 `Wn8030Piano.h:925–942`。 |
 | HEVC 厂商特判 | 针对码流特征构造失败测试，KC 入选只说明参与链接。 |
-| 常驻轮询 | `Sm8750Bluetooth.cpp:1594–1611` 的 UART14 SPI 461 在 IRQ 缺失、发送排空或接收背压时才用 1 ms 回退。 |
+| 常驻轮询 | `Sm8750Bluetooth.cpp:1594–1611` 的 UART14 SPI 461 在 IRQ 缺失、发送排空或接收背压时才用 1 ms 回退。 当前见 [`Sm8750Bluetooth::run()`](../drivers/soc/bluetooth/Sm8750Bluetooth.cpp) 中的 `sleepInterruptibleMs(1)`。 |
 | 新增默认关闭开关 | `native-ufs-gdsc-sleep` 仍是可选项，默认 0。新增机制需说明硬件条件。 |
 | 兼容占位驱动 | 对虚构的 ExampleDriver 应修复产物生成端，并测试支持的更新路径。 |
 | 自证配置 | 注入错误，验证可观察行为。 |

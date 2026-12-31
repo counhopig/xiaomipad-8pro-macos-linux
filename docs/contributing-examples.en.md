@@ -14,7 +14,7 @@ These design questions and schematic counterexamples come from upstream history 
 | Generic waits | Inspect bit 15, votable branches and busy state for the distinct 2000/200 µs polls in `UfsSleepClocks.h:92–106,162–180`. |
 | Guessing palm contact | For WN8030 report 0x19 check tip bit 0 then confidence mask 0x04 and preserve tap cancellation. See `Wn8030Piano.h:925–942`. |
 | HEVC vendor exceptions | Test a failing bitstream feature. KC inclusion only proves linkage. |
-| Permanent polling | UART14 SPI 461 in `Sm8750Bluetooth.cpp:1594–1611` uses a 1 ms fallback for missing IRQ, TX drain or RX backpressure. |
+| Permanent polling | UART14 SPI 461 in `Sm8750Bluetooth.cpp:1594–1611` uses a 1 ms fallback for missing IRQ, TX drain or RX backpressure. See `sleepInterruptibleMs(1)` in the current [`Sm8750Bluetooth::run()`](../drivers/soc/bluetooth/Sm8750Bluetooth.cpp). |
 | New off-by-default switches | `native-ufs-gdsc-sleep` still defaults to 0. Justify new mechanisms with hardware conditions. |
 | Placeholder compatibility | For a fictional ExampleDriver fix packaging at the producer and test supported updates. |
 | Self-confirming config | Inject a fault and check observable behaviour. |

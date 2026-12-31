@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # 审查提示 / Review prompt
 
-完整评审使用基线规则和示例。先单独运行常规检查与发布文档检查，分享前脱敏并获得授权。
+完整评审使用基线规则和示例。先单独运行常规检查与发布文档检查，向无先前上下文的新会话分享前，先脱敏并获得授权。
 
 Full review uses base rules and examples. Run normal checks and release docs separately. Redact and obtain permission before sharing with a fresh session.
 
@@ -73,7 +73,7 @@ List every non-OK row as an objection in severity order with file and line. Fini
 先说明它针对的失败在真实系统里如何发生。
 采用固定版本的 piano DT 和 Ubuntu 源码、对应 HyperOS 固件证据或同版本原厂 Mac17,11。无法核对时标 NOT CHECKED。
 逐表填写，每项一行。列出 diff 新增或改动的全部项目，不抽样；搜遍整个 diff 之后才能在表下写“无”。
-“结论”一列为 OK、删除、修改或未核对。
+“结论”一列为 OK、DELETE、FIX 或 NOT CHECKED。
 
 T1. 数字：每个新增或改动的常数、延时、睡眠、超时、重试次数、轮询间隔、阈值、余量、大小或限制，包括配置文件里的。
 | 位置（文件:行） | 值 | 所引出处（文件:行、规范条款、数据手册） | 该值在出处中的值和作用 | 结论 |
@@ -95,7 +95,7 @@ T4. 测试：每个新增或改动的测试。
 读出一个配置值再断言该值的测试，测的不是行为。
 按机型、构建和路径区分主机结果与真机证据，列出缺口和跳过项。
 
-T5. 重叠：检索本仓库（寄存器名、地址、属性键、辅助函数、已有补丁文件）、开放的 PR（含草稿）、开放的 issue 和 README 中的硬件支持状态。
+T5. 重叠：检索本仓库（寄存器名、地址、属性键、辅助函数、已有补丁文件）、开放的 PR（含草稿）、issue 和 README 中的硬件支持状态。
 | 已有代码、PR 或 issue | 关系：重复、应在其上构建、或无关 | 检索方法 | 结论 |
 
 T6. 说法：描述和提交说明里的每一项说法，包括修好了什么、测量结果、“已测试”、“遵循 Linux”以及关于性能或功耗的表述。
