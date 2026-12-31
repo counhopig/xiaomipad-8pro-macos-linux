@@ -46,6 +46,12 @@ def manifest(raw):
     return m
 
 
+def verify_signature(raw, key, signature):
+    subprocess.run(['openssl', 'dgst', '-sha256', '-verify', key,
+                    '-signature', signature], input=raw, check=True, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL)
+
+
 def verify(stream, m):
     digest = hashlib.sha256()
     left = m['length']

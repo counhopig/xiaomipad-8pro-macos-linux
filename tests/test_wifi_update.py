@@ -768,6 +768,149 @@ class NextLayout(unittest.TestCase):
             self.check(code)
 
 
+class Plan(unittest.TestCase):
+    diagnose = staticmethod(runpy.run_path(str(DEVICE.with_name('plan.py')))['diagnose'])
+    setUpClass = classmethod(Receipt.setUpClass.__func__)
+
+    def setUp(self):
+        self.disk = NextLayout()
+        self.addCleanup(self.disk.doCleanups)
+        self.disk.setUp()
+        self.disk.build()
+        self.proof = Receipt()
+        self.proof.path = self.path
+        self.proof.setUp()
+        self.capture = dict(STATUS, mailbox=self.proof.mailbox())
+        self.args = dict(before=self.capture, after=self.capture.copy(),
+                         release_key=self.path / 'other.pem', manifest_sig=self.path / 'release.sig',
+                         installer_key=self.path / 'installer.pem', receipt_sig=self.proof.sig,
+                         trusted_floor=6, pinned_uuid=self.disk.uid.hex(), image=self.disk.image,
+                         container_bytes=12288, record_lbas=[46, 47])
+        self.sign()
+
+    def sign(self, size=12288, **changes):
+        payload = DATA[:size]
+        fields = dict(MANIFEST, length=size, sha256=hashlib.sha256(payload).hexdigest())
+        raw = json.dumps({**fields, **changes}).encode()
+        subprocess.run(['openssl', 'dgst', '-sha256', '-sign', 'other', '-out',
+                        self.args['manifest_sig']], cwd=self.path, input=raw, check=True)
+        self.args.update(manifest=raw, payload=payload)
+
+    def run_plan(self, rejected=None, status='fail', **changes):
+        result = json.loads(self.diagnose(**{**self.args, 'receipt': self.proof.raw, **changes}))
+        self.assertIs(result['can_stage'], False)
+        self.assertEqual(result['write_provider'], 'unsupported')
+        self.assertIs(result['diagnostics_passed'], rejected is None)
+        if rejected:
+            self.assertIn(rejected, result['blockers'])
+            self.assertEqual(result['checks'][rejected]['status'], status)
+            self.assertTrue(result['checks'][rejected]['reason'])
+        else:
+            self.assertEqual(result['blockers'], ['capture freshness unverified',
+                                                   'unsupported write provider'])
+            self.assertEqual({c['status'] for c in result['checks'].values()}, {'pass'})
+        return result
+
+    def test_offline(self):
+        def digest():
+            with self.disk.image.open('rb') as stream:
+                return hashlib.file_digest(stream, 'sha256').digest()
+        original = digest()
+        run = subprocess.run
+
+        def openssl(args, **kwargs):
+            self.assertEqual(args[:4], ['openssl', 'dgst', '-sha256', '-verify'])
+            self.assertNotIn('-out', args)
+            return run(args, **kwargs)
+
+        with patch('subprocess.run', side_effect=openssl) as calls, \
+                patch('socket.socket', side_effect=AssertionError):
+            result = self.run_plan()
+            self.assertEqual(calls.call_count, 2)
+            self.run_plan('payload', payload=bytes(12288))
+        self.assertEqual(digest(), original)
+        self.assertEqual(result['provenance']['evidence'], 'mailbox_v1')
+        self.assertEqual(result['geometry']['container_lba'], 566)
+        self.assertEqual(result['installed'], self.proof.fields)
+        self.assertEqual(result['candidate'], json.loads(self.args['manifest']))
+        self.assertEqual(result['trusted_floor'], 6)
+
+    def test_identity(self):
+        self.run_plan('uuid', pinned_uuid='ff' * 16)
+        self.run_plan('uuid', 'unknown', pinned_uuid=None)
+        self.disk.table[16:32] = bytes(reversed(range(16)))
+        self.disk.build()
+        self.run_plan('uuid')
+        self.disk.table[16:32] = self.disk.uid
+        self.disk.build()
+        self.sign(root_code_sha256='d' * 64)
+        other = dict(self.capture, root_code_sha256='d' * 64)
+        self.run_plan('root', before=other, after=other)
+
+    def test_receipt(self):
+        for change in (dict(prev_sha256='d'*64), dict(active_bytes=1),
+                       dict(esp_partition_uuid='ab'*16), dict(root_code_sha256='0'*64)):
+            self.proof.sign(**change)
+            self.run_plan('receipt')
+
+    def test_generation(self):
+        self.run_plan(trusted_floor=5)
+        self.run_plan('receipt', trusted_floor=7)
+        self.run_plan('receipt', 'unknown', trusted_floor=None)
+        for generation in (6, 5):
+            self.sign(generation=generation)
+            self.run_plan('generation')
+        self.sign()
+        stale = dict(self.capture, generation=5)
+        self.run_plan('before', before=stale, after=stale)
+
+    def test_drift(self):
+        self.run_plan('stable', after=dict(self.capture, battery=31))
+        mailbox = self.capture['mailbox']
+        prev = mailbox['prev_boot_evidence']
+        changed = dict(mailbox, prev_boot_evidence=prev[:-1] + b'x')
+        self.run_plan('stable', after=dict(self.capture, mailbox=changed))
+        legacy = dict(mailbox)
+        del legacy['prev_boot_evidence']
+        self.run_plan('receipt', before=dict(self.capture, mailbox=legacy))
+        self.run_plan('receipt', before=dict(self.capture, mailbox=dict(mailbox, trial=True)))
+        self.run_plan('receipt', before=dict(self.capture, mailbox=dict(mailbox, extra=1)))
+        self.run_plan('stable', after=dict(self.capture, mailbox=None))
+        self.run_plan('stable', 'unknown', after=None)
+        self.run_plan('before', before=dict(self.capture, esp_partition_uuid='ff'*16))
+        self.run_plan('after', after=dict(self.capture, extra=True))
+
+    def test_a1(self):
+        for name in ('before', 'after'):
+            for change in (dict(pd=None), dict(battery=None)):
+                self.run_plan(name, 'unknown', **{name: dict(self.capture, **change)})
+            for change in (dict(battery=29), dict(pd=1), dict(battery=True),
+                           dict(attempts=1), dict(version='0.0.0'), dict(known_good=False)):
+                self.run_plan(name, **{name: dict(self.capture, **change)})
+        charging = dict(self.capture, battery=1, pd=True)
+        self.run_plan(before=charging, after=charging)
+
+    def test_authentication(self):
+        self.run_plan('manifest', manifest=self.args['manifest'] + b' ')
+        self.run_plan('receipt', receipt=self.proof.raw + b' ')
+        self.run_plan('manifest', release_key=self.args['installer_key'])
+        self.run_plan('receipt', installer_key=self.args['release_key'])
+        self.run_plan('manifest', 'unknown', release_key=None)
+        self.run_plan('receipt', 'unknown', installer_key=None)
+        self.sign(length=(240 << 20) + 1)
+        self.run_plan('manifest')
+
+    def test_layout(self):
+        self.run_plan('layout', record_lbas=[46, 46])
+        for size in (12289, 12287):
+            self.sign(size)
+            self.run_plan('size')
+        self.sign()
+        self.disk.build(standalone=True)
+        self.run_plan('full_disk', record_lbas=[30, 31], standalone=True)
+        self.run_plan('layout')
+
+
 class Device(unittest.TestCase):
     def test_unknown(self):
         for key in STATUS:

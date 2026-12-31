@@ -29,8 +29,7 @@ def preflight():
     with args.manifest.open('rb') as source:
         raw = source.read(4097)
     m = api['manifest'](raw)
-    subprocess.run(['openssl', 'dgst', '-sha256', '-verify', args.release_key,
-                    '-signature', str(args.manifest) + '.sig'], input=raw, check=True, stdout=subprocess.DEVNULL)
+    api['verify_signature'](raw, args.release_key, str(args.manifest) + '.sig')
     ssh = ['ssh', '-F', '/dev/null', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
            '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'UpdateHostKeys=no',
            '-o', f'UserKnownHostsFile={pin}', '--', args.host, HELPER]
