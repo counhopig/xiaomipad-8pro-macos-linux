@@ -262,6 +262,11 @@ static int launch_guest(int argc, char **argv)
 {
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) return report("signal SIGPIPE", errno);
     const char *path = NULL;
+    if (argc >= 3 && !strcmp(argv[1], "--net-fd")) {
+        if (!net_endpoint(argv[2])) return 2;
+        argc -= 2;
+        argv += 2;
+    }
     int i = 3, seen_cpus = 0;
     for (; i < argc; ++i) {
         if (!hvc && !strcmp(argv[i], "--console")) hvc = 1;
@@ -284,7 +289,7 @@ static int launch_guest(int argc, char **argv)
         } else break;
     }
     if (i != argc) {
-        report("Usage: gh-linux Image initramfs [--cpus 1|2] [--console] [--disk read-only.img | --disk-rw writable.img] [--net-fd N]",
+        report("Usage: gh-linux [--net-fd N] Image initramfs [--cpus 1|2] [--console] [--disk read-only.img | --disk-rw writable.img] (or --net-fd N last)",
                EINVAL);
         return 2;
     }

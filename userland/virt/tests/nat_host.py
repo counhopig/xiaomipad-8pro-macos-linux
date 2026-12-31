@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Compare the sanitized codec with independently constructed wire images."""
 import socket
+import sys
 from contextlib import ExitStack
 from select import select
 from pathlib import Path
@@ -219,39 +220,42 @@ for invalid in (b"", udp[:7], udp[:-1], replace(udp, 0, bytes(2)), replace(udp, 
                 replace(udp, 36, ROUTER), replace(udp, 244, ZERO)):
     drop(ipv4(invalid, ZERO, RIP, proto=17))
 
-with TemporaryDirectory() as tmp:
-    src = Path(__file__).resolve().parents[1] / "gunyah"
-    exe = Path(tmp) / "nat"
-    run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-         "-fno-sanitize-recover=all", "-I", src, src / "frame.c", src / "dhcp.c", "-x", "c", "-", "-o", exe],
-        input=DRIVER.encode(), check=True)
-    # Exercise drops with both exact ASan bounds and ample reply space.
-    roomy = [(frame, status, expected) for frame, status, expected in cases
-             if status == b"D" and len(frame) < 342 and frame[23:24] == b"\x11"]
-    stream = b"".join(pack("!HH", len(frame), max(len(frame), len(expected))) + frame
-                      for frame, _, expected in cases)
-    stream += b"".join(pack("!HH", len(frame), 342) + frame for frame, _, _ in roomy)
-    cases.extend(roomy)
-    short = client(discover)
-    stream += pack("!HH", len(short), 341) + short
-    drop(short)
-    output = check_output([exe], input=stream, timeout=15)
+src = Path(__file__).resolve().parents[1] / "gunyah"
 
-for i, (frame, status, expected) in enumerate(cases):
-    record = status + pack("!H", len(expected)) + expected
-    if not output.startswith(record):
-        raise AssertionError(f"case {i}, input {frame.hex()}, expected {record.hex()}, "
-                             f"got {output[:len(record)].hex()}")
-    if status == b"R" and expected[12:14] == b"\x08\x00":
-        assert checksum(output[17:37]) == bytes(2)
-        body = output[37:len(record)]
-        if output[26] == 17:
-            assert body[6:8] != bytes(2)
-            body = output[29:37] + pack("!HH", 17, len(body)) + body
-        assert checksum(body) == bytes(2)
-    output = output[len(record):]
-assert not output
-print(f"gh-nat passed {len(cases)} wire cases")
+
+def codec():
+    with TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "nat"
+        run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+             "-fno-sanitize-recover=all", "-I", src, src / "frame.c", src / "dhcp.c", "-x", "c", "-", "-o", exe],
+            input=DRIVER.encode(), check=True)
+        # Exercise drops with both exact ASan bounds and ample reply space.
+        roomy = [(frame, status, expected) for frame, status, expected in cases
+                 if status == b"D" and len(frame) < 342 and frame[23:24] == b"\x11"]
+        stream = b"".join(pack("!HH", len(frame), max(len(frame), len(expected))) + frame
+                          for frame, _, expected in cases)
+        stream += b"".join(pack("!HH", len(frame), 342) + frame for frame, _, _ in roomy)
+        cases.extend(roomy)
+        short = client(discover)
+        stream += pack("!HH", len(short), 341) + short
+        drop(short)
+        output = check_output([exe], input=stream, timeout=15)
+
+    for i, (frame, status, expected) in enumerate(cases):
+        record = status + pack("!H", len(expected)) + expected
+        if not output.startswith(record):
+            raise AssertionError(f"case {i}, input {frame.hex()}, expected {record.hex()}, "
+                                 f"got {output[:len(record)].hex()}")
+        if status == b"R" and expected[12:14] == b"\x08\x00":
+            assert checksum(output[17:37]) == bytes(2)
+            body = output[37:len(record)]
+            if output[26] == 17:
+                assert body[6:8] != bytes(2)
+                body = output[29:37] + pack("!HH", 17, len(body)) + body
+            assert checksum(body) == bytes(2)
+        output = output[len(record):]
+    assert not output
+    print(f"gh-nat passed {len(cases)} wire cases")
 
 LOOP = r"""
 #undef bind
@@ -371,7 +375,7 @@ int test_poll(struct pollfd *fds, nfds_t n, int timeout)
     }
     if (millis == 168249) assert(timeout == 1);
     // Let control datagrams advance the fake clock without real sleeps.
-    struct pollfd watched[3 + UDP_SLOTS + TCP_SLOTS];
+    struct pollfd watched[4 + UDP_SLOTS + TCP_SLOTS];
     assert(n + 1 == sizeof watched / sizeof *watched);
     memcpy(watched, fds, n * sizeof *fds);
     watched[n] = (struct pollfd){control, POLLIN, 0};
@@ -489,12 +493,17 @@ static void partial_ack(int guest)
 int main(int argc, char **argv)
 {
     if (argc != 7) return 1;
+    dns_server = inet_addr("1.1.1.1");
+    struct sockaddr_in override = dns_resolver();
+    assert(override.sin_family == AF_INET && override.sin_addr.s_addr == dns_server &&
+           override.sin_port == htons(53));
+    dns_server = 0;
     partial_ack(atoi(argv[1]));
     control = atoi(argv[2]);
     for (int i = 0; i < 4; i++) ports[i] = atoi(argv[i + 3]);
     int before = count();
     struct forward rule = {.fd = -1}, other = {.fd = -1};
-    assert(nat_listen(&rule, 0, 0) && nat_listen(&rule, 1023, 22));
+    assert(nat_listen(&rule, 0, 0));
     assert(!nat_listen(&rule, 0, 22));
     assert(nat_listen(&rule, 0, 23));
     struct sockaddr_in addr;
@@ -506,7 +515,7 @@ int main(int argc, char **argv)
     assert(!getsockopt(rule.fd, SOL_SOCKET, SO_REUSEADDR, &reuse, &len) && reuse);
     assert(nat_listen(&other, ntohs(addr.sin_port), 23) && count() == before + 1);
     assert(write(control, &addr.sin_port, 2) == 2);
-    return nat_loop(atoi(argv[1]), stop, &rule) || rule.fd != -1 || count() != before;
+    return nat_loop(atoi(argv[1]), stop, &rule, 1, -1) || rule.fd != -1 || count() != before;
 }
 """
 
@@ -1381,6 +1390,93 @@ def relay(stack, exe, guest, child, ctrl, command, a, b, server, refused):
             proc.wait()
 
 
+
+def fake_guest():
+    import os
+    import signal
+
+    assert sys.argv[1] == "--net-fd" and sys.argv[3:5] == ["Image", "initrd"]
+    fd = int(sys.argv[2])
+    assert fd >= 3
+    for other in (*range(3, 256), 300):
+        if other != fd:
+            try:
+                os.fstat(other)
+            except OSError:
+                continue
+            raise AssertionError(f"leaked fd {other}")
+    guest = socket.socket(fileno=fd)
+    assert guest.family == socket.AF_UNIX and guest.type == socket.SOCK_DGRAM
+    guest.settimeout(3)
+    supervised = {signal.SIGTERM, signal.SIGINT, signal.SIGCHLD}
+    assert not supervised.intersection(signal.pthread_sigmask(signal.SIG_BLOCK, []))
+    assert all(signal.getsignal(sig) != signal.SIG_IGN for sig in supervised)
+    mode = sys.argv[5]
+    if mode in ("wait", "fatal", "ignore", "wake"):
+        if mode == "ignore":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        print(os.getpid(), flush=True)
+        signal.alarm(8)
+        if mode != "wait":
+            guest.send(b"ready")
+        if mode == "wake":
+            assert guest.recv(1) == b"x"
+            sys.exit(7)
+        signal.pause()
+        raise AssertionError()
+    if sys.argv[5] == "exit":
+        sys.exit(7)
+    for frame in (client(discover), client(request + address + b"\xff")):
+        guest.send(frame)
+        assert guest.recv(2048) == next(reply for q, r, reply in cases if q == frame and r == b"R")
+    question = b"\x07gateway\x05piano\0" + pack("!HH", 1, 1)
+    guest.send(packet(pack("!6H", 42, 256, 1, 0, 0, 0) + question, 4053, RIP, 53))
+    assert guest.recv(2048)[42:] == (pack("!6H", 42, 0x8180, 1, 1, 0, 0) + question +
+                                     pack("!HHHIH", 0xc00c, 1, 1, 0, 4) + RIP)
+    with socket.socket(type=socket.SOCK_DGRAM) as udp, socket.socket() as tcp:
+        for s in udp, tcp:
+            s.settimeout(3)
+            s.bind(("127.0.0.1", 0))
+        guest.send(packet(b"request", port=udp.getsockname()[1]))
+        data, addr = udp.recvfrom(2048)
+        assert data == b"request"
+        udp.sendto(b"response", addr)
+        assert guest.recv(2048)[42:] == b"response"
+        tcp.listen()
+        port = tcp.getsockname()[1]
+        guest.send(segment(2, port=port))
+        peer, _ = tcp.accept()
+        with peer:
+            peer.settimeout(3)
+            syn = guest.recv(2048)
+            assert syn[47] == 18
+            ack = (unpack("!I", syn[38:42])[0] + 1) & 0xffffffff
+            guest.send(segment(16, 0, ack, port=port))
+            guest.send(segment(24, 0, ack, port=port, data=b"test"))
+            assert peer.recv(4, socket.MSG_WAITALL) == b"test"
+            assert guest.recv(2048)[47] == 16
+            for host, target in zip(sys.argv[5:], (22, 23)):
+                with socket.create_connection(("127.0.0.1", int(host)), timeout=3) as ssh:
+                    syn = guest.recv(2048)
+                    port, dst, seq = unpack("!HHI", syn[34:42])
+                    assert syn[47] == 2 and dst == target and syn[26:30] == RIP
+                    ack = (seq + 1) & 0xffffffff
+                    guest.send(segment(18, 0xffffffff, ack, target, RIP, port))
+                    assert guest.recv(2048)[47] == 16
+                    guest.send(segment(24, 0, ack, target, RIP, port, data=b"SSH"))
+                    assert ssh.recv(3, socket.MSG_WAITALL) == b"SSH"
+                    assert guest.recv(2048)[47] == 16
+                    guest.send(segment(4, 3, sport=target, dst=RIP, port=port))
+                    # Let the relay consume RST before host close can generate FIN.
+                    assert not ssh.recv(1)
+
+
+if sys.argv[1:2] == ["--net-fd"]:
+    fake_guest()
+    sys.exit(0)
+
+codec()
 with TemporaryDirectory() as tmp, ExitStack() as stack:
     exe = Path(tmp) / "loop"
     fixture = LOOP.replace("PARTIAL_ACK", ",".join(map(str, segment(16, 0))))
@@ -1401,3 +1497,158 @@ print("gh-nat passed TCP handshake, refusal, reset, filtering, expiry and capaci
 print("gh-nat passed TCP streams, wrap, overlap, ACK bounds, flow control and abort")
 print("gh-nat passed TCP retransmission, persist, FIN, TIME_WAIT and idle expiry")
 print("gh-nat passed loopback forwarding and framed TCP DNS fallback")
+
+# Preserve production filtering and redirect only the final host connect offline.
+REDIRECT = r"""
+#include <arpa/inet.h>
+#include <assert.h>
+int __real_connect(int, const struct sockaddr *, socklen_t);
+int __wrap_connect(int fd, const struct sockaddr *addr, socklen_t len)
+{
+    assert(len == sizeof(struct sockaddr_in));
+    struct sockaddr_in peer = *(const struct sockaddr_in *)addr;
+    assert(peer.sin_addr.s_addr == inet_addr("93.184.216.34"));
+    peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    return __real_connect(fd, (struct sockaddr *)&peer, len);
+}
+
+#include <errno.h>
+#include <poll.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+
+static int interrupted;
+pid_t __real_waitpid(pid_t, int *, int);
+pid_t __wrap_waitpid(pid_t pid, int *status, int options)
+{
+    if (interrupted) {
+        interrupted = 0;
+        errno = EINTR;
+        return -1;
+    }
+    pid_t result = __real_waitpid(pid, status, options);
+    if (result > 0 && getenv("NAT_NO_CHILD")) {
+        errno = ECHILD;
+        return -1;
+    }
+    return result;
+}
+
+int __real_poll(struct pollfd *, nfds_t, int);
+int __wrap_poll(struct pollfd *p, nfds_t n, int timeout)
+{
+    const char *mode = getenv("NAT_FAULT");
+    if (!mode) return __real_poll(p, n, timeout);
+    char buf[5];
+    assert(__real_poll(p, 1, 4000) == 1);
+    assert(recv(p->fd, buf, sizeof buf, 0) == 5 && !memcmp(buf, "ready", 5));
+    if (!strcmp(mode, "wake")) {
+        // Release guest only after stopped(). Neither EINTR nor a timer
+        // may substitute for a byte on the SIGCHLD pipe.
+        assert(send(p->fd, "x", 1, 0) == 1);
+        int rc;
+        do rc = __real_poll(p + n - 1, 1, 3000); while (rc < 0 && errno == EINTR);
+        assert(rc == 1 && (p[n - 1].revents & POLLIN));
+        return rc;
+    }
+    interrupted = 1;
+    errno = ENOMEM;
+    return -1;
+}
+"""
+
+
+def launcher(tmp):
+    import os
+    import signal
+    from subprocess import PIPE
+
+    exe = tmp / "gh-nat"
+    child = tmp / "guest"
+    child.write_text(f'#!{sys.executable} -B\n' + Path(__file__).read_text())
+    child.chmod(0o755)
+    build = ["make", "-B", "-f", src / "nat.mk", "CFLAGS=-fsanitize=address,undefined -fno-sanitize-recover=all"]
+    run(build, cwd=tmp, check=True)
+    cmd = ["--", child, "Image", "initrd"]
+    bad = [(b"expected --", args) for args in ([], ["--"], ["--", ""], [child])]
+    bad.extend([(b"child --net-fd", [*cmd, "--net-fd", "9"]),
+                (b"child --net-fd", [*cmd, "--net-fd=9"]),
+                (b"--dns", ["--dns", "invalid", *cmd]),
+                (b"--dns", ["--dns", "0.0.0.0", *cmd]),
+                (b"--dns", ["--dns", "1.1.1.1", "--dns", "8.8.8.8", *cmd]),
+                (b"duplicate", ["--forward", "2222:22", "--forward", "2222:23", *cmd]),
+                (b"16 --forward", [arg for i in range(17) for arg in ("--forward", f"{3000+i}:22")] + cmd)])
+    bad.extend((b"host:guest", ["--forward", value, *cmd]) for value in
+               ("0:22", "65536:22", "1:0", "1:65536", "a:22", "22:x", ":22", "22:", "22",
+                " 22:1", "+1:1", "-1:22", "1:22:", "0.0.0.0:2222:22", "9999999999999999:1"))
+    for reason, args in bad:
+        result = run([exe, *args], stderr=PIPE, timeout=5)
+        assert result.returncode == 2 and b"Usage: gh-nat" in result.stderr, args
+        assert reason in result.stderr.splitlines()[0], args
+    # Set up inheritable descriptors in a separate process, after Popen closes extras.
+    inherit = """
+import os, sys
+with open(os.devnull) as null:
+    for fd in (9, 300):
+        os.dup2(null.fileno(), fd)
+    os.execv(sys.argv[1], sys.argv[1:])
+"""
+    assert run([sys.executable, "-B", "-c", inherit, exe, *cmd, "exit"], timeout=5).returncode == 7
+    assert run([exe, "--", tmp / "missing"], stderr=PIPE, timeout=5).returncode == 127
+    with socket.socket() as a, socket.socket() as b:
+        for s in a, b:
+            s.bind(("127.0.0.1", 0))
+        x, y = (str(s.getsockname()[1]) for s in (a, b))
+        flags = ["--forward", x + ":22", "--forward", y + ":23"]
+        assert run([exe, *flags, *cmd, "exit"], stderr=PIPE, timeout=5).returncode == 1
+    def block():
+        signals = (signal.SIGTERM, signal.SIGINT, signal.SIGCHLD)
+        signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+        for sig in signals:
+            signal.signal(sig, signal.SIG_IGN)
+
+    for sig in signal.SIGTERM, signal.SIGINT:
+        with Popen([exe, *flags, *cmd, "wait"], stdout=PIPE, preexec_fn=block) as proc:
+            try:
+                assert select([proc.stdout], [], [], 5)[0]
+                pid = int(proc.stdout.readline())
+                parent = Path(f"/proc/{proc.pid}")
+                if parent.exists():
+                    mask = int((parent / "status").read_text().split("SigCgt:")[1].split()[0], 16)
+                    assert mask & (1 << (signal.SIGCHLD - 1))
+                    fds = list((parent / "fd").iterdir())
+                    assert len(fds) == 8
+                    for f in fds:
+                        if int(f.name) > 2:
+                            info = (parent / "fdinfo" / f.name).read_text()
+                            flags_fd = int(info.split("flags:")[1].split()[0], 8)
+                            assert flags_fd & os.O_NONBLOCK and flags_fd & os.O_CLOEXEC
+                proc.send_signal(sig)
+                assert proc.wait(timeout=5) == 128 + sig
+                assert not Path(f"/proc/{pid}").exists()
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=10)
+    (tmp / "redirect.c").write_text(REDIRECT)
+    run([*build, "LDFLAGS=redirect.c -Wl,--wrap=connect,--wrap=poll,--wrap=waitpid"], cwd=tmp, check=True)
+    result = run([exe, *cmd, "exit"], stderr=PIPE, env=dict(os.environ, NAT_NO_CHILD="1"), timeout=5)
+    assert result.returncode == 1 and b"waitpid" in result.stderr
+    for mode, expected in (("wake", 7), ("fatal", 143), ("ignore", 137)):
+        with Popen([exe, *cmd, mode], stdout=PIPE, env=dict(os.environ, NAT_FAULT=mode)) as proc:
+            try:
+                assert select([proc.stdout], [], [], 5)[0]
+                pid = int(proc.stdout.readline())
+                assert proc.wait(timeout=5) == expected, mode
+                assert not Path(f"/proc/{pid}").exists(), mode
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+    run([exe, *flags, "--dns", "1.1.1.1", *cmd, x, y], timeout=10, check=True)
+
+
+with TemporaryDirectory() as tmp:
+    launcher(Path(tmp))
+print("gh-nat passed CLI, descriptor inheritance, child lifetime and guest networking")

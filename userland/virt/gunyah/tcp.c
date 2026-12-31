@@ -374,7 +374,7 @@ static int configure(int fd)
 
 int nat_listen(struct forward *rule, uint16_t host, uint16_t port)
 {
-    if (rule->fd >= 0 || !port || (host && host < 1024)) return -1;
+    if (rule->fd >= 0 || !port) return -1;
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(host),
                                .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     int fd = socket(AF_INET, SOCK_STREAM, 0);

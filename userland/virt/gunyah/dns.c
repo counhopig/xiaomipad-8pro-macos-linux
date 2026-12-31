@@ -10,8 +10,13 @@
 #include <string.h>
 #include <unistd.h>
 
+uint32_t dns_server;
+
 struct sockaddr_in dns_resolver(void)
 {
+    if (dns_server)
+        return (struct sockaddr_in){.sin_family = AF_INET, .sin_port = htons(53),
+                                    .sin_addr.s_addr = dns_server};
 #ifdef NAT_TEST
     extern struct sockaddr_in test_resolver(void);
     struct sockaddr_in peer = test_resolver();

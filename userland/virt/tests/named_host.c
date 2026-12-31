@@ -930,7 +930,7 @@ int main(int argc, char **argv)
         assert(!pipe(feed) && dup2(feed[0], STDIN_FILENO) == STDIN_FILENO);
         char number[32];
         snprintf(number, sizeof number, "%d", pair[0]);
-        char *args[] = {argv[0], argv[1], argv[2], "--net-fd", number,
+        char *args[] = {argv[0], "--net-fd", number, argv[1], argv[2],
                         IS("smp-one") ? "--disk" : "--disk-rw", IS("smp-one") ? "disk.img" : "rw.img",
                         "--console", "--cpus", IS("smp-one") ? "1" : "2", NULL};
         assert(checked_launch(10, args, 0) == !(IS("smp-off") || IS("smp-one")));

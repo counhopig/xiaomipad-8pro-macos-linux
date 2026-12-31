@@ -69,7 +69,9 @@ int tcp_timeout(const struct flow *f, uint64_t now, int limit);
 int tcp_interest(const struct flow *f);
 void tcp_event(struct flow *f, int events, uint64_t now, int guest);
 // Caller owns the connected Unix datagram endpoint.
-// Pass a rule initialized with .fd = -1. The loop consumes its listener.
-int nat_loop(int guest, int (*stop)(void), struct forward *rule);
+enum { NAT_FORWARDS = 16 };
+extern uint32_t dns_server;
+// The loop consumes all count listeners and borrows both other descriptors.
+int nat_loop(int guest, int (*stop)(void), struct forward *rule, int count, int wake);
 
 #endif

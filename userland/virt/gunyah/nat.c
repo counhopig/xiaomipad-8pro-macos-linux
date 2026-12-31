@@ -30,18 +30,20 @@ void nat_close(struct forward *rule)
     rule->fd = -1;
 }
 
-int nat_loop(int guest, int (*stop)(void), struct forward *rule)
+int nat_loop(int guest, int (*stop)(void), struct forward *rule, int count, int wake)
 {
     struct mapping map[UDP_SLOTS];
     struct flow *flows = calloc(TCP_SLOTS, sizeof *flows);
     if (!flows) {
-        nat_close(rule);
+        for (int i = 0; i < count; i++) nat_close(rule + i);
         return -1;
     }
     for (int i = 0; i < TCP_SLOTS; i++) flows[i].fd = -1;
     enum { LISTENER = 1 + UDP_SLOTS + TCP_SLOTS };
-    struct pollfd p[LISTENER + 1] = {{.fd = guest, .events = POLLIN}};
-    p[LISTENER] = (struct pollfd){rule->fd, POLLIN, 0};
+    struct pollfd p[LISTENER + NAT_FORWARDS + 1] = {{.fd = guest, .events = POLLIN}};
+    for (int i = 0; i < count; i++)
+        p[LISTENER + i] = (struct pollfd){rule[i].fd, POLLIN, 0};
+    p[LISTENER + count] = (struct pollfd){wake, POLLIN, 0};
     for (int i = 0; i < UDP_SLOTS; i++) map[i].fd = -1;
     int status = -1;
     for (;;) {
@@ -62,7 +64,7 @@ int nat_loop(int guest, int (*stop)(void), struct forward *rule)
             p[1 + UDP_SLOTS + i] = (struct pollfd){events ? flows[i].fd : -1, events, 0};
             timeout = tcp_timeout(&flows[i], now, timeout);
         }
-        if (poll(p, LISTENER + 1, timeout) < 0) {
+        if (poll(p, LISTENER + count + 1, timeout) < 0) {
             if (errno == EINTR) continue;
             break;
         }
@@ -85,17 +87,21 @@ int nat_loop(int guest, int (*stop)(void), struct forward *rule)
         }
         for (int i = 0; i < TCP_SLOTS; i++)
             tcp_event(&flows[i], p[1 + UDP_SLOTS + i].revents, now, guest);
-        if (p[LISTENER].revents & (POLLERR | POLLHUP | POLLNVAL)) break;
-        if (p[LISTENER].revents & POLLIN) tcp_accept(rule, flows, now, guest);
+        for (int i = 0; i < count; i++) {
+            int events = p[LISTENER + i].revents;
+            if (events & (POLLERR | POLLHUP | POLLNVAL)) goto done;
+            if (events & POLLIN) tcp_accept(rule + i, flows, now, guest);
+        }
         if (p[0].revents & POLLIN) input(guest, map, flows, now);
     }
+done:
     for (int i = 0; i < UDP_SLOTS; i++)
         if (map[i].fd >= 0) close(map[i].fd);
     for (int i = 0; i < TCP_SLOTS; i++) {
         if (flows[i].fd >= 0) close(flows[i].fd);
         free(flows[i].dns);
     }
-    nat_close(rule);
+    for (int i = 0; i < count; i++) nat_close(rule + i);
     free(flows);
     return status;
 }
