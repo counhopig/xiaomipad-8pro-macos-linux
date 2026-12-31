@@ -149,6 +149,14 @@ struct Undo {
   bool votes = false;
 };
 
+template <unsigned N> unsigned retainedMask(const bool (&owned)[N])
+{
+  static_assert(N <= 32);
+  unsigned mask = 0;
+  for (unsigned i = 0; i < N; ++i) if (owned[i]) mask |= 1u << i;
+  return mask;
+}
+
 template <class O>
 class Session {
  public:
@@ -317,7 +325,7 @@ class Session {
     for (const auto &pin : kPins) {
       if (pa != tlmmCfg(pin.gpio) && pa != tlmmIo(pin.gpio)) continue;
       const uint32_t mask = pa == tlmmIo(pin.gpio) ? kTlmmOut : UINT32_MAX;
-      if ((ops.rd(pa) ^ v) & mask) { ++r_.offWarnings; return false; }
+      if ((ops.rd(pa) ^ v) & mask) { offWarning(what, pa); return false; }
     }
     return true;
   }
@@ -426,7 +434,7 @@ class Session {
   {
     const uint32_t v = ops.rd(cbcr);
     if (!put(cbcr, v & ~kCbcrEnable, what)) return;
-    if (!poll(cbcr, kCbcrClkOff | kCbcrEnable, kCbcrClkOff, kBranchPollUs)) ++r_.offWarnings;
+    if (!poll(cbcr, kCbcrClkOff | kCbcrEnable, kCbcrClkOff, kBranchPollUs)) offWarning(what, cbcr);
   }
   // GCC's camera branches: CLK_ENABLE set where clear; then, by Linux's rule, a hardware-gated branch (HW_CTL: the tablet's camera
   // and MCLK-controller AHB, c1 2026-11-12) counts as on without a CLK_OFF wait (it reads CLK_OFF set while idle); any other must
@@ -440,7 +448,7 @@ class Session {
     const uint32_t v = ops.rd(kGcc + off);
     const bool ok = allowed() && (branchEnabled(v) || put(kGcc + off, v | kCbcrEnable, what));
     u_.gcc[i] = ok && !branchEnabled(v);
-    if (!ops.gccLock(false)) { ++r_.offWarnings; return false; }
+    if (!ops.gccLock(false)) { offWarning("GCC unlock", off); return false; }
     if (!ok) return false;
     if (branchHwGated(v)) return true;
     return poll(kGcc + off, kCbcrClkOff, 0, kBranchPollUs);
@@ -448,10 +456,10 @@ class Session {
   void gccBranchOff(unsigned i, uint32_t off, const char *what)
   {
     if (!u_.gcc[i]) return;
-    if (!ops.gccLock(true)) { ++r_.offWarnings; return; }
+    if (!ops.gccLock(true)) { offWarning("GCC lock", off); return; }
     if (put(kGcc + off, ops.rd(kGcc + off) & ~kCbcrEnable, what) && !branchEnabled(ops.rd(kGcc + off)))
       u_.gcc[i] = false;
-    if (!ops.gccLock(false) || u_.gcc[i]) ++r_.offWarnings;
+    if (!ops.gccLock(false) || u_.gcc[i]) offWarning(what, off);
   }
 
   // An RCG to a configuration (the shared-RCG way: the root forced on for the switch, then released): CFG's source/divider/mode,
@@ -474,7 +482,7 @@ class Session {
       if (ok && mnd) ok = ops.rd(base + kRcgM) == m && ops.rd(base + kRcgN) == n && ops.rd(base + kRcgD) == d;
     }
     if (!put(base, ops.rd(base) & ~kRcgRootEn, "RCG CMD: ROOT_EN released") || (ops.rd(base) & kRcgRootEn)) {
-      ++r_.offWarnings; // Even a root already configured for XO was forced on.
+      offWarning("RCG root release", base); // Even a root already configured for XO was forced on.
       return false;
     }
     return ok;
@@ -542,7 +550,7 @@ class Session {
     if (vote) {
       // The enable may have reached the PMIC before an RPMh timeout.
       if (vote == -60 && focusOrderedRail(i) && !rec.found.enabled()) u_.rail[i] = true;
-      else if (vote != -16) ++r_.offWarnings; // Only a busy DRV-2 is known not to have sent it.
+      else if (vote != -16) offWarning("enable vote", i); // Only a busy DRV-2 is known not to have sent it.
       return fail(step, Failure::rail);
     }
     rec.ours = true;
@@ -556,6 +564,11 @@ class Session {
     if (now.mv + 8 < kRails[i].mv || now.mv > kRails[i].mv + 8) return fail(step, Failure::railVoltage);
     return true;
   }
+  void offWarning(const char *reason, uint64_t resource = 0)
+  {
+    ++r_.offWarnings;
+    ops.note("checkpoint step=240 sensor=%u failure=%s resource=%#llx", rear_ ? 1 : 2, reason, (unsigned long long)resource);
+  }
   void railOff(unsigned i)
   {
     if (!u_.rail[i]) return;
@@ -563,14 +576,31 @@ class Session {
     int rc = ops.vrm(i, &off, 1);
     if (rc && focusOrderedRail(i)) rc = ops.vrm(i, &off, 1);
     if (rc) {
-      ++r_.offWarnings;
+      offWarning("disable vote", i);
       return;
     }
-    RailState now;
-    if (ops.pmic(i, now) || !now.read) { ++r_.offWarnings; return; }
-    r_.rails[i - railFirst()].off = now;
-    if (now.enabled() || now.ready()) { ++r_.offWarnings; return; }
-    u_.rail[i] = false;
+    // COM8 14106-7: ldoi1 completed in 0 ms with STATUS1=87, EN_CTL=00. The observer samples
+    // STATUS1 before EN_CTL. Allow one fresh sample at railOn's 1 ms spacing (ldob6/7 were
+    // clear after 1 ms on that stop). This is a verification budget, not a PMIC fall-time spec.
+    for (unsigned sample = 1; sample <= 2; ++sample) {
+      RailState now;
+      if (ops.pmic(i, now) || !now.read) {
+        offWarning("SPMI read", i);
+        return;
+      }
+      r_.rails[i - railFirst()].off = now;
+      if (!now.en && !now.ready()) {
+        u_.rail[i] = false;
+        return;
+      }
+      if (now.en || sample == 2) {
+        ++r_.offWarnings;
+        ops.note("checkpoint step=240 sensor=%u failure=%s rail=%s status=%02x en=%02x sample=%u", rear_ ? 1 : 2,
+                 now.en ? "EN_CTL nonzero" : "VREG_OK timeout", kRails[i].cmdDb, now.status, now.en, sample);
+        return;
+      }
+      ops.msleep(1);  // d7513725 CameraPower.h railOn() sample interval, COM8 14101-14107 above.
+    }
   }
   unsigned railFirst() const { return rear_ ? kRailRearVddd : kRailFrontVddio; }
   bool focusRailReady(unsigned i, const RailState &on) const
@@ -631,7 +661,7 @@ class Session {
     put(p + kPllRivianUserCtl, ops.rd(p + kPllRivianUserCtl) & ~7u, "MCLK PLL0 USER_CTL: outputs off");
     put(p + 4, 0, "MCLK PLL0 OPMODE: standby");
     if (ops.rd(p + kPllOpmode) || (ops.rd(p) & kPllOutctrl) || (ops.rd(p + kPllRivianUserCtl) & kPllOutputs))
-      ++r_.offWarnings;
+      offWarning("MCLK PLL", p);
     else u_.pll = false;
   }
   bool mclkOn(int step)
@@ -685,7 +715,7 @@ class Session {
     if (u_.mclkRcg) {
       const bool mnd = (rear_ && opt.mclk24) || rcgMode(u_.mclkWords[0]) != 0 || rcgMode(ops.rd(rcg + kRcgCfg)) != 0;
       if (!rcgSet(rcg, u_.mclkWords[0] & kRcgCfgMask, mnd, u_.mclkWords[1], u_.mclkWords[2], u_.mclkWords[3], "MCLK RCG CFG: as found"))
-        ++r_.offWarnings;
+        offWarning("MCLK RCG", rcg);
       u_.mclkRcg = false;
     }
     pllOff();
@@ -719,11 +749,11 @@ class Session {
     const uint64_t g = kCamCc + kGdscTitanTop;
     if (u_.titan) {
       put(g, ops.rd(g) | kGdscCollapse, "TITAN_TOP GDSCR: collapse");
-      if (!poll(g + kGdscCfg, kGdscCfgDownDone, kGdscCfgDownDone, kGdscPollUs)) ++r_.offWarnings;
+      if (!poll(g + kGdscCfg, kGdscCfgDownDone, kGdscCfgDownDone, kGdscPollUs)) offWarning("TITAN collapse", g);
       // Collapsed again: the word as found (its wait values and RETAIN_FF), when it was found collapsed.
       if (u_.titanFound & kGdscCollapse) put(g, u_.titanFound, "TITAN_TOP GDSCR: as found (collapsed)");
       const uint32_t mask = kGdscCollapse | kGdscPwrOn | kGdscRetainFf | kGdscHwControl | kGdscSwOverride | kGdscWaitMask;
-      if ((u_.titanFound & kGdscCollapse) && ((ops.rd(g) ^ u_.titanFound) & mask)) ++r_.offWarnings;
+      if ((u_.titanFound & kGdscCollapse) && ((ops.rd(g) ^ u_.titanFound) & mask)) offWarning("TITAN restore", g);
       u_.titan = false;
     }
     const uint32_t critical[4] = {kCcDrvAhb, kCcDrvXo, kCcGdscClk, kCcSleepClk};
@@ -768,10 +798,10 @@ class Session {
     if (u_.cci0) branchOff(kCamCc + kCcCci0, "CCI0 branch off");
     if (u_.cci0Rcg && !rcgSet(kCamCc + kCcCci0Rcg, u_.cci0Words[0] & kRcgCfgMask, rcgMode(u_.cci0Words[0]) != 0,
                               u_.cci0Words[1], u_.cci0Words[2], u_.cci0Words[3], "CCI0 RCG CFG: as found"))
-      ++r_.offWarnings;
+      offWarning("CCI0 RCG");
     if (u_.topAhb) branchOff(kCamCc + kCcCamTopAhb, "camera top AHB branch off");
     if (u_.slowAhbRcg && !rcgSet(kCamCc + kCcSlowAhbRcg, u_.slowAhbCfg & kRcgCfgMask, false, 0, 0, 0, "slow AHB RCG CFG: as found"))
-      ++r_.offWarnings;
+      offWarning("slow AHB RCG");
     u_.cci0 = u_.cci0Rcg = u_.topAhb = u_.slowAhbRcg = false;
   }
 
@@ -832,7 +862,7 @@ class Session {
   {
     if (u_.cciUp) {
       cci_.quiesce(u_.cciIrqMask);
-      if (ops.rd(kCci0 + kCciIrqMask) != u_.cciIrqMask) ++r_.offWarnings;
+      if (ops.rd(kCci0 + kCciIrqMask) != u_.cciIrqMask) offWarning("CCI IRQ mask");
       else u_.cciUp = false;
     }
     pinRestore(sdaPin());
@@ -988,7 +1018,7 @@ class Session {
     gccBranchOff(1, kGccCameraXo, "GCC camera XO off (as found)");
     gccBranchOff(0, kGccCameraAhb, "GCC camera AHB off (as found)");
     if (u_.votes) {   // CAMCC's domains last, as Linux's runtime suspend drops them after the clocks
-      if (ops.mmRails(false)) ++r_.offWarnings;
+      if (ops.mmRails(false)) offWarning("MM rails");
       else u_.votes = false;
     }
     bool clean = !r_.offWarnings;
@@ -996,6 +1026,10 @@ class Session {
     for (bool b : u_.rail) clean = clean && !b;
     for (bool b : u_.pin) clean = clean && !b;
     r_.cleanOff = clean && !u_.titan && !u_.mclkBranch && !u_.pll && !u_.cciUp && !u_.votes;
+    if (!r_.cleanOff)
+      ops.note("checkpoint step=240 sensor=%u clean=0 warnings=%u gcc=%x rails=%x pins=%x titan=%u mclk=%u pll=%u cci=%u votes=%u",
+               rear_ ? 1 : 2, r_.offWarnings, retainedMask(u_.gcc), retainedMask(u_.rail), retainedMask(u_.pin),
+               u_.titan, u_.mclkBranch, u_.pll, u_.cciUp, u_.votes);
     checkpoint(kStepDown);
   }
 

@@ -2036,6 +2036,7 @@ class Stream {
       put(cbcr, ops.rd(cbcr) & ~kCbcrEnable, kL3Branches[i].name);
       if (kL3Branches[i].halt && !poll(cbcr, kCbcrClkOff, kCbcrClkOff, kBranchPollUs)) {
         ++r_.offWarnings;
+        ops.note("checkpoint step=340 branch stop timeout=%#llx", (unsigned long long)cbcr);
         if (branchOf(i) == kCcIfeLite) ifeLiteOff = false;
       }
       u_.branch[i] = false;
@@ -2077,6 +2078,11 @@ class Stream {
     for (bool b : u_.branch) r_.cleanOff = r_.cleanOff && !b;
     for (bool b : u_.rcg) r_.cleanOff = r_.cleanOff && !b;
     r_.cleanOff = r_.cleanOff && pixOff && !u_.pixWm && !u_.pixCsid;
+    if (!r_.cleanOff)
+      ops.note("checkpoint step=340 sensor=%u clean=0 power-clean=%u branches=%x rcgs=%x mm1=%u axi=%u unlock-failed=%u pll=%u route=%u dma=%u "
+               "stream=%u phy=%u wm=%u pix-off=%u pix-wm=%u pix-csid=%u", rear_ ? 1 : 2, s.result().cleanOff,
+               retainedMask(u_.branch), retainedMask(u_.rcg), u_.mm1, u_.hfAxi, u_.gccUnlockFailed, u_.pll, u_.route, u_.dma,
+               u_.streaming, u_.phy, u_.wm, pixOff, u_.pixWm, u_.pixCsid);
     ops.note("checkpoint step=340 sensor=%u route-released=%u dma-returned=%u clean=%u hf-axi=%08x", rear_ ? 1 : 2,
              !u_.route, r_.bufferFreed, r_.cleanOff, ops.rd(kGcc + kGccCameraHfAxi));
   }
@@ -2178,6 +2184,7 @@ class Stream {
       put(cbcr, ops.rd(cbcr) & ~kCbcrEnable, "pix branch: off");
       if (i < kPixBranchOwn && !poll(cbcr, kCbcrClkOff, kCbcrClkOff, kBranchPollUs)) {
         ++r_.offWarnings;
+        ops.note("checkpoint step=340 pix branch stop timeout=%#llx", (unsigned long long)cbcr);
         if (i == 2) mainOff = false;
       }
       u_.pixBranch[i] = false;

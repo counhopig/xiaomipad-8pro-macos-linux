@@ -1795,7 +1795,7 @@ void Sm8750Camera::serveLive(uint32_t sensor)
   gLiveStatus.smmuFault = result ? result->fault.fsr & iova::kFsrFaults : 0;
   gLiveStatus.aeSamples = result ? result->aeCount : 0;
   gLiveStatus.state = !result || result->ok ? kPianoCameraStopped : kPianoCameraFailed;
-  if (!gLiveStatus.cleanOff || gLiveStatus.guardFault || gLiveStatus.smmuFault) gHardwareUnsafe = true;
+  latchLiveUnsafe(gHardwareUnsafe, gLiveStatus);
   const bool fastFell = result && result->burstFallback;
   if (fastFell) __atomic_store_n(&gFastFellBack, 1u, __ATOMIC_RELAXED);
   // A pixel-path stream that failed without ever producing a frame: this boot goes on with the RAW path (LiveMode answers 0 from

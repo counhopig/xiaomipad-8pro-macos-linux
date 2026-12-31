@@ -13,6 +13,7 @@
 //   - the sensor tables' header (generated from data/camera by the build) against data/camera/MANIFEST's counts.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../PianoKeyboard -I<gen> camera_host.cpp -o /tmp/camera_host && /tmp/camera_host
 #include "CameraPower.h"
+#include "CameraLiveArbiter.h"
 #include "CameraRpmh.h"
 #include "CameraSurvey.h"
 #include "CameraStream.h"
@@ -1597,6 +1598,10 @@ struct TestOps {
   uint64_t nowUs() { return b.now; }
   void msleep(unsigned ms) { udelay(ms * 1000); }
   int vrm(unsigned rail, const VrmCmd *cmds, unsigned n) { return b.vrm(rail, cmds, n); }
+  unsigned settlingRail = kRailCount, offReads = 0;
+  uint64_t firstOffUs = 0;
+  uint8_t stuckEnable = 0;
+  bool stuckReady = false, failSecondRead = false;
   int pmic(unsigned rail, RailState &r)
   {
     r = RailState();
@@ -1609,6 +1614,12 @@ struct TestOps {
     r.mv = uint16_t(vs[0] | vs[1] << 8);
     r.mode = me[0];
     r.en = me[1];
+    if (rail == settlingRail && !r.en) {
+      if (++offReads == 1) firstOffUs = nowUs();
+      if (failSecondRead && offReads == 2) return -5;
+      r.status = stuckReady || nowUs() - firstOffUs < 1000 ? 0x87 : 0x03;
+      r.en = stuckEnable;
+    }
     r.read = true;
     return 0;
   }
@@ -3268,6 +3279,41 @@ static void testFocusFailSoft()
   }
 }
 
+static void testRailSettle()
+{
+  enum Case { transient, enabled, lowBit, ready, unreadable };
+  for (auto fault : {transient, enabled, lowBit, ready, unreadable}) {
+    for (unsigned rail = kRailRearVddd; rail <= kRailFrontDvdd; ++rail) {
+      if (fault != transient && rail != kRailRearVddd) continue;
+      L3Rig r;
+      StreamOptions opt;
+      opt.live = opt.pix = opt.rearFocus = true;
+      opt.pattern = false;
+      r.ops.liveLimit = 2;
+      r.ops.settlingRail = rail;
+      r.ops.stuckEnable = fault == enabled ? 0x80 : fault == lowBit ? 1 : 0;
+      r.ops.stuckReady = fault == ready;
+      r.ops.failSecondRead = fault == unreadable;
+      const auto res = r.run(rail < kRailFrontVddio ? Sensor::rear : Sensor::front, opt);
+      CHECK(res.bufferFreed && !res.failedStep && r.b.violations.empty());
+      CHECK(res.ok == (fault == transient) && res.cleanOff == res.ok);
+      CHECK(r.ops.offReads == (r.ops.stuckEnable ? 1u : 2u));
+      if (fault == ready) CHECK(r.ops.logIndex("checkpoint step=240 sensor=1 failure=VREG_OK timeout rail=ldoi1 status=87 en=00 sample=2") >= 0);
+      if (r.ops.stuckEnable) CHECK(r.ops.logIndex("checkpoint step=240 sensor=1 failure=EN_CTL nonzero rail=ldoi1") >= 0);
+      if (fault != transient) CHECK(r.ops.logIndex("checkpoint step=340 sensor=1 clean=0 power-clean=0") >= 0);
+      PianoCameraLiveStatus status{};
+      status.cleanOff = res.cleanOff;
+      LiveGate gate{};
+      gate.serving = true;
+      latchLiveUnsafe(gate.unsafe, status);
+      status.cleanOff = true;
+      latchLiveUnsafe(gate.unsafe, status);
+      CHECK(gate.unsafe == (fault != transient));
+      CHECK(admitLive(gate, LiveRing{}) == (fault == transient ? LiveAdmit::start : LiveAdmit::refuse));
+    }
+  }
+}
+
 static void testFocusGuards()
 {
   enum Case { off, front, gpio, externalVio, blind, vioVoteFailure, vioEnableTimeout, vioDisableFailure, cancelBeforeFrame };
@@ -4796,6 +4842,7 @@ int main()
   testFocusSweep();
   testLiveFocus();
   testFocusFailSoft();
+  testRailSettle();
   testFocusGuards();
   testIsp();
   testLiveStream();

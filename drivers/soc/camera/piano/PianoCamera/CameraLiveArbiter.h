@@ -34,6 +34,11 @@ struct LiveGate {
   bool superseded;      // another Start took the pipeline while this one waited
 };
 
+inline void latchLiveUnsafe(bool &unsafe, const PianoCameraLiveStatus &status)
+{
+  if (!status.cleanOff || status.guardFault || status.smmuFault) unsafe = true;
+}
+
 inline LiveAdmit admitLive(const LiveGate &g, const LiveRing &ring)
 {
   if (g.closed || g.owned || g.requestPending || !g.serving || g.suspended || g.unsafe || g.superseded)
