@@ -18,38 +18,37 @@ static int test_poll(struct pollfd *, nfds_t, int);
 static int set_attrs(int, int, const struct termios *);
 static int spawn(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 static ssize_t input_read(int, void *, size_t);
+#define pthread_kill(thread, sig) (assert((sig) != SIGWINCH), pthread_kill(thread, sig))
 #define tcsetattr set_attrs
 #define pthread_create spawn
 #define poll test_poll
 #define read input_read
-static int wait_signal(const sigset_t *, int *);
-#define sigwait wait_signal
 #define main launch
 #include "../gunyah/linux.c"
 #undef main
-#undef sigwait
 #undef poll
 #undef read
 #undef pthread_create
 #undef tcsetattr
+#undef pthread_kill
 
 static const char *test;
 #define CASE(s) (!strcmp(test, s))
 static int master, opened, stops, sets, injected;
 static struct termios original;
-static atomic_int winches, rings;
-
-static int wait_signal(const sigset_t *set, int *sig)
-{
-    int rc = sigwait(set, sig);
-    if (!rc && *sig == SIGWINCH) ++winches;
-    return rc;
-}
+static atomic_int winches, rings, polling;
+static int watched;
 
 static void window(unsigned, unsigned);
+static void startup_resize(void);
 
 static int test_poll(struct pollfd *fds, nfds_t n, int timeout)
 {
+    if (n == 1 && fds[0].fd == resize_pipe[0]) {
+        sigset_t mask;
+        assert(!pthread_sigmask(SIG_SETMASK, NULL, &mask) && !sigismember(&mask, SIGWINCH));
+        polling = 1;
+    }
     if (CASE("full") && n == 2 && fds[0].fd == STDOUT_FILENO && !injected) {
         injected = 1;
         window(196, 56);
@@ -73,6 +72,14 @@ static int set_attrs(int fd, int when, const struct termios *attrs)
 
 static int spawn(pthread_t *thread, const pthread_attr_t *attr, void *(*fn)(void *), void *arg)
 {
+    if (fn == watch_size) {
+        watched = 1;
+        if (CASE("startup")) startup_resize();
+        for (int i = 0; i < 2; ++i) {
+            assert(fcntl(resize_pipe[i], F_GETFD) == FD_CLOEXEC);
+            assert(fcntl(resize_pipe[i], F_GETFL) & O_NONBLOCK);
+        }
+    }
     if (fn == watch_size && CASE("watcher")) {
         injected = 1;
         return EAGAIN;
@@ -91,7 +98,9 @@ static ssize_t input_read(int fd, void *buf, size_t len)
         injected = 1;
         return 0;
     }
-    return read(fd, buf, len);
+    ssize_t n = read(fd, buf, len);
+    if (n > 0 && fd == resize_pipe[0] && memchr(buf, 'r', n)) ++winches;
+    return n;
 }
 
 static void unchanged(void)
@@ -111,7 +120,7 @@ int gh_stop(uint32_t c) { assert(c == 1); ++stops; return 0; }
 int gh_close(uint32_t c) { assert(c == 1); return 0; }
 int gh_ring(uint32_t c, uint32_t label)
 {
-    assert(CASE("off") && c == 1 && label == GUEST_BELL);
+    assert((CASE("off") || CASE("startup")) && c == 1 && label == GUEST_BELL);
     ++rings;
     return 0;
 }
@@ -153,6 +162,22 @@ static void negotiate(unsigned size)
     store_mmio(0x20, VIRTIO_REQUIRED >> 32);
     store_mmio(0x70, 3 | VIRTIO_FEATURES_OK);
     assert(mmio(0x70, 4) == (3 | VIRTIO_FEATURES_OK));
+}
+
+static void startup_resize(void)
+{
+    assert(mmio(0x100, 4) == (43u << 16 | 132) && mmio(0xfc, 4) == 1);
+    negotiate(1);
+    store_mmio(0x70, 3 | VIRTIO_FEATURES_OK | VIRTIO_DRIVER_OK);
+    assert(!rings && !mmio(0x60, 4));
+    window(144, 48);
+    // Model XNU leaving WINCH pending on the blocked launcher.
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGWINCH);
+    int sig;
+    assert(!sigwait(&set, &sig) && sig == SIGWINCH);
+    assert(!pthread_kill(pthread_self(), SIGWINCH));
 }
 
 static void await_size(unsigned cols, unsigned rows)
@@ -198,7 +223,9 @@ static void check_size(void)
     virtio_raise(&console, VIRTIO_INT_USED);
     pthread_mutex_unlock(&lock);
     for (unsigned i = 1; i <= 128; ++i) window(300 + i, 50 + i);
+    assert(!kill(getpid(), SIGWINCH));
     await_size(428, 178);
+    assert(winches);
     assert(mmio(0xfc, 4) > 2 && rings == 3);
     assert(mmio(0x60, 4) == (VIRTIO_INT_USED | VIRTIO_INT_CONFIG));
     store_mmio(0x64, VIRTIO_INT_CONFIG);
@@ -241,7 +268,15 @@ int gh_run(uint32_t c, uint32_t cpu, struct Sm8750GunyahEvent *e)
         struct termios active;
         assert(!tcgetattr(0, &active));
         assert(!(active.c_lflag & (ICANON | ECHO)));
-        if (CASE("bytes")) {
+        if (CASE("bytes") || CASE("startup") || CASE("full")) {
+            // Let the watcher finish its initial refresh before TX can hold lock.
+            for (int i = 0; i < 500 && !polling; ++i) usleep(1000);
+            assert(polling && !winches);
+        }
+        if (CASE("startup")) {
+            assert(mmio(0x100, 4) == (48u << 16 | 144));
+            assert(mmio(0xfc, 4) == 2 && rings == 1 && mmio(0x60, 4) == VIRTIO_INT_CONFIG);
+        } else if (CASE("bytes")) {
             const unsigned char bytes[] = {3, 0, 4, 13, 10, 17, 19, 26, 28, 127, 128, 255};
             assert(write(master, bytes, sizeof bytes) == sizeof bytes);
             for (int i = 0; i < 500 && !finished; i++) {
@@ -299,7 +334,7 @@ static void exercise(void)
     assert(setsid() > 0 && !openpty(&master, &slave, NULL, NULL, NULL));
     assert(!ioctl(slave, TIOCSCTTY, 0) && !tcsetpgrp(slave, getpgrp()));
     assert(dup2(slave, 0) == 0);
-    if (CASE("off") || CASE("default")) window(132, 43);
+    if (CASE("off") || CASE("startup") || CASE("default")) window(132, 43);
     if (CASE("nonblock")) window(0, 24);
     int out = CASE("shared") ? slave : open(ttyname(slave), O_RDWR | O_NOCTTY);
     int other;
@@ -324,7 +359,12 @@ static void exercise(void)
     sigset_t before, after;
     sigemptyset(&before);
     sigaddset(&before, SIGUSR2);
+    if (CASE("off") || CASE("startup")) sigaddset(&before, SIGWINCH);
     assert(!pthread_sigmask(SIG_SETMASK, &before, NULL));
+    struct sigaction prior = {.sa_handler = caught}, current;
+    sigemptyset(&prior.sa_mask);
+    sigaddset(&prior.sa_mask, SIGUSR2);
+    if (!CASE("default")) assert(!sigaction(SIGWINCH, &prior, NULL));
     assert(signal(SIGPIPE, caught) != SIG_ERR);
     if (CASE("background")) {
         pid_t child = fork();
@@ -338,6 +378,17 @@ static void exercise(void)
     }
     char *args[] = {"gh-linux", "Image", "initrd", CASE("default") ? "--console" : "--raw-console", NULL};
     int rc = launch(4, args);
+    if (!CASE("default")) {
+        assert(!sigaction(SIGWINCH, NULL, &current));
+        assert(current.sa_handler == caught && sigismember(&current.sa_mask, SIGUSR2));
+        assert(!(current.sa_flags & SA_RESTART));
+    }
+    if (CASE("bytes")) assert(watched && !winches);
+    if (watched) {
+        assert(resize_fd == -1);
+        for (int i = 0; i < 2; ++i)
+            assert(fcntl(resize_pipe[i], F_GETFD) == -1 && errno == EBADF);
+    }
     unchanged();
     assert(fcntl(0, F_GETFL) == in_flags);
     assert(fcntl(1, F_GETFL) == out_flags);
@@ -345,7 +396,7 @@ static void exercise(void)
     assert(opened == !rejected && stops == !rejected);
     assert(sets == (rejected || CASE("default") ? 0 : 2));
     assert(injected == (CASE("watcher") || CASE("reader") || CASE("eof") || CASE("full")));
-    assert(rc == !(CASE("off") || CASE("bytes") || CASE("nonblock") || CASE("default")));
+    assert(rc == !(CASE("off") || CASE("startup") || CASE("bytes") || CASE("nonblock") || CASE("default")));
     if (!CASE("default")) {
         assert(!pthread_sigmask(SIG_SETMASK, NULL, &after));
         for (int sig = 1; sig < NSIG; sig++)

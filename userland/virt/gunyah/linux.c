@@ -244,10 +244,12 @@ static int serve(uint8_t *mem, int flags)
     for (const struct block_route *r = block_routes(); r->disk; ++r)
         if (r->disk->config.sectors) r->disk->dev.shared = &shared;
     pthread_t reader, receiver, watcher;
+    struct sigaction previous;
     int watching = 0;
     int listening = 0;
     int started = 0, ok = 0;
-    int connected = hvc && !SYS(pipe(kick));
+    int ready = !raw_console || start_resize(&previous);
+    int connected = hvc && ready && !SYS(pipe(kick));
     if (!hvc || connected) {
         if (!hvc || (!fcntl(kick[0], F_SETFL, O_NONBLOCK) &&
                      !fcntl(kick[1], F_SETFL, O_NONBLOCK) &&
@@ -264,8 +266,15 @@ static int serve(uint8_t *mem, int flags)
     }
     if (!ok) finish(0);
     if (watching) {
-        pthread_kill(watcher, SIGWINCH);
+        // finished is set even if a full pipe coalesces the shutdown byte.
+        while (write(resize_pipe[1], "q", 1) < 0 && errno == EINTR) {}
         if (check("pthread_join WINCH", pthread_join(watcher, NULL))) ok = 0;
+    }
+    if (resize_fd >= 0) {
+        if (SYS(sigaction(SIGWINCH, &previous, NULL))) ok = 0;
+        resize_fd = -1;
+        close(resize_pipe[1]);
+        close(resize_pipe[0]);
     }
     if (listening && check("pthread_join net", pthread_join(receiver, NULL))) ok = 0;
     if (started && check("pthread_join reader", pthread_join(reader, NULL))) ok = 0;
@@ -364,10 +373,6 @@ static int boot(int image, int archive)
             struct termios saved;
             int restore = 0;
             int ready = !raw_console || enter_raw(&saved, &restore);
-            if (ready && raw_console) {
-                read_console_size();
-                resized = false;
-            }
             if (ready && !SYS(fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK)))
                 ok = serve(mem, in);
             else finish(0);

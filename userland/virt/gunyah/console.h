@@ -81,6 +81,40 @@ static void read_console_size(void)
     }
 }
 
+static int resize_pipe[2];
+static atomic_int resize_fd = -1;
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal handler needs lock-free fd access");
+
+static void on_resize(int sig)
+{
+    (void)sig;
+    int saved = errno, fd = resize_fd;
+    // A full pipe already guarantees a refresh.
+    if (fd >= 0) {
+        while (write(fd, "r", 1) < 0 && errno == EINTR) {}
+    }
+    errno = saved;
+}
+
+static int start_resize(struct sigaction *previous)
+{
+    struct sigaction action = {.sa_handler = on_resize, .sa_flags = SA_RESTART};
+    sigemptyset(&action.sa_mask);
+    if (SYS(pipe(resize_pipe))) return 0;
+    for (int i = 0; i < 2; ++i)
+        if (SYS(fcntl(resize_pipe[i], F_SETFD, FD_CLOEXEC)) ||
+            SYS(fcntl(resize_pipe[i], F_SETFL, O_NONBLOCK))) goto fail;
+    if (SYS(sigaction(SIGWINCH, &action, previous))) goto fail;
+    resize_fd = resize_pipe[1];
+    read_console_size();
+    resized = false;
+    return 1;
+fail:
+    close(resize_pipe[1]);
+    close(resize_pipe[0]);
+    return 0;
+}
+
 // TX can hold lock until wait_stop hangs up wakeup. Keep that waiter
 // independent of this thread, including while a resize is pending.
 static void *watch_size(void *unused)
@@ -89,12 +123,15 @@ static void *watch_size(void *unused)
     sigset_t set;
     sigemptyset(&set);
     sigaddset(&set, SIGWINCH);
+    // Only this thread accepts WINCH. Joining it also waits out any handler.
+    if (check("unblock WINCH", pthread_sigmask(SIG_UNBLOCK, &set, NULL))) {
+        finish(0);
+        return NULL;
+    }
+    struct pollfd wake = {resize_pipe[0], POLLIN, 0};
     while (!finished) {
-        int sig;
-        if (check("sigwait WINCH", sigwait(&set, &sig))) {
-            finish(0);
-            break;
-        }
+        // XNU can leave a pre-unblock WINCH pending on another thread.
+        // Refresh before the first poll as well as after draining the pipe.
         pthread_mutex_lock(&lock);
         if (!finished) {
             read_console_size();
@@ -102,6 +139,26 @@ static void *watch_size(void *unused)
         }
         pthread_mutex_unlock(&lock);
         if (failed) finish(0);
+        if (finished) break;
+
+        int rc;
+        do {
+            rc = poll(&wake, 1, -1);
+        } while (rc < 0 && errno == EINTR);
+        if (SYS(rc) || wake.revents != POLLIN) {
+            finish(0);
+            break;
+        }
+        char bytes[128];
+        ssize_t n;
+        do {
+            if (finished) return NULL;
+            n = read(wake.fd, bytes, sizeof bytes);
+        } while (n > 0 || (n < 0 && errno == EINTR));
+        if (!n || errno != EAGAIN) {
+            finish(0);
+            break;
+        }
     }
     return NULL;
 }
