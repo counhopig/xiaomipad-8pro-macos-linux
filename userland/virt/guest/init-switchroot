@@ -111,6 +111,35 @@ done
 mount -t ext4 -o rw /dev/vda /newroot || fail "mount ext4"
 grep -q '^/dev/vda /newroot ext4 rw,' /proc/mounts || fail "writable root"
 fi # END SEED
+# BEGIN SHARE
+
+mount_share() {
+    share=/newroot/mnt/share
+    for dir in /newroot/mnt "$share"; do
+        [ ! -L "$dir" ] && [ -d "$dir" ] || fail "share path"
+        owner=$(stat -c '%u:%g:%a' "$dir") || fail stat
+        [ "$owner" = 0:0:755 ] || fail "share permissions"
+    done
+    entries=$(ls -A "$share" && echo .) || fail ls
+    [ "$entries" = . ] || fail "share not empty"
+    mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=65536,nodev,nosuid host "$share" || fail "mount share"
+    while read -r source dest type flags rest; do
+        [ "$dest" = "$share" ] || continue
+        [ "$source" = host ] && [ "$type" = 9p ] || fail "share source"
+        for flag in ro nodev nosuid; do
+            case ",$flags," in *,"$flag",*) ;; *) fail "share flags" ;; esac
+        done
+        return 0
+    done </proc/mounts
+    fail "share missing"
+}
+
+marker=/proc/device-tree/chosen/piano,share-ro
+if [ -e "$marker" ]; then
+    value=$(tr '\000@\n' '@XX' <"$marker") || fail "share marker"
+    if [ "$value" = '1@' ]; then mount_share; fi
+fi
+# END SHARE
 
 # Alpine may use an absolute link to BusyBox.
 init=/newroot/sbin/init

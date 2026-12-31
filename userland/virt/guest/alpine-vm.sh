@@ -83,6 +83,11 @@ case ${PIANO_SEED_RO:-0} in
     1) extra=(stat ls) ;;
     *) die 'invalid PIANO_SEED_RO' ;;
 esac
+case ${PIANO_SHARE_RO:-0} in
+    0) sed -i '/^# BEGIN SHARE$/,/^# END SHARE$/d' "$ram/init" ;;
+    1) extra=(stat ls) ;;
+    *) die 'invalid PIANO_SHARE_RO' ;;
+esac
 for cmd in "${extra[@]}" sh mount cat grep tr date readlink sleep sync poweroff switch_root; do
     ln -s busybox "$ram/bin/$cmd"
 done
@@ -114,11 +119,16 @@ if [[ -L $init ]]; then
     esac
 fi
 [[ ! -L ${init%/*} && ! -L $init && -f $init && -x $init ]] || die 'invalid /sbin/init'
-if [[ ${PIANO_SEED_RO:-0} == 1 ]]; then
+if [[ ${PIANO_SEED_RO:-0} == 1 || ${PIANO_SHARE_RO:-0} == 1 ]]; then
     [[ ! -L mnt ]] || die 'linked /mnt'
     mkdir -p mnt
     [[ $(stat -c '%u:%g:%a' mnt) == 0:0:755 ]] || die 'unsafe /mnt'
+fi
+if [[ ${PIANO_SEED_RO:-0} == 1 ]]; then
     mkdir -m755 mnt/project || die 'existing /mnt/project'
+fi
+if [[ ${PIANO_SHARE_RO:-0} == 1 ]]; then
+    mkdir -m755 mnt/share || die 'existing /mnt/share'
 fi
 mkdir -p dev proc sys run etc/{network,ssh,runlevels/{sysinit,boot,default,shutdown}}
 rm -f etc/ssh/ssh_host_*

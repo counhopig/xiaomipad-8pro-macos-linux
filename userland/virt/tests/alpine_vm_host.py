@@ -114,6 +114,50 @@ poweroff() { record poweroff "$@"; exit 42; }
     mounts.write_text(writable.replace("rw,", "ro,"))
     boot("writable root")
     mounts.write_text(writable)
+    share_marker = Path("proc/device-tree/chosen/piano,share-ro")
+    share_marker.parent.mkdir(parents=True)
+    share = Path("newroot/mnt/share")
+    mount_share = "mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=65536,nodev,nosuid host /newroot/mnt/share"
+    share_row = f"host {tmp}/newroot/mnt/share 9p ro,nosuid,nodev,relatime 0 0\n"
+    for value in (b"", b"0\0", b"2\0", b"1", b"1@", b"1\0\n", b"1\0\0", b"1\0x"):
+        share_marker.write_bytes(value)
+        boot()
+    share_marker.write_bytes(b"1\0")
+
+    def reject_share(reason):
+        assert boot(reason)[:-2] == early + [set_time, handoff[0]]
+
+    share.parent.mkdir()
+    share.parent.chmod(0o755)
+    reject_share("share path")
+    share.mkdir()
+    share.chmod(0o755)
+    for directory in (share, share.parent):
+        backup = directory.with_name("other")
+        directory.rename(backup)
+        directory.symlink_to("other")
+        reject_share("share path")
+        directory.unlink()
+        backup.rename(directory)
+        directory.chmod(0o777)
+        reject_share("share permissions")
+        directory.chmod(0o755)
+    (share / ".hidden").touch()
+    reject_share("share not empty")
+    (share / ".hidden").unlink()
+    assert boot("share missing")[-3] == mount_share
+    for old, new, reason in (("host ", "other ", "share source"), (" 9p ", " ext4 ", "share source"),
+                             ("ro,", "rw,", "share flags"), ("nodev,", "dev,", "share flags"),
+                             ("nosuid,", "suid,", "share flags")):
+        mounts.write_text(writable + "\n" + share_row.replace(old, new))
+        assert boot(reason)[-3] == mount_share
+    mounts.write_text(writable + "\n" + share_row)
+    assert boot("mount share", error=mount_share)[-3] == mount_share
+    handoff.insert(1, mount_share)
+    boot()
+    handoff.pop(1)
+    share_marker.unlink()
+    mounts.write_text(writable)
     marker = clock.with_name("piano,seed-ro")
     for value in (b"", b"1", b"0\0", b"1@", b"1\0\n", b"1\0\0", b"1\0x"):
         marker.write_bytes(value)
@@ -143,6 +187,14 @@ poweroff() { record poweroff "$@"; exit 42; }
                    f"mount -t ext4 -o ro,noload,nodev,nosuid,noexec /dev/{seed} /newroot/mnt/project",
                    *legacy[1:]]
         boot()
+
+        share_marker.write_bytes(b"1\0")
+        mounts.write_text(table + share_row)
+        handoff.insert(2, mount_share)
+        boot()
+        handoff.pop(2)
+        share_marker.unlink()
+        mounts.write_text(table)
 
     def before_mount(reason):
         calls = boot(reason)
@@ -283,6 +335,8 @@ with TemporaryDirectory() as tmp:
     tools.mkdir()
     env = dict(os.environ, PIANO_SEED_RO="0", PATH=f"{tools}:{os.environ['PATH']}", RECORD=tmp,
                FSCK=shutil.which("e2fsck"))
+    env.pop("PIANO_SHARE_RO", None)
+    env["SOURCE_DATE_EPOCH"] = "0"
     (tools / "e2fsck").write_text("""#!/bin/sh
 echo "$*" >>"$RECORD/fsck"
 [ -z "$FAIL_CHECK" ] || exit 4
@@ -375,7 +429,11 @@ echo "$*" >"$RECORD/apk"
     assert apk[:5] == ["/sbin/apk", "--no-network", "--repositories-file", "/packages/repos", "add"]
     assert {"alpine-base", "openssh", "openrc", "chrony"} <= set(apk[5:])
     build()
-    archive = gzip.decompress(Path("out/initramfs-switchroot.gz").read_bytes())
+    ram = Path("out/initramfs-switchroot.gz")
+    default = ram.read_bytes()
+    # Compressed fixture generated at a5514417 with SOURCE_DATE_EPOCH=0.
+    assert hashlib.sha256(default).hexdigest() == "7fd5ca01555a82bc8f59dc74633a188481311f2cc55a10d2d729e38efe4dd11e"
+    archive = gzip.decompress(default)
     assert archive.startswith(b"070701")
     names = check_output(["cpio", "-it"], input=archive).decode().splitlines()
     assert {"init", "bin/busybox", "bin/sh", "dev", "proc", "sys", "newroot"} <= set(names)
@@ -391,8 +449,31 @@ echo "$*" >"$RECORD/apk"
 
     assert "bin/stat" not in names and "bin/ls" not in names
     assert not inspect("stat /mnt/project")
-    env["PIANO_SEED_RO"] = "1"
+    assert not inspect("stat /mnt/share")
+    env["PIANO_SHARE_RO"] = "0"
+    build()
+    assert ram.read_bytes() == default and not inspect("stat /mnt/share")
+    env["PIANO_SHARE_RO"] = "2"
+    build(b"invalid PIANO_SHARE_RO")
+    env["PIANO_SHARE_RO"] = "1"
     parent = Path("root/mnt")
+    parent.symlink_to("sbin")
+    build(b"linked /mnt")
+    parent.unlink()
+    parent.mkdir()
+    parent.chmod(0o755)
+    (parent / "share").symlink_to("../sbin")
+    build(b"existing /mnt/share")
+    (parent / "share").unlink()
+    parent.rmdir()
+    build()
+    archive = gzip.decompress(ram.read_bytes())
+    share_init = check_output(["cpio", "-i", "--to-stdout", "init"], input=archive)
+    assert share_init == re.sub(r"(?ms)^# BEGIN SEED.*?^else # SINGLE DISK\n|^fi # END SEED\n", "", init).encode()
+    assert {"bin/stat", "bin/ls"} <= set(check_output(["cpio", "-it"], input=archive).decode().splitlines())
+    assert "Type: directory" in inspect("stat /mnt/share") and not inspect("stat /mnt/project")
+    del env["PIANO_SHARE_RO"]
+    env["PIANO_SEED_RO"] = "1"
     parent.symlink_to("sbin")
     build(b"linked /mnt")
     parent.unlink()
@@ -404,9 +485,16 @@ echo "$*" >"$RECORD/apk"
     parent.rmdir()
     build()
     archive = gzip.decompress(Path("out/initramfs-switchroot.gz").read_bytes())
+    seed_init = check_output(["cpio", "-i", "--to-stdout", "init"], input=archive)
+    assert hashlib.sha256(seed_init).hexdigest() == "deae795d311587d921035cc58373d07d0967e8e7e84de64948938fb0cf604e93"
+    assert not inspect("stat /mnt/share")
+    env["PIANO_SHARE_RO"] = "1"
+    build()
+    archive = gzip.decompress(ram.read_bytes())
     assert check_output(["cpio", "-i", "--to-stdout", "init"], input=archive) == init.encode()
+    del env["PIANO_SHARE_RO"]
     assert {"bin/stat", "bin/ls"} <= set(check_output(["cpio", "-it"], input=archive).decode().splitlines())
-    for path in ("/mnt", "/mnt/project"):
+    for path in ("/mnt", "/mnt/project", "/mnt/share"):
         info = inspect("stat " + path).split()
         assert "directory" in info and "0755" in info and info[info.index("User:") + 1] == "0"
     del env["PIANO_SEED_RO"]
