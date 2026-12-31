@@ -35,6 +35,7 @@ struct device {
     void (*notify)(struct device *, unsigned queue);
     void (*interrupt)(struct device *);
     void (*reset)(struct device *);   // may be null
+    void (*bad_ring)(const char *reason, unsigned count, unsigned flags);
     // the guest's side
     struct queue queue[2];
     uint64_t accepted;
@@ -77,22 +78,30 @@ static inline unsigned virtio_take(struct device *d, unsigned index, struct buff
         return 0;
     const uint8_t *avail = region_at(d->shared, q->avail, 6 + 2ull * q->entries);
     const uint8_t *desc = region_at(d->shared, q->desc, 16ull * q->entries);
-    if (!avail || !desc || !region_at(d->shared, q->used, 6 + 8ull * q->entries))
+    const uint8_t *used = region_at(d->shared, q->used, 6 + 8ull * q->entries);
+    unsigned count = 0, flags = 0;
+    const char *reason = "ring address";
+    if (!avail || !desc || !used || (((uintptr_t)avail | (uintptr_t)used) & 1))
         goto broken;
-    const uint16_t waiting = (uint16_t)(load(avail + 2, 2) - q->taken);
+    const uint16_t waiting = (uint16_t)(__atomic_load_n((const uint16_t *)(avail + 2), __ATOMIC_ACQUIRE) - q->taken);
     if (!waiting)
         return 0;
+    reason = "avail overrun";
     if (waiting > q->entries)
         goto broken;
-    atomic_thread_fence(memory_order_acquire);
     uint16_t at = *head = (uint16_t)load(avail + 4 + 2 * (q->taken % q->entries), 2);
     for (unsigned n = 0; n < q->entries; ++n) {
         uint8_t copy[16];
+        count = n;
+        reason = "descriptor index";
         if (at >= q->entries)
             goto broken;
         memcpy(copy, desc + 16 * at, sizeof copy);
-        const uint32_t bytes = (uint32_t)load(copy + 8, 4), flags = (uint32_t)load(copy + 12, 2);
+        const uint32_t bytes = (uint32_t)load(copy + 8, 4);
+        flags = (uint32_t)load(copy + 12, 2);
         b[n] = (struct buffer){region_at(d->shared, load(copy, 8), bytes), bytes, flags & 2};
+        count = n + 1;
+        reason = !b[n].at ? "buffer address" : "descriptor flags";
         if (!b[n].at || flags & ~3u)
             goto broken;
         if (!(flags & 1)) {
@@ -101,7 +110,9 @@ static inline unsigned virtio_take(struct device *d, unsigned index, struct buff
         }
         at = (uint16_t)load(copy + 14, 2);
     }
+    reason = "descriptor loop";
 broken:
+    if (d->bad_ring) d->bad_ring(reason, count, flags);
     virtio_broken(d);
     return 0;
 }
@@ -116,8 +127,7 @@ static inline void virtio_put(struct device *d, unsigned index, uint16_t head, u
 static inline void virtio_publish(struct device *d, unsigned index)
 {
     const struct queue *q = &d->queue[index];
-    atomic_thread_fence(memory_order_release);
-    memcpy(region_at(d->shared, q->used + 2, 2), &q->done, 2);
+    __atomic_store_n((uint16_t *)region_at(d->shared, q->used + 2, 2), q->done, __ATOMIC_RELEASE);
 }
 static inline void virtio_give(struct device *d, unsigned index, uint16_t head, uint32_t written)
 {

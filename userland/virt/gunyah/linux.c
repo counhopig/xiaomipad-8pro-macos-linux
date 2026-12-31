@@ -34,21 +34,25 @@ static pthread_t waiter;
 static atomic_int finished;
 static sigset_t signals;
 static int hvc, disk = -1, net_fd = -1;
-static uint64_t sectors;
 static int termination_signal;
 static int stopped, wakeup[2] = {-1, -1};
 
 // One best-effort write, even when stderr shares a full pipe with stdout.
+static void diagnostic(const char *line, size_t bytes)
+{
+    int flags = fcntl(STDERR_FILENO, F_GETFL);
+    if (flags < 0 || fcntl(STDERR_FILENO, F_SETFL, flags | O_NONBLOCK)) return;
+    (void)write(STDERR_FILENO, line, bytes);
+    (void)fcntl(STDERR_FILENO, F_SETFL, flags);
+}
+
 static int report(const char *step, unsigned long long code)
 {
     static atomic_flag sent = ATOMIC_FLAG_INIT;
     if (atomic_flag_test_and_set(&sent)) return 1;
     char line[160];
     int n = snprintf(line, sizeof line, "gh-linux: %s (%#llx)\n", step, code);
-    int flags = fcntl(STDERR_FILENO, F_GETFL);
-    if (flags < 0 || fcntl(STDERR_FILENO, F_SETFL, flags | O_NONBLOCK)) return 1;
-    if (n > 0 && (size_t)n < sizeof line) (void)write(STDERR_FILENO, line, (size_t)n);
-    (void)fcntl(STDERR_FILENO, F_SETFL, flags);
+    if (n > 0 && (size_t)n < sizeof line) diagnostic(line, (size_t)n);
     return 1;
 }
 static int check(const char *step, int rc) { return rc && report(step, (unsigned)rc); }
@@ -375,8 +379,8 @@ static int launch_guest(int argc, char **argv)
             return report(writable ? "expected regular --disk-rw file, 512-byte aligned, 512 B to 1 TiB" :
                                      "disk size", EINVAL);
         }
-        sectors = size / SECTOR;
-        if (writable) block.features = BLK_FLUSH;
+        block_config.sectors = size / SECTOR;
+        block.features = BLK_LIMITS | (writable ? BLK_FLUSH : BLK_RO);
     }
     int image = open(argv[1], O_RDONLY | O_NONBLOCK);
     int rc = image < 0 ? report("open Image", errno) : launch_image(image, argv[2]);
