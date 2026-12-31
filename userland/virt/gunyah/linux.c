@@ -45,7 +45,7 @@ static int report(const char *step, unsigned long long code)
 {
     static atomic_flag sent = ATOMIC_FLAG_INIT;
     if (atomic_flag_test_and_set(&sent)) return 1;
-    char line[192];
+    char line[256];
     int n = snprintf(line, sizeof line, "gh-linux: %s (%#llx)\n", step, code);
     if (n > 0 && (size_t)n < sizeof line) diagnostic(line, (size_t)n);
     return 1;
@@ -79,6 +79,35 @@ static int transmit(const uint8_t *data, size_t bytes);
 #include "console.h"
 #include "blk.h"
 #include "net.h"
+#include "p9_dev.h"
+
+static struct gh_fs_root share_root = {.fd = -1};
+static struct p9_dev share;
+static pthread_mutex_t share_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void share_interrupt(struct device *d)
+{
+    (void)d;
+    if (check("Ring", gh_ring(client, GUEST_BELL + guest_share_slot))) failed = 1;
+}
+
+static int access_share(struct Sm8750GunyahEvent *e)
+{
+    uint32_t at = e->address & 4095;
+    bool read_config = at >= 0x100 && e->event == kSm8750GunyahEventRead;
+    if (e->width != 4 && !(read_config && (e->width == 1 || e->width == 2))) return 0;
+    if (!read_config && (at & 3)) return 0;
+    // Synchronous filesystem calls never hold the console/block/net lock.
+    pthread_mutex_lock(&share_lock);
+    if (e->event == kSm8750GunyahEventRead) {
+        e->value = virtio_read(&share.dev, at, e->width);
+    } else if (e->event == kSm8750GunyahEventWrite) {
+        virtio_write(&share.dev, at, (uint32_t)e->value);
+        e->value = 0;
+    } else failed = 1;
+    pthread_mutex_unlock(&share_lock);
+    return !failed;
+}
 
 static const struct block_route *block_routes(void)
 {
@@ -101,7 +130,8 @@ static int prepare_trees(uint8_t *out, off_t n, struct named_boot boot)
     boot.initrd = GUEST_RAM + initrd;
     boot.end = boot.initrd + (uint64_t)n;
     boot.slots = hvc | (net_fd >= 0) << 2;
-    enum { slots = guest_seed_slot + 1 };
+    if (share_root.fd >= 0) boot.slots |= 1u << guest_share_slot;
+    enum { slots = guest_share_slot + 1 };
     _Static_assert(slots <= 32, "slot mask width");
     for (const struct block_route *r = block_routes(); r->disk; ++r) {
         if (r->slot >= slots) return 0;
@@ -155,6 +185,10 @@ static int run(unsigned index)
         if (e.event == kSm8750GunyahEventExit) return e.value == kSm8750GunyahExitOff || !report("RM exit", e.value);
         if (net_fd >= 0 && e.address >= NET_BASE && e.address < NET_BASE + 4096) {
             if (!access_net(&e)) break;
+            continue;
+        }
+        if (share.dev.type && (e.address - GUEST_VIRTIO) / 4096 == guest_share_slot) {
+            if (!access_share(&e)) break;
             continue;
         }
         struct gh_blk *blk = find_block(block_routes(), e.address);
@@ -232,6 +266,13 @@ static void *wait_stop(void *unused)
 static int serve(uint8_t *mem, int flags)
 {
     struct region shared = {mem, GUEST_RAM, ram_bytes};
+    if (share_root.fd >= 0) {
+        if (SYS(p9_dev_init(&share, share_root, "host", &shared, share_interrupt))) {
+            finish(0);
+            return 0;
+        }
+        share_root.fd = -1; // Owned by the device until all vCPUs have joined.
+    }
     console.shared = net.shared = &shared;
     for (const struct block_route *r = block_routes(); r->disk; ++r)
         if (r->disk->config.sectors) r->disk->dev.shared = &shared;
@@ -275,6 +316,7 @@ static int serve(uint8_t *mem, int flags)
         close(kick[1]);
         if (!raw_console && SYS(fcntl(STDIN_FILENO, F_SETFL, flags))) ok = 0;
     }
+    if (share.dev.type && SYS(p9_dev_close(&share))) ok = 0;
     return ok && !failed;
 }
 
@@ -437,7 +479,7 @@ static int attach_seed(const char *path)
 
 static int launch_guest(int argc, char **argv)
 {
-    const char *path = NULL, *seed = NULL;
+    const char *path = NULL, *seed = NULL, *directory = NULL;
     bool writable = false;
     if (argc >= 3 && !strcmp(argv[1], "--net-fd")) {
         if (!net_endpoint(argv[2])) return 2;
@@ -466,6 +508,12 @@ static int launch_guest(int argc, char **argv)
             requested = argv[i][0] - '0';
         } else if (net_fd < 0 && !strcmp(argv[i], "--net-fd") && i + 1 < argc) {
             if (!net_endpoint(argv[++i])) return 2;
+        } else if (!strcmp(argv[i], "--share-ro")) {
+            if (directory || ++i == argc || !*argv[i]) {
+                report("specify --share-ro once with a host directory", EINVAL);
+                return 2;
+            }
+            directory = argv[i];
         } else if (!seed && i + 1 < argc && !strcmp(argv[i], "--seed-ro")) {
             seed = argv[++i];
         } else if (i + 1 < argc && (!strcmp(argv[i], "--disk") || !strcmp(argv[i], "--disk-rw"))) {
@@ -478,7 +526,8 @@ static int launch_guest(int argc, char **argv)
         } else break;
     }
     if (i != argc || (seed && !writable)) {
-        report("Usage: gh-linux [--net-fd N] Image initramfs [--mem-mb N] [--cpus 1|2|4] [--console|--raw-console] [--disk FILE | --disk-rw FILE [--seed-ro FILE]] (or --net-fd N last)",
+        report("Usage: gh-linux [--net-fd N] Image initramfs [--mem-mb N] [--cpus 1|2|4] [--console|--raw-console] "
+               "[--disk FILE | --disk-rw FILE [--seed-ro FILE]] [--share-ro DIR] (or --net-fd N last)",
                EINVAL);
         return 2;
     }
@@ -494,10 +543,23 @@ static int launch_guest(int argc, char **argv)
         attach_block(block_routes(), fd, size / SECTOR, writable);
     }
     int rc = seed ? attach_seed(seed) : 0;
+    if (!rc && directory) {
+        int fd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        struct stat st;
+        if (fd < 0) rc = report("open --share-ro directory", errno);
+        else if (fstat(fd, &st)) {
+            rc = report("stat --share-ro directory", errno);
+            close(fd);
+        } else share_root = (struct gh_fs_root){fd, st.st_dev, st.st_ino};
+    }
     if (!rc) {
         int image = open(argv[1], O_RDONLY | O_NONBLOCK);
         rc = image < 0 ? report("open Image", errno) : launch_image(image, argv[2]);
         if (image >= 0) close(image);
+    }
+    if (share_root.fd >= 0) {
+        if (SYS(close(share_root.fd))) rc = 1;
+        share_root.fd = -1;
     }
     for (const struct block_route *r = block_routes(); r->disk; ++r)
         if (r->disk->config.sectors && close_block(r->disk)) rc = 1;

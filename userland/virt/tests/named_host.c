@@ -56,6 +56,12 @@ static ssize_t test_random(void *, size_t, unsigned);
 #undef munmap
 #undef mmap
 #include <assert.h>
+#include <dirent.h>
+#ifdef __APPLE__
+#include <util.h>
+#else
+#include <pty.h>
+#endif
 #include <stdatomic.h>
 #include <stdlib.h>
 
@@ -101,7 +107,7 @@ static ssize_t test_random(void *p, size_t size, unsigned flags)
     return (ssize_t)n;
 }
 
-static int opened[4], files;
+static int opened[5], files;
 static int write_calls, sync_calls;
 static int disk_open(const char *path, int flags)
 {
@@ -113,7 +119,7 @@ static int disk_open(const char *path, int flags)
     // Force an impossible span after CLI validation, before boot probes RAM.
     if (IS("mem-length")) ram_bytes = SIZE_MAX;
     int fd = open(path, flags);
-    assert(files < 4);
+    assert(files < 5);
     opened[files++] = fd;
     return fd;
 }
@@ -378,7 +384,7 @@ int IOConnectCallMethod(uint32_t connection, uint32_t selector, const uint64_t *
     ++starts;
     *out = IS("cpus") ? 2 : IS("smp-count") ? 1 :
            IS("smp-four-count") ? 3 : IS("smp-four-extra") ? 5 : requested;
-    return IS("start") || IS("seed-start") || IS("seed-none");
+    return IS("share-all") || IS("start") || IS("seed-start") || IS("seed-none");
 }
 
 static int feed[2];
@@ -1220,6 +1226,102 @@ static int smp_event(unsigned cpu, struct Sm8750GunyahEvent *e)
     return 0;
 }
 
+static int fd_count(void)
+{
+    DIR *dir = opendir("/proc/self/fd");
+    assert(dir);
+    int n = 0;
+    while (readdir(dir)) ++n;
+    assert(!closedir(dir));
+    return n;
+}
+
+static int share_fault(void)
+{
+    return IS("share-ring") || IS("share-chain");
+}
+
+static int share_event(struct Sm8750GunyahEvent *e)
+{
+    static struct p9_msg requests[] = {
+        {.type=P9_TVERSION, .tag=UINT16_MAX, .msize=P9_MAX_FRAME, .version={(const uint8_t *)"9P2000.L", 8}},
+        {.type=P9_TATTACH, .afid=UINT32_MAX},
+        {.type=P9_TWALK, .newfid=1, .nw=1, .names={{(const uint8_t *)"file", 4}}},
+        {.type=P9_TLOPEN, .fid=1},
+        {.type=P9_TREAD, .fid=1, .count=16},
+        {.type=P9_TCLUNK, .fid=1}, // Change the opcode to Tremove on the wire.
+        {.type=P9_TREAD, .fid=1, .count=16},
+        {.type=P9_TWALK, .newfid=1, .nw=1, .names={{(const uint8_t *)"escape", 6}}},
+        {.type=P9_TWALK, .newfid=1, .nw=1, .names={{(const uint8_t *)"file", 4}}},
+        {.type=P9_TLOPEN, .fid=1}
+    };
+    static const unsigned errors[] = {0, 0, 0, 0, 0, EROFS, EBADF, ELOOP, 0, 0};
+    static int before, cycle;
+    static unsigned step, seq;
+    const uint32_t base = GUEST_RAM + 4096;
+    const uint32_t setup[][2] = {
+        {0x20, 1}, {0x24, 1}, {0x20, 3}, {0x38, 2}, {0x80, base},
+        {0x90, base+64}, {0xa0, base+128}, {0x44, 1}, {0x70, 15}
+    };
+    uint8_t *p = mapping + 4096;
+    assert(++runs < 100);
+    if (step < 5) {
+        if (!step) {
+            if (!cycle) before = fd_count();
+            assert(fd_count() == before && !share.session.msize);
+            for (unsigned i = 0; i < P9_MAX_FIDS; ++i) assert(!share.session.fids.slots[i].live);
+            assert(fcntl(opened[0], F_GETFD) == FD_CLOEXEC);
+            memset(p, 0, 512);
+        } else assert(e->value == (step == 1 ? 4 : (unsigned)"host"[step-2]));
+        *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventRead, 0xa004100 + (step ? step+1 : 0), step ? 1 : 2, 0};
+        ++step;
+        return 0;
+    }
+    if (step == 5) assert(e->value == 't');
+    *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventWrite, 0xa004000, 4, 0};
+    if (step-5 < sizeof setup / sizeof *setup) {
+        e->address += setup[step-5][0];
+        e->value = setup[step-5][1];
+        ++step;
+    } else if (share_fault() && share.dev.pending) {
+        assert(!expected_label && share.dev.pending == VIRTIO_INT_CONFIG);
+        assert(share.dev.status & VIRTIO_NEEDS_RESET);
+        assert(!kill(getpid(), SIGTERM));
+        while (!atomic_load(&stops)) sched_yield();
+        e->event = kSm8750GunyahEventExit;
+    } else if (share.dev.pending) {
+        assert(!expected_label && share.dev.pending == VIRTIO_INT_USED);
+        assert(load(p+130, 2) == seq+1);
+        unsigned len = load(p+136+8*(seq%2), 4);
+        struct p9_msg reply = {0};
+        assert(len <= 128 && p9_decode(p+384, len, P9_MAX_FRAME, &reply));
+        if (errors[seq]) assert(reply.type == P9_RLERROR && reply.ecode == errors[seq]);
+        else assert(reply.type == requests[seq].type+1);
+        if (seq == 4) assert(reply.count == 5 && !memcmp(reply.data, "hello", 5));
+        ++seq;
+        e->address += VIRTIO_INTERRUPT_ACK;
+        e->value = VIRTIO_INT_USED;
+    } else if (seq < sizeof requests / sizeof *requests) {
+        unsigned n = p9_encode(p+256, 128, P9_MAX_FRAME, &requests[seq]);
+        assert(n);
+        if (seq == 5) p[260] = P9_TREMOVE;
+        struct block_desc chain[] = {{base+256, n, 1, 1}, {base+384, 128, 2, 0}};
+        if (share_fault()) assert(share.dev.bad_ring);
+        if (IS("share-ring")) chain[0].next = 2; // Outside the two-entry queue.
+        if (IS("share-chain")) chain[0].flags = 0; // No writable reply buffer.
+        memcpy(p, chain, sizeof chain);
+        p[66] = seq+1;
+        expected_label = 14;
+        e->address += VIRTIO_NOTIFY;
+    } else {
+        assert(fd_count() == before+2);
+        if (cycle++) *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventExit, 0, 0, kSm8750GunyahExitOff};
+        else e->address += 0x70;
+        step = seq = 0;
+    }
+    return 0;
+}
+
 int IOConnectTrap2(uint32_t connection, uint32_t index, uintptr_t first, uintptr_t second)
 {
     assert(connection == 44);
@@ -1259,6 +1361,7 @@ int IOConnectTrap2(uint32_t connection, uint32_t index, uintptr_t first, uintptr
         *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventExit, 0, 0, kSm8750GunyahExitOff};
         return 0;
     }
+    if (IS("share-run") || share_fault()) return share_event(e);
     if (IS("seed-run")) {
         assert(++runs <= 2);
         if (runs == 1) {
@@ -1311,7 +1414,7 @@ static int checked_launch(int argc, char **argv, int blocked)
     assert(saved >= 0 && !pipe(diag));
     // Exercise full and readerless stderr without masking teardown failures.
     if (IS("interrupt")) close(diag[0]);
-    int full = IS("signal") || IS("late-full");
+    int full = IS("signal") || IS("late-full") || share_fault();
     if (full) {
         int flags = fcntl(diag[1], F_GETFL);
         assert(flags >= 0 && !fcntl(diag[1], F_SETFL, flags | O_NONBLOCK));
@@ -1363,6 +1466,8 @@ static int checked_launch(int argc, char **argv, int blocked)
                 reads ? "gh-linux: getrandom (0x5)\n" : "gh-linux: host UTC (0x22)\n";
             assert(n == (ssize_t)strlen(expected) && !strcmp(line, expected));
         }
+        if (!strncmp(mode, "share-", 6) && !IS("share-all") && !IS("share-image"))
+            assert(strstr(line, "--share-ro"));
         if (IS("bad") && !strcmp(argv[1], "missing")) assert(strstr(line, "open Image (0x2)"));
         if (IS("bad") && !strcmp(argv[2], "missing")) assert(strstr(line, "open initramfs (0x2)"));
         if (IS("bad") && !strcmp(argv[2], "initrd") && !strcmp(argv[1], "Image"))
@@ -1465,6 +1570,51 @@ int main(int argc, char **argv)
 {
     assert(argc == 4 || argc == 5);
     mode = argv[3];
+    if (!strncmp(mode, "share-", 6)) {
+        int master = -1, slave = -1;
+        if (share_fault()) {
+            assert(setsid() > 0 && !openpty(&master, &slave, NULL, NULL, NULL));
+            assert(!ioctl(slave, TIOCSCTTY, 0));
+            assert(dup2(slave, 0) == 0 && dup2(slave, 1) == 1);
+        }
+        int before = fd_count();
+        int all = IS("share-all"), run_share = IS("share-run") || share_fault();
+        int syntax = IS("share-missing") || IS("share-empty") || IS("share-twice");
+        char number[32];
+        if (all) {
+            assert(!socketpair(AF_UNIX, SOCK_DGRAM, 0, pair));
+            snprintf(number, sizeof number, "%d", pair[0]);
+        }
+        char *args[] = {argv[0], argv[1], argv[2], "--share-ro", IS("share-empty") ? "" : argv[4],
+                        "--disk-rw", "rw.img", "--seed-ro", "disk.img", "--console", "--net-fd", number, NULL};
+        if (IS("share-twice")) args[5] = "--share-ro";
+        int count = all ? 12 : IS("share-twice") ? 7 : IS("share-missing") ? 4 : 5;
+        struct termios saved, restored;
+        if (share_fault()) {
+            assert(!tcgetattr(slave, &saved));
+            args[count++] = "--raw-console";
+        }
+        assert(checked_launch(count, args, 0) == (syntax ? 2 : !IS("share-run")));
+        if (share_fault()) {
+            assert(termination_signal == SIGTERM && !outstanding && unmaps == 1);
+            assert(!tcgetattr(slave, &restored));
+            assert(saved.c_lflag == restored.c_lflag && saved.c_iflag == restored.c_iflag &&
+                   saved.c_oflag == restored.c_oflag && saved.c_cflag == restored.c_cflag &&
+                   !memcmp(saved.c_cc, restored.c_cc, sizeof saved.c_cc));
+            assert(!(fcntl(slave, F_GETFL) & O_NONBLOCK));
+        }
+        if (all) close(pair[1]);
+        assert(starts == (all || run_share) && stops == starts && closes == starts);
+        assert((runs > 0) == run_share && fd_count() == before);
+        assert(!share.dev.type && share_root.fd == -1);
+        if (share_fault()) {
+            assert(signal(SIGHUP, SIG_IGN) != SIG_ERR); // Closing the controlling PTY.
+            close(slave);
+            close(master);
+        }
+        for (unsigned i = 0; i < P9_MAX_FIDS; ++i) assert(!share.session.fids.slots[i].live);
+        return 0;
+    }
     if (!strncmp(mode, "seed-", 5)) {
         assert(argc == 5);
         int tree = IS("seed-start") || IS("seed-none");

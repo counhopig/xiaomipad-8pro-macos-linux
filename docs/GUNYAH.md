@@ -38,6 +38,7 @@ bash "$guest/alpine-vm.sh" --minirootfs alpine.tar.gz --sha256 "$ALPINE_SHA256" 
 - `gh-linux` 自动写入设备树的 `/chosen/rng-seed`（32 字节随机数）和 `/chosen/piano,utc-seconds`（宿主机 Unix 时间）。早期用户空间用有效时间校时，默认将 `/dev/vda` 挂为可写 ext4，再用 `switch_root` 让 Alpine 的 `/sbin/init` 接管 PID 1。只读的 `--disk` 无法启动此镜像。
 - 要使用只读项目盘，在 `alpine-vm.sh` 命令前加上 `PIANO_SEED_RO=1`，并确保 BusyBox 包含 `stat` 和 `ls`。配套使用生成的 initramfs 和根盘镜像。在 Linux 上用 `mke2fs -t ext4 -d project/ project.ext4 256M` 从可信的暂存目录创建新镜像。将干净且未挂载的镜像复制到 macOS，运行期间不要改动。
 - 在 `--disk-rw alpine.ext4` 后追加一次 `--seed-ro project.ext4`。使用独立的普通文件（512 B 至 1 TiB，大小为 512 B 的整数倍，不能是符号链接或根盘别名）。当 `/chosen/piano,seed-ro` 为字符串 `1` 时，早期用户空间按序列号（`piano-gh-linux` 和 `piano-gh-seed`）识别可写根盘和只读项目盘，核对两者的读写模式，再用 `ro,noload,nodev,nosuid,noexec` 将项目盘挂载到 `/mnt/project`。
+- 追加一次 `--share-ro <host_dir>`，通过只读 `9P2000.L` 共享受控的宿主目录。配合支持 `PIANO_SHARE_RO=1` 的客户机镜像，当 `/chosen/piano,share-ro` 为字符串 `1` 时，将标签 `host` 挂载到 `/mnt/share`。槽位 4（MMIO `0x0a004000`、SPI 20、RM 门铃 14）可与 `--seed-ro` 同时使用。宿主启动时解析指定路径。目录树中不要放置敏感文件或挂载别名，运行期间避免并发写入。客户机遍历时拒绝符号链接。
 
 `gh-nat` 在非特权用户态提供 IPv4 DHCP、UDP、DNS 和 TCP NAT，并自动传入 `--net-fd`。没有 `--net` 开关。每条 `--forward host_port:guest_port` 仅监听 `127.0.0.1` 上的 TCP 端口，参数中不写地址。最多 16 条，端口范围 1–65535，主机端口不可重复。不提供宿主机二层网桥或 virtio-fs 目录共享。
 

@@ -79,7 +79,7 @@ static inline void tree_cells(struct tree *t, const char *name, const uint32_t *
 enum { guest_seed_bytes = 32, guest_utc_digits = 10 };
 #define GUEST_UTC_MIN 1704067200LL  // 2024-01-01 UTC
 #define GUEST_UTC_MAX 4102444800LL  // 2100-01-01 UTC
-enum { guest_seed_slot = 3 };
+enum { guest_seed_slot = 3, guest_share_slot = 4 };
 
 struct named_boot {
     uint64_t image, initrd, end;
@@ -130,6 +130,7 @@ static inline uint32_t build_tree(const struct named_boot *boot, uint8_t *out, u
             tree_raw(&t, boot->rng_seed, guest_seed_bytes);
         }
         if (boot->slots & (1u << guest_seed_slot)) tree_string(&t, "piano,seed-ro", "1");
+        if (boot->slots & (1u << guest_share_slot)) tree_string(&t, "piano,share-ro", "1");
         if (boot->utc_seconds) tree_string(&t, "piano,utc-seconds", boot->utc_seconds);
         CELLS(&t, "linux,initrd-start", WIDE(boot->initrd));
         CELLS(&t, "linux,initrd-end", WIDE(boot->end));

@@ -2869,6 +2869,28 @@ done
 python3 -c 'open("disk.img","wb").write(bytes(512)+bytes(range(256))*2)'
 cp disk.img rw.img
 ln -f rw.img root-alias
+mkdir export
+printf hello >export/file
+ln -s ../initrd export/escape
+for mode in missing empty twice; do timeout 3 ./named Image initrd "share-$mode" export; done
+for path in missing initrd; do timeout 3 ./named Image initrd share-bad "$path"; done
+timeout 3 ./named missing initrd share-image export
+timeout 3 ./named Image initrd share-run "$PWD/export"
+for mode in ring chain; do timeout -k 1 2 ./named Image initrd "share-$mode" export; done
+cmp export/file initrd
+timeout 3 ./named Image initrd share-all export
+for prop in seed share; do
+    test "$(fdtget -tbx linux.dtb /chosen piano,$prop-ro)" = "31 0"
+done
+for slot in 0 1 2 3 4; do
+    slot_node=/virtio_mmio@a00${slot}000
+    slot_bell=/gunyah-vm-config/vdevices/bell-$((10+slot))
+    test "$(fdtget -tx linux.dtb "$slot_node" reg)" = "0 a00${slot}000 0 1000"
+    test "$(fdtget -tu linux.dtb "$slot_node" interrupts)" = "0 $((16+slot)) 1"
+    test "$(fdtget -tu rm.dtb "$slot_bell" interrupts)" = "0 $((16+slot)) 1"
+    test "$(fdtget -tu rm.dtb "$slot_bell" label)" = "$((10+slot))"
+    test "$(fdtget rm.dtb "$slot_bell" generate)" = "/hypervisor/bell-$((10+slot))"
+done
 ln -sf disk.img seed-link
 for path in root-alias rw.img seed-link missing writerless empty initrd . oversized; do
     timeout 3 ./named Image initrd seed-bad "$path"
