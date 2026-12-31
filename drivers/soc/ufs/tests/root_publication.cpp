@@ -351,8 +351,11 @@ void testGptEntryGeometry ()
 }
 }
 
-int main ()
+#include "esp_next.h"
+
+int main (int argc, char **argv)
 {
+  if (argc == 2 && !strcmp (argv[1], "--esp-next")) return testEspNext ();
   assert (rootCrc32 (reinterpret_cast<const uint8_t *> ("123456789"), 9) == 0xcbf43926U);
   assert (crc32 (reinterpret_cast<const uint8_t *> ("123456789"), 9) == 0xcbf43926U);
   assert (!strcmp (kMacosName, "macos"));

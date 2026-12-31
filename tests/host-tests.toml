@@ -1037,6 +1037,11 @@ paths = ["drivers/soc/ufs/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/ufs drivers/soc/ufs/tests/root_publication.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "ufs-esp-next"
+paths = ["drivers/soc/ufs/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/ufs drivers/soc/ufs/tests/root_publication.cpp -o $OUT/t && $OUT/t --esp-next"
+
+[[test]]
 name = "ufs-sleep-clocks"
 paths = ["drivers/soc/ufs/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/ufs drivers/soc/ufs/tests/sleep_clocks.cpp -o $OUT/t && $OUT/t"
