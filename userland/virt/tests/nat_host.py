@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Compare the sanitized codec with independently constructed wire images."""
+import socket
+from contextlib import ExitStack
+from select import select
 from pathlib import Path
 from struct import pack, unpack
-from subprocess import check_output, run
+from subprocess import Popen, check_output, run
 from tempfile import TemporaryDirectory
 
 DRIVER = r"""
@@ -59,9 +62,9 @@ def arp(sender=GIP, target=RIP, mac=GUEST):
 
 
 def ipv4(body, src=GIP, dst=RIP, flags=0, version=0x45, length=None,
-         ttl=37, proto=1, eth=ROUTER + GUEST):
+         ttl=37, proto=1, eth=ROUTER + GUEST, ident=123):
     header = pack("!BBHHHBBH4s4s", version, 0, 20 + len(body) if length is None else length,
-                  123, flags, ttl, proto, 0, src, dst)
+                  ident, flags, ttl, proto, 0, src, dst)
     return eth + b"\x08\x00" + replace(header, 10, checksum(header)) + body
 
 
@@ -249,3 +252,194 @@ for i, (frame, status, expected) in enumerate(cases):
     output = output[len(record):]
 assert not output
 print(f"gh-nat passed {len(cases)} wire cases")
+
+LOOP = r"""
+#undef poll
+#define _POSIX_C_SOURCE 200809L
+#include "nat.h"
+#include <arpa/inet.h>
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
+
+static int control, ports[2];
+static unsigned char tick;
+
+int test_poll(struct pollfd *fds, nfds_t n, int timeout)
+{
+    static int interrupted;
+    if (!interrupted) {
+        interrupted = 1;
+        errno = EINTR;
+        return -1;
+    }
+    for (nfds_t i = 1; i < n; i++) {
+        if (fds[i].fd < 0) continue;
+        int flags = fcntl(fds[i].fd, F_GETFL);
+        assert(flags >= 0 && (flags & O_NONBLOCK));
+    }
+    return poll(fds, n, timeout);
+}
+
+int test_clock(clockid_t id, struct timespec *t)
+{
+    if (id != CLOCK_MONOTONIC) abort();
+    *t = (struct timespec){.tv_sec = tick};
+    return 0;
+}
+
+void test_peer(struct sockaddr_in *peer)
+{
+    unsigned ip = ntohl(peer->sin_addr.s_addr);
+    int port = ntohs(peer->sin_port);
+    // Any disallowed address reaching connect fails before external I/O.
+    if ((ip != 0x5db8d822 && ip != 0x5db8d823) || port < 7007 || port > 7008)
+        abort();
+    peer->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    peer->sin_port = htons(ports[port - 7007]);
+}
+
+static int count(void)
+{
+    int n = 0;
+    for (int i = 0; i < 256; i++) n += fcntl(i, F_GETFD) >= 0;
+    return n;
+}
+
+static int stop(void)
+{
+    struct pollfd p = {.fd = control, .events = POLLIN};
+    if (poll(&p, 1, 0) <= 0) return 0;
+    if (read(control, &tick, 1) != 1 || tick == 255) return 1;
+    unsigned char n = count();
+    if (write(control, &n, 1) != 1) abort();
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 5) return 1;
+    control = atoi(argv[2]);
+    ports[0] = atoi(argv[3]);
+    ports[1] = atoi(argv[4]);
+    int before = count();
+    return nat_loop(atoi(argv[1]), stop) || count() != before;
+}
+"""
+
+PUBLIC = socket.inet_aton("93.184.216.34")
+SECOND = socket.inet_aton("93.184.216.35")
+
+
+def packet(data, sport=4000, dst=PUBLIC, port=7007, src=GIP, **kwargs):
+    n = len(data) + 8
+    body = pack("!HHHH", sport, port, n, 0) + data
+    check = checksum(src + dst + pack("!HH", 17, n) + body)
+    return ipv4(replace(body, 6, check if check != bytes(2) else b"\xff\xff"),
+                src, dst, proto=17, **kwargs)
+
+
+def relay(exe, guest, child, ctrl, command, a, b):
+    for s in guest, ctrl, a, b:
+        s.settimeout(3)
+    for s in a, b:
+        s.bind(("127.0.0.1", 0))
+    fds = child.fileno(), command.fileno()
+    proc = Popen([exe, *map(str, fds), str(a.getsockname()[1]), str(b.getsockname()[1])],
+                 pass_fds=fds)
+
+    def tick(t):
+        ctrl.send(bytes([t]))
+        return ctrl.recv(1)[0]
+
+    def barrier():
+        guest.send(ping)
+        assert guest.recv(2048) == ipv4(echo(b"abc", 0), RIP, GIP, ttl=64, eth=GUEST + ROUTER)
+        assert not select([a, b, guest], [], [], 0)[0]
+
+    def outbound(server, data, *args):
+        guest.send(packet(data, *args))
+        received, addr = server.recvfrom(2048)
+        assert received == data
+        return addr
+
+    def reverse(data, sport=4000, dst=PUBLIC, port=7007):
+        return packet(data, port, GIP, sport, dst, ttl=64, eth=GUEST + ROUTER, ident=0)
+
+    try:
+        base = tick(0)
+        for ip in ("0.0.0.0", "0.1.2.3", "10.0.2.2", "10.255.1.1", "127.0.0.1",
+                   "127.255.0.1", "172.16.0.1", "172.31.255.255", "192.168.1.2",
+                   "169.254.1.1", "100.64.0.1", "100.127.255.255", "224.0.0.1",
+                   "239.255.1.1", "240.1.2.3", "255.255.255.255", "192.0.2.1",
+                   "198.18.1.1", "198.51.100.10", "203.0.113.1"):
+            guest.send(packet(b"deny", dst=socket.inet_aton(ip)))
+        good = packet(b"abc")
+        unchecked = replace(good, 40, bytes(2))
+        for bad in (replace(unchecked, 38, pack("!H", 10)), good[:-1], good[:-1] + b"x", packet(bytes(1473)), packet(b"", src=ZERO),
+                    packet(b"", src=OTHER), packet(b"", flags=8192), packet(b"", ttl=0),
+                    packet(b"", eth=BCAST + GUEST), replace(good, 6, ROUTER),
+                    replace(good, 24, bytes(2)), replace(good, 38, bytes(2)),
+                    replace(good, 38, b"\xff\xff"), packet(b"", 0), packet(b"", port=0)):
+            guest.send(bad)
+        barrier()
+        assert tick(0) == base
+
+        flows = [(a, b"abc", 4000, PUBLIC, 7007), (a, bytes(1472), 4001, PUBLIC, 7007),
+                 (b, b"", 4000, PUBLIC, 7008), (a, b"xyz", 4000, SECOND, 7007)]
+        peers = [outbound(*flow) for flow in flows]
+        assert len(set(peers)) == 4
+        b.sendto(b"forged", peers[0])
+        a.sendto(bytes(1473), peers[0])
+        for (server, data, *_), addr in reversed(list(zip(flows, peers))):
+            server.sendto(data, addr)
+        assert {guest.recv(2048) for _ in flows} == {reverse(*f[1:]) for f in flows}
+        # Encode zero as all ones, then fold the carry from 0x1ffff twice.
+        for data, check in ((bytes.fromhex("92f1"), 0xffff), (bytes.fromhex("92f2"), 0xfffe)):
+            a.sendto(data, peers[0])
+            reply = guest.recv(2048)
+            assert reply[40:42] == pack("!H", check), data.hex()
+            assert reply == reverse(data)
+        assert tick(59) == base + 4
+        # IPv4 UDP permits an omitted checksum. Refresh a second slot by reply only.
+        guest.send(replace(packet(b"refresh"), 40, bytes(2)))
+        assert a.recvfrom(2048) == (b"refresh", peers[0])
+        a.sendto(b"inbound", peers[1])
+        assert guest.recv(2048) == reverse(b"inbound", 4001)
+        tick(60)
+        barrier()
+        assert tick(60) == base + 2
+        tick(119)
+        barrier()
+        assert tick(119) == base
+
+        first = outbound(a, b"first")
+        for i in range(1, 64):
+            outbound(a, bytes([i]), 4000 + i)
+        guest.send(packet(b"overflow", 4064))
+        barrier()
+        assert tick(119) == base + 64
+        assert outbound(a, b"reuse") == first
+        ctrl.send(b"\xff")
+        assert proc.wait(timeout=3) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+with TemporaryDirectory() as tmp, ExitStack() as stack:
+    exe = Path(tmp) / "loop"
+    run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+         "-fno-sanitize-recover=all", "-DNAT_TEST", "-Dpoll=test_poll", "-Dclock_gettime=test_clock", "-I", src,
+         *(src / name for name in ("frame.c", "dhcp.c", "nat.c", "udp.c")),
+         "-x", "c", "-", "-o", exe], input=LOOP.encode(), check=True)
+    sockets = [*socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM),
+               *socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM),
+               *(socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2))]
+    relay(exe, *(stack.enter_context(s) for s in sockets))
+print("gh-nat passed connected UDP relay, filtering, expiry, capacity and teardown")
