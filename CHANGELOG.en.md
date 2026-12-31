@@ -5,6 +5,18 @@
 
 > `counhopig/xiaomipad-8pro-macos-linux` uses independent versioning starting at **`1.0.0`** for Xiaomi Pad 8 Pro (`piano`); section `0.11.0` and earlier are preserved verbatim from upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro.
 
+## 2.4.6
+
+2027-01-01 · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)
+
+- **Camera and hardware ISP** · Shutdown rechecks disabled rails so a transient `ldoi1` reading no longer latches a false failure. The driver reuses verified MCLK PLL0 standby settings, checks output readiness and allows RAW fallback only after an actual PIX start attempt. (#264, #267)
+- **Diagnostics** · HardwareDiag recognizes `NativeUfsRoot`, `Sm8750Bluetooth` and `PianoCameraExtension` and requests Bluetooth access at launch. It clears the false warning for stock `LpdEnableRaw=0` while retaining `Serious` thermal warnings and legacy CLI counts. It checks `Sm8750Torch` readiness without lighting the flash and uses `/opt/piano/bin/piano-torch` for manual control. (#265, #266)
+- **App signing** · Full bundle signatures cover `Info.plist` in HardwareDiag.app and PianoStatus.app. Prebuilt packages preserve both `CodeResources` files and the PianoStatus Traditional Chinese localization, with round-trip tests. (#268)
+- **Branches and CI** · Routine changes go to `dev`. Reserve `main` for verified releases and emergency fixes. CI checks both branches. Releases require integrated checks, device validation and a documentation review. (#262)
+- **Documentation** · Audited installation, updates, Android recovery, Gunyah, driver and user utility guides across the repository. Rewrote both READMEs to distinguish host tests from device results. (#258, #259, #260, #261, #263)
+
+**Device coverage** · BOE 16 GB / 512 GB RC2 (`ea008a79`) passed 12/12 JSON diagnostics and strict signature verification for both apps and both CLI tools. The rear S5KJN1 stopped cleanly in 8/8 consecutive Photo Booth sessions. The front OV32D40 result covers 153 frames on v2.4.5. Both delivered 1080p NV12 at 30 fps with `clean=1`. The locked screen prevented retesting interactive camera switching and the Bluetooth permission prompt. CSOT, other capacities, Global hardware and Global ROMs need separate testing.
+
 ## 2.4.5
 
 2027-01-01 · **Stable release** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)

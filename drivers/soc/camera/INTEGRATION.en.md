@@ -11,7 +11,11 @@ Desktop builds on `piano` enable `sm8750-camera=5` by default in [`tools/build`]
 - Level `4` is skipped (formerly reserved for the user-space ISP stage; passing `4` runs level `5`).
 - Levels above 3 map to `sm8750-camera=5`. Live capture defaults to the Spectra TFE 980 hardware ISP pixel path (`piano-camera-pix=1`). It outputs 1080p NV12 and supports GT9764 autofocus (AF) on the rear camera and automatic white balance (AWB). Set `piano-camera-pix=0` to disable this path. The live `Sm8750CameraUserClient` checks entitlement and uses three 16 MiB ABI v2 slots (48 MiB total). `org.piano.camera.extension` supplies live capture.
 
-> `1 → 2 → 3 → 5` is the staged test sequence. The driver allocates 4 KiB L3 SMMU page tables on demand. Internal camera capture remains unverified on hardware for this release. Neither simulated frames nor a working flash establish camera output. See [Hardware Support Status](../../../README.en.md#hardware-support-status).
+> `1 → 2 → 3 → 5` is the staged test sequence. The driver allocates 4 KiB L3 SMMU page tables on demand. Neither simulated frames nor a working flash establish camera output. See [Hardware Support Status](../../../README.en.md#hardware-support-status).
+
+Live capture reuses a verified MCLK PLL0 standby configuration and checks output readiness. RAW fallback requires an actual PIX start attempt. At shutdown the driver rechecks disabled rails before latching a failure, since `ldoi1` can still report `STATUS1=0x87` immediately after `EN_CTL=0x00`.
+
+On BOE RC2 (`ea008a79`), the same `PianoCameraExtension` process completed eight rear Photo Booth sessions at 1080p 30 fps NV12 (`pix=1`). All seven warm starts reused PLL0. All eight stops reported `ldoi1 status 03 en 00` and `clean=1`, with no unsafe latch, kernel drops or SMMU faults. Two sessions each reported one user-space drop. The front camera delivered 153 frames at the same format with `clean=1` on v2.4.5. Interactive switching was not retested on RC2.
 
 ## Scope
 

@@ -25,6 +25,7 @@
 - **Graphics and video** · TurnipMetal runs the 3200×2136 desktop at 120 Hz on Adreno 830. Iris VPU 3.5 accelerates VideoToolbox encoding and decoding.
 - **Linux and Docker** · Run Alpine on Gunyah without root using an entitled `gh-linux` and `gh-nat`. Alongside VirtIO block and networking, attach a read-only disk (`--seed-ro`) or share a directory over read-only 9P2000.L (`--share-ro`).
 - **Tablet hardware** · NT36532E ten-finger touch, WN8030 backlit magnetic keyboard, quad speakers, dual microphones, WCN7860 Wi-Fi, automatic brightness, four-way rotation and dual-cell charge limits with bypass.
+- **Cameras** · Both cameras delivered 1080p NV12 at 30 fps on the BOE tablet in separate builds. The rear camera completed eight consecutive Photo Booth sessions on v2.4.6 RC2.
 - **Native tools** · Monitor the tablet with PianoStatus, type with a docked, split or floating PianoTouchKeyboard, and test devices with HardwareDiag.
 - **Dual boot** · Choose Android A for one boot. Eligible EFI System Partition (ESP) updates preserve Android user data and the macOS `Data` volume.
 
@@ -63,7 +64,7 @@ Agents and reviewers must use isolated keyless inputs. Private owner builds may 
 
 ## Hardware Support Status
 
-**v2.4.5 reference device** · Xiaomi Pad 8 Pro (`piano`, 16 GB / 512 GB, BOE `gpio100=1`). CSOT, other capacities, Global hardware and Global ROMs each need separate testing.
+**v2.4.6 reference device** · Xiaomi Pad 8 Pro (`piano`, 16 GB / 512 GB, BOE `gpio100=1`). CSOT, other capacities, Global hardware and Global ROMs each need separate testing.
 
 | Subsystem | Status | Tested scope and limits |
 |---|---|---|
@@ -78,7 +79,7 @@ Agents and reviewers must use isolated keyless inputs. Private owner builds may 
 | [UFS](drivers/soc/ufs/README.md) and USB host | Tested | Persistent APFS works and a USB mouse enumerated in 0.6 s. USB 3.2 storage throughput remains untested and port numbers vary. |
 | [Power and dual-cell charging](drivers/soc/power/README.md) | Partial | Charge limits, smart bypass and dual-pack readings work. The initial 67 W MiPPS probe (#253) and parallel buck unloading before constant-voltage charging (#256) passed host tests only and await hardware retesting. |
 | ALS, rotation and HID | Tested | Automatic brightness works and attaching the keyboard pauses four-way rotation (check touch alignment in each orientation). HID withdraws invalid temperature, current and voltage readings. |
-| [Internal cameras](drivers/soc/camera/INTEGRATION.en.md) and [flash](drivers/soc/torch/README.en.md) | Partial | Capture remains unverified for this release. Earlier BOE tests passed on/off and a timed 400 mA flash. |
+| [Internal cameras](drivers/soc/camera/INTEGRATION.en.md) and [flash](drivers/soc/torch/README.en.md) | Partial | Rear S5KJN1 on RC2 (8/8 sessions) and front OV32D40 on v2.4.5 (153 frames) both stopped with `clean=1`. Earlier BOE tests passed on/off and a timed 400 mA flash. |
 | [Gunyah virtualization](docs/GUNYAH.en.md) | Standalone | Alpine and Docker ran on hardware with `gh-linux` and `gh-nat`, with `--share-ro` verified in Stage 16. Both tools are excluded from the default bundle. |
 | Hexagon NPU | Unavailable | No verified macOS inference path. The CDSP reservation overlaps sensor and audio allocations. |
 
@@ -137,12 +138,13 @@ These observations span different builds and do not qualify any release as a who
 </details>
 
 <details>
-<summary>v2.0.0 through v2.4.5 · Device and host validation</summary>
+<summary>v2.0.0 through v2.4.6 · Device and host validation</summary>
 
 - **v2.0.0** · The BOE tablet booted the RAM installer with touch and separately booted macOS 27.3 (26C62) using six public keyless files and 17 local firmware files. Both preserved data. Wi-Fi downloads on untouched tablets with a 1970 clock and actual power loss during FAT rename remain untested.
 - **v2.1.0–v2.1.1** · BOE switched through five QSEED4 HiDPI modes. Installer regression passed 599 host/KVM tests and read-only touch and Wi-Fi firmware extraction on hardware. No destructive test ran.
 - **v2.2.0–v2.3.0** · BOE booted and woke the display without a monitor. `aa27c10c` logged 1,493 compressed flips without underruns and `b921c014` completed 538/538. Color accuracy, external displays, two-finger keyboard scrolling and full release rollback remained unverified.
-- **v2.4.0–v2.4.5** · Changes covered wireless power management, keyboard layouts and boot-state checks. Gunyah added read-only disks and directories for Alpine and Docker. Stage 16 verified read-only 9P2000.L sharing on hardware at `f51fb109`. The full current dual-mount recipe remains unverified on the tablet. See the [release history](CHANGELOG.en.md).
+- **v2.4.0–v2.4.5** · Changes covered wireless power management, keyboard layouts and boot-state checks. Gunyah added read-only disks and directories for Alpine and Docker. Stage 16 verified read-only 9P2000.L sharing on hardware at `f51fb109`. The full current dual-mount recipe remains unverified on the tablet.
+- **v2.4.6** · On BOE RC2 (`ea008a79`), `hardware-diag --json` passed 12/12 checks. The screen was locked, so interactive camera switching and the Bluetooth permission prompt in HardwareDiag remain unverified on this build. See the [release history](CHANGELOG.en.md).
 
 </details>
 

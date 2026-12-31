@@ -5,6 +5,18 @@
 
 > 本仓采用独立版本号（自 **`1.0.0`** 起），记录 `counhopig/xiaomipad-8pro-macos-linux` 在小米平板 8 Pro（`piano`）上的演进；下方 `0.11.0` 及更早版本为上游 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 的历史记录（原样保留）。小米平板 8 Pro 的实际支持情况以[本仓硬件状态](README.md#硬件支持状态)为准。
 
+## 2.4.6
+
+2027-01-01 · 小米平板 8 Pro（`piano`）· macOS 27.3（`26C62`）
+
+- **相机与硬件 ISP**　停流时复查已关闭的电源轨，避免 `ldoi1` 瞬时读数误锁存故障。复用经核验的 MCLK PLL0 待机配置并检查输出就绪状态。只有实际尝试启动 PIX 后才允许回退到 RAW。（#264、#267）
+- **硬件诊断**　HardwareDiag 识别 `NativeUfsRoot`、`Sm8750Bluetooth` 和 `PianoCameraExtension`，启动时请求蓝牙权限。修正原厂 `LpdEnableRaw=0` 误报，保留 `Serious` 温控警告和原有命令行计数。检查 `Sm8750Torch` 就绪状态时不点灯，手动控制使用 `/opt/piano/bin/piano-torch`。（#265、#266）
+- **应用签名**　完整签署 HardwareDiag.app 和 PianoStatus.app，签名覆盖 `Info.plist`。预构建包保留两份 `CodeResources` 和 PianoStatus 繁体中文资源，并增加打包还原测试。（#268）
+- **分支与 CI**　常规改动进入 `dev`，`main` 用于已验证的发布和紧急修复。CI 检查两个分支，发布前须完成集成检查、真机验证与文档审查。（#262）
+- **文档**　全面审查安装、升级、Android 恢复、Gunyah、驱动和用户工具指南，重写双语 README，区分主机测试与真机结果。（#258、#259、#260、#261、#263）
+
+**实测范围**　BOE 16 GB / 512 GB 的 RC2（`ea008a79`）通过 12/12 项 JSON 诊断，两款应用及两个命令行工具均通过严格签名验证。后摄 S5KJN1 连续 8/8 轮 Photo Booth 取景正常停流，前摄 OV32D40 的 153 帧记录来自 v2.4.5，均为 1080p 30 fps NV12、`clean=1`。锁屏期间未复测前后摄交互切换或蓝牙授权弹窗。CSOT、其他容量、国际版硬件和 Global ROM 仍需单独验证。
+
 ## 2.4.5
 
 2027-01-01 · **正式版** · 小米平板 8 Pro（`piano`）· macOS 27.3（`26C62`）

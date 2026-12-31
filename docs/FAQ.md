@@ -103,7 +103,7 @@ grep -E 'SMShoveStep|systemmigrationd' /var/log/install.log | tail -n 200
 
 驱动注册 `AppleMetalOpenGLRenderer` 并包含 drawable 和翻译路径。特定 `NSOpenGLPixelFormat` 或应用仍可能失败，请注明版本与具体现象。WezTerm 可尝试在 `~/.wezterm.lua` 设置 `front_end = 'WebGpu'`。
 
-设备限制见[硬件状态](../README.md#硬件支持状态)。HardwareDiag 未找到外设时，先确认连接和驱动。默认启用内置摄像头与闪光灯（`sm8750-camera=5`、`sm8750-torch=2`）。此前已实测闪光灯，本版未实测内置摄像头采集。蓝牙 H4 注册已确认，配对和音频串流未验证。暂不支持红外发射和 Hexagon NPU。手写笔遥测不会创建设备。Metal 4 与 ICB 的实机验证仍在进行。
+设备限制见[硬件状态](../README.md#硬件支持状态)。HardwareDiag 未找到外设时，先确认连接和驱动。默认启用内置摄像头与闪光灯（`sm8750-camera=5`、`sm8750-torch=2`）。就绪检查通过不能证明摄像头出帧或闪光灯点亮。蓝牙 H4 注册已确认，配对和音频串流未验证。暂不支持红外发射和 Hexagon NPU。手写笔遥测不会创建设备。Metal 4 与 ICB 的实机验证仍在进行。
 
 **实验性 USB-C DisplayPort** 默认开启。影响启动时**先拔掉扩展坞或转接器**再正常启动。仅经授权并备份 `EFI/UniXNU/unixnu.toml` 原件后，在 `id = "macos"` 入口保留所有其他参数，将唯一的 `args` 值内的 DP 参数替换或补成恰好一个 `sm8750-dp=0`。仅缺键时新增 `args = "sm8750-dp=0"`。此方法待实测。保持 KC 与 Project 配套。
 

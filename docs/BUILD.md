@@ -136,7 +136,7 @@ Android OTA 后，先核对当前槽位和已安装的 HyperOS 版本，再尝�
 
 采集器按 `androidboot.hwc` 选择 `modem_a:image/peach/` 下的无线板文件。CN 只取 `bd_p81.elf`，明确的非 CN 地区只取 `bd_p81gl.elf`，仅在缺失或未知时才允许前者缺失后尝试后者。输出均为 `WCN7860/bdwlan.elf`。Global 只在主机上用合成样本验证。`EFI/DARWIN/firmware/current/COMPLETE` 记录实收的长度与 SHA-256，打包、桌面组装和 ESP 更新复核同一代文件。`persist`、SoC、ROM 传感器与面板校准另行绑定。
 
-构建根据 [kc-modules.txt](../boards/piano/kc-modules.txt) 选择驱动组，按清单顺序链接内核集合。默认包含 `Sm8750Camera`、`Sm8750Torch` 与 `Sm8750Video`（Iris VPU 3.5）；`tools/build` 在 `piano` 上默认附加 `sm8750-video=6 sm8750-video-vt=1 sm8750-torch=2 sm8750-camera=5`（无启动参数时各驱动仍回退跳过探测）。`piano` 上的 `Sm8750Dp` 默认启用热插拔，须有客户端接入才会上电。驱动已实现链路训练和扫描输出，外接显示器兼容性仍需实测。构建桌面时需在输入目录下提供本机固件 `piano-firmware/Sm8750Video/vpu35_4v.mbn`。`pins/vendor-firmware.lock.toml` 记录两个已知版本的长度和摘要。其他机主版本仍须通过上述校验。内置摄像头采集未经本版真机验证。
+构建根据 [kc-modules.txt](../boards/piano/kc-modules.txt) 选择驱动组，按清单顺序链接内核集合。默认包含 `Sm8750Camera`、`Sm8750Torch` 与 `Sm8750Video`（Iris VPU 3.5）；`tools/build` 在 `piano` 上默认附加 `sm8750-video=6 sm8750-video-vt=1 sm8750-torch=2 sm8750-camera=5`（无启动参数时各驱动仍回退跳过探测）。`piano` 上的 `Sm8750Dp` 默认启用热插拔，须有客户端接入才会上电。驱动已实现链路训练和扫描输出，外接显示器兼容性仍需实测。构建桌面时需在输入目录下提供本机固件 `piano-firmware/Sm8750Video/vpu35_4v.mbn`。`pins/vendor-firmware.lock.toml` 记录两个已知版本的长度和摘要。其他机主版本仍须通过上述校验。
 
 `tools/build virt` 编译 `Sm8750Gunyah`，`tools/build utilities` 生成 `/usr/local/bin/piano-virt`。桌面内核集合为 vmnet 保留 `IOUserEthernet`。安装匹配版本后，`piano-virt --probe` 从 IORegistry 只读查询启动时的 HYP_IDENTIFY 和 RM VMID，不打开虚拟机或磁盘。服务缺失时探测失败，应先检查引导交接和驱动日志。独立的 `gh-linux` 和 `gh-nat` 启动流程见 [Gunyah 客体指南](GUNYAH.md)。
 

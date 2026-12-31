@@ -68,7 +68,7 @@ Apple 账户已可登录，但不支持「查找我的 Mac」、FileVault 或 iC
 - **切换系统**　在 UniXNU 倒计时内选 Android 只影响下一次启动。PianoStatus 确认后可请求 Android A 或 Fastboot。取消系统重启或重启报错后重开面板，若「下次启动」仍有目标，点「取消」并复核。即时失败时的回滚也可能失败。
 - 独立 `boot` 和 `desktop` 默认 300 秒复位。bundle 内部用 `--reset-after 0`，仍有 180 秒 WindowServer 保护。
 - PianoStatus 可提示新版本，有更新入口时可选择重启。安装器另行核验发布文件。
-- **交互测试**　打开 `/Applications/HardwareDiag.app`。逐项测试触控和按键、显示、左右声道、麦克风录音回放及 Wi-Fi 和 BLE 扫描。手写笔霍尔值来自启动时的探测。蓝牙服务已注册只表示驱动可见，配对与连接还需实测。
+- **交互测试**　打开 `/Applications/HardwareDiag.app`。逐项测试触控和按键、显示、左右声道、麦克风录音回放及 Wi-Fi 和 BLE 扫描。HardwareDiag 启动时请求蓝牙权限。手写笔霍尔值来自启动时的探测。蓝牙服务已注册只表示驱动可见，配对与连接还需实测。
 - **命令行与报告**　`hardware-diag` 输出设备快照，`--json` 输出 JSON，`--bench` 加测 Metal 数据拷贝和 64 MiB 临时文件读写。桌面导出的快照不含录音、按键日志和附近设备清单，分享前仍请检查。 即使退出码为 0，也要检查 `hardware-diag --json --bench` 输出中的 `metal_test` 和 `storage_bench`。
 - **Wi-Fi 省电**　默认 `sm8750-wifi-ps=1`。用 `sysctl machdep.sm8750_wifi_ps` 查看运行时设置。
 
@@ -92,7 +92,7 @@ Apple 账户已可登录，但不支持「查找我的 Mac」、FileVault 或 iC
 
 `sm8750-camera=5` · `sm8750-torch=2` · `hardware-diag --json`
 
-本版未在真机验证内置摄像头采集。请将闪光灯状态与取景结果分开记录。
+用 Photo Booth 分别检查前后摄实时画面。JSON 快照只检查就绪状态，不会点亮闪光灯。请将闪光灯状态与取景结果分开记录。
 
 - `piano-torch status`
 - `piano-torch on MA SECONDS` (10–100 mA / 10 mA, 1–300 s)

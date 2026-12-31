@@ -68,7 +68,7 @@ The host prefers read-only capture of `persist.tar`, SoC attributes and `rom.tar
 - **Switch systems** by choosing Android during the UniXNU countdown for one boot. PianoStatus can request Android A or Fastboot after confirmation. If a restart is cancelled or fails, reopen the panel. If Next Boot still shows a target, select Cancel and verify clearance. Rollback after an immediate error can itself fail.
 - Standalone `boot` and `desktop` reset after 300 seconds by default. Bundle uses `--reset-after 0` internally with a 180-second WindowServer guard.
 - PianoStatus can notify you of a newer version and offer a restart if the update entry exists. The installer checks release assets separately.
-- **Interactive tests** in `/Applications/HardwareDiag.app` cover touch, buttons, display, left and right audio, microphone loopback, Wi-Fi and BLE scans. Pen Hall readings come from the boot probe. Bluetooth service registration alone does not establish pairing or connectivity.
+- **Interactive tests** in `/Applications/HardwareDiag.app` cover touch, buttons, display, left and right audio, microphone loopback, Wi-Fi and BLE scans. HardwareDiag requests Bluetooth access at launch. Pen Hall readings come from the boot probe. Bluetooth service registration alone does not establish pairing or connectivity.
 - **Reports** from `hardware-diag` contain a snapshot. Use `--json` for JSON and `--bench` for additional Metal copy and 64 MiB temporary file tests. Desktop snapshots exclude audio recordings, key logs and nearby device lists. Review before sharing. Inspect `metal_test` and `storage_bench` in `hardware-diag --json --bench` even on exit 0.
 - **Wi-Fi power saving** defaults to `sm8750-wifi-ps=1`. Check the runtime setting with `sysctl machdep.sm8750_wifi_ps`.
 
@@ -92,7 +92,7 @@ Public builds default to pump off. Charging supervision can prevent idle sleep. 
 
 `sm8750-camera=5` · `sm8750-torch=2` · `hardware-diag --json`
 
-Internal camera capture remains unverified on hardware for this release. Record flash status separately from preview results.
+Use Photo Booth to check live video from each camera. The JSON snapshot reports readiness without firing the flash. Record flash status separately from preview results.
 
 - `piano-torch status`
 - `piano-torch on MA SECONDS` (10–100 mA / 10 mA, 1–300 s)

@@ -163,7 +163,7 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 | 视频 | Iris VPU 3.5 | `sm8750-video=6 sm8750-video-vt=1`，`vpu35_4v.mbn`。VideoToolbox 零拷贝 1080p H.264 与 4K HEVC、休眠唤醒与 8K HEVC 有既往实测。沙盒 `VTDecoderXPCService` 硬解，HEIC 瓦片仅解码。8 位编码每边 ≤8192，块预算 8192×4352，P010 测试限 4096×2176。低延迟码率由客户端控制，按负载选级。最多 16 路共享每帧与等效 8K60 吞吐预算，非实测速率。销毁前唤醒并等待工作线程，传递关闭错误，释放表面。 | `drivers/soc/video/`、`userland/video-service/` |
 | 外接显示器 | Linux: `drm/msm/dp`、`phy-qcom-qmp-combo` | `piano` 上的 `Sm8750Dp` 默认启用热插拔，须有客户端接入才会上电。驱动已实现链路训练和扫描输出，外接显示器兼容性仍需实测。 | `drivers/soc/dp/` |
 | 红外 | GPIO29 上的 SPI15 MOSI | 默认关闭。仅一个 `piano-ir=1` 时在 `PianoIR/BootIRSurvey` 发布一次采样，记录 GPIO 输出、引脚和锁存均低的条件、GCC 分支原值及 CLK_SEL 0 配置。不发射，不测实时频率。 | [红外采样](../drivers/board/piano/ir/PianoIR.cpp) |
-| 相机与闪光灯 | GCC、TLMM 与 PM8550 | `piano` 默认启用 `sm8750-camera=5`（CoreMediaIO ABI v2 实时流，前后摄 1080p30 + Spectra TFE 980 + GT9764 AF）与 `sm8750-torch=2`（PM8550 常亮与 400 mA / ≤300 ms 硬件定时脉冲）；无对应启动参数时驱动仍跳过探测。本版未实测内置摄像头采集。 | [相机](../drivers/soc/camera/INTEGRATION.md)、[闪光灯](../drivers/soc/torch/README.md) |
+| 相机与闪光灯 | GCC、TLMM 与 PM8550 | `piano` 默认启用 `sm8750-camera=5`（CoreMediaIO ABI v2 实时流，前后摄 1080p30 + Spectra TFE 980 + GT9764 AF）与 `sm8750-torch=2`（PM8550 常亮与 400 mA / ≤300 ms 硬件定时脉冲）；无对应启动参数时驱动仍跳过探测。 | [相机](../drivers/soc/camera/INTEGRATION.md)、[闪光灯](../drivers/soc/torch/README.md) |
 | NPU | Hexagon | 尚无推理驱动。CDSP 的 25 MiB 保留区已有 8 MiB 分给传感器 FastRPC，另有 16 MiB 预留给音频。启动 CDSP 前须消除冲突。 | [DSP 内存分配](../drivers/common/include/Sm8750DspMemory.h) |
 
 QSEED4 几何条件、光标要求和冷唤醒检查见[功耗和扫描输出](METAL.md#功耗和扫描输出)。

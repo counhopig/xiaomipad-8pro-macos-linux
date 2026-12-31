@@ -25,6 +25,7 @@
 - **图形与视频**　Adreno 830 通过 TurnipMetal 驱动 3200×2136、120 Hz 桌面，Iris VPU 3.5 为 VideoToolbox 提供硬件编解码。
 - **Linux 与 Docker**　签有虚拟化权限的 `gh-linux` 配合 `gh-nat`，普通用户即可通过 Gunyah 运行 Alpine。除 VirtIO 磁盘和网络外，还能只读挂载项目盘（`--seed-ro`）或通过 9P2000.L 共享目录（`--share-ro`）。
 - **平板交互**　NT36532E 十指触控、WN8030 背光磁吸键盘、四扬声器与双麦克风、WCN7860 Wi-Fi、自动亮度、四向旋转及双电池充电限制与旁路供电。
+- **内置相机**　BOE 机型前后摄在不同版本上分别实测 1080p 30 fps NV12。v2.4.6 RC2 后摄连续完成 8 轮 Photo Booth 取景。
 - **原生工具**　用 PianoStatus 看实时状态，用 PianoTouchKeyboard 切换停靠、拆分或浮动键盘，用 HardwareDiag 测试硬件。
 - **双启动**　可单次启动 Android A。符合条件的 EFI 系统分区（ESP）升级保留 Android 用户数据和 macOS `Data` 卷。
 
@@ -63,7 +64,7 @@
 
 ## 硬件支持状态
 
-**v2.4.5 参考机型**　小米平板 8 Pro（`piano`，16 GB / 512 GB，BOE `gpio100=1`）。CSOT、其他容量、国际版硬件和 Global ROM 均需单独验证。
+**v2.4.6 参考机型**　小米平板 8 Pro（`piano`，16 GB / 512 GB，BOE `gpio100=1`）。CSOT、其他容量、国际版硬件和 Global ROM 均需单独验证。
 
 | 子系统 | 状态 | 实测范围与限制 |
 |---|---|---|
@@ -78,7 +79,7 @@
 | [UFS](drivers/soc/ufs/README.md) 与 USB 主机 | 实测 | APFS 持久化可用，USB 鼠标 0.6 秒完成枚举。USB 3.2 存储吞吐待测，端口号可能变化。 |
 | [供电与双电池充电](drivers/soc/power/README.md) | 部分 | 已验证充电上限、智能旁路和双电池读数。67 W MiPPS 首次探测（#253）及恒流转恒压前卸载并联支路（#256）仅通过主机测试，待实机复测。 |
 | 环境光、旋转与 HID | 实测 | 自动亮度和四向旋转可用，接键盘盖时暂停旋转，各方向触控对齐需单验。HID 报告温度、电流和电压，读数失效时撤回。 |
-| [内置相机](drivers/soc/camera/INTEGRATION.md)与[闪光灯](drivers/soc/torch/README.md) | 部分 | 本版相机拍摄待实测。早期 BOE 已验证开关和 400 mA 定时闪光。 |
+| [内置相机](drivers/soc/camera/INTEGRATION.md)与[闪光灯](drivers/soc/torch/README.md) | 部分 | RC2 后摄 S5KJN1（8/8 轮）和 v2.4.5 前摄 OV32D40（153 帧）停流均为 `clean=1`。早期 BOE 已验证开关和 400 mA 定时闪光。 |
 | [Gunyah 虚拟化](docs/GUNYAH.md) | 独立工具 | `gh-linux` 与 `gh-nat` 已在实机运行 Alpine 和 Docker，Stage 16 验证了 `--share-ro`。默认包不含两工具。 |
 | Hexagon NPU | 未支持 | macOS 无已验证的推理路径，CDSP 预留区与传感器、音频内存重叠。 |
 
@@ -137,12 +138,13 @@
 </details>
 
 <details>
-<summary>v2.0.0 至 v2.4.5 · 实机与主机验证范围</summary>
+<summary>v2.0.0 至 v2.4.6 · 实机与主机验证范围</summary>
 
 - **v2.0.0**　BOE 实机从 RAM 启动安装器并识别触控，另一次用六个无密钥公开文件和本机 17 个固件文件启动 macOS 27.3（26C62）。两次均保留数据。原厂平板时钟为 1970 年时的 Wi-Fi 下载和 FAT 重命名时真实断电均未测。
 - **v2.1.0–v2.1.1**　BOE 切换五档 QSEED4 HiDPI。安装器回归通过 599 项主机/KVM 测试，实机只读提取触控和 Wi-Fi 固件，未做擦盘验证。
 - **v2.2.0–v2.3.0**　未接外显的 BOE 样机通过启动及息屏唤醒。`aa27c10c` 记录 1493 次压缩翻页无欠载，`b921c014` 完成 538/538 次。未验证色准、外显兼容性、键盘双指滚动及正式包完整回退。
-- **v2.4.0–v2.4.5**　更新无线电源管理、键盘布局和引导状态检查。Gunyah 从 Alpine 与 Docker 扩展到只读项目盘和目录。Stage 16 在 `f51fb109` 实测 9P2000.L 只读共享，未在平板上验证当前指南的完整双挂载流程。详见[逐版记录](CHANGELOG.md)。
+- **v2.4.0–v2.4.5**　更新无线电源管理、键盘布局和引导状态检查。Gunyah 从 Alpine 与 Docker 扩展到只读项目盘和目录。Stage 16 在 `f51fb109` 实测 9P2000.L 只读共享，未在平板上验证当前指南的完整双挂载流程。
+- **v2.4.6**　BOE RC2（`ea008a79`）上 `hardware-diag --json` 的 12 项检查全部通过。因屏幕锁定，本次未验证前后摄交互切换和 HardwareDiag 的蓝牙授权弹窗。详见[逐版记录](CHANGELOG.md)。
 
 </details>
 
