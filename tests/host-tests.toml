@@ -2701,6 +2701,14 @@ cd "$OUT" && ./walk
 """
 
 [[test]]
+name = "gunyah-p9-wire"
+paths = ["userland/virt/gunyah/p9_wire.h", "userland/virt/tests/p9_wire_host.c"]
+run = """
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/virt/tests/p9_wire_host.c -o "$OUT/wire"
+cd "$OUT" && ./wire
+"""
+
+[[test]]
 name = "gunyah-memory"
 paths = ["userland/virt/", "drivers/soc/virt/"]
 needs = ["RUSTC"]
