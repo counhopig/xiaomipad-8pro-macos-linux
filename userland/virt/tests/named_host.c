@@ -8,7 +8,9 @@ static int track_unmap(void *addr, size_t len);
 #define munmap track_unmap
 #include <pthread.h>
 static int spawn(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+static int join_thread(pthread_t, void **);
 #define pthread_create spawn
+#define pthread_join join_thread
 #include <signal.h>
 static int notify_waiter(pthread_t, int);
 #define pthread_kill notify_waiter
@@ -37,6 +39,7 @@ static ssize_t test_recv(int, void *, size_t, int);
 #undef open
 #undef pthread_kill
 #undef pthread_create
+#undef pthread_join
 #undef munmap
 #include <assert.h>
 #include <stdatomic.h>
@@ -47,7 +50,8 @@ int gh_ring(uint32_t, uint32_t);
 uint32_t mach_task_self_ = 71;
 static const char *mode;
 static int opens, releases, closes, creates, starts, runs, rings;
-static atomic_int stops;
+static atomic_int stops, steps[2];
+static int spawned, outstanding;
 static uint8_t *mapping;
 #define IS(name) (!strcmp(mode, name))
 
@@ -134,15 +138,31 @@ static int notify_waiter(pthread_t waiter, int sig)
 
 static int track_unmap(void *addr, size_t len)
 {
-    if (addr == mapping && len == ram) ++unmaps;
+    if (addr == mapping && len == ram) {
+        assert(!outstanding && stops == 1);
+        ++unmaps;
+    }
     return munmap(addr, len);
 }
 
 static int spawn(pthread_t *t, const pthread_attr_t *attr, void *(*func)(void *), void *arg)
 {
+    if (func == runner && IS("smp-spawn") && spawned++) {
+        while (!steps[0]) sched_yield();
+        return EAGAIN;
+    }
     if (func == net_receive && IS("net-spawn")) return EAGAIN;
     if (func == receive && IS("hvc-spawn")) return EAGAIN;
-    return pthread_create(t, attr, func, arg);
+    int rc = pthread_create(t, attr, func, arg);
+    if (!rc) ++outstanding;
+    return rc;
+}
+
+static int join_thread(pthread_t thread, void **value)
+{
+    int rc = pthread_join(thread, value);
+    if (!rc) --outstanding;
+    return rc;
 }
 
 static pthread_t sender;
@@ -225,7 +245,7 @@ int IOConnectCallMethod(uint32_t connection, uint32_t selector, const uint64_t *
         dump("linux.dtb", mapping + dt);
     }
     ++starts;
-    *out = IS("cpus") ? 2 : 1;
+    *out = IS("cpus") ? 2 : IS("smp-count") ? 1 : requested;
     return IS("start");
 }
 
@@ -624,6 +644,140 @@ static int net_event(struct Sm8750GunyahEvent *e)
     return 0;
 }
 
+// Rendezvous before each pair of MMIO traps. CPU 1 sleeps in Run until
+// Stop, including when its peer exits successfully or raises a fatal error.
+struct smp_desc {
+    uint64_t at;
+    uint32_t len;
+    uint16_t flags, next;
+};
+
+static void smp_queue(void (*put)(unsigned, unsigned), unsigned offset, unsigned features)
+{
+    uint32_t base = GUEST_RAM + offset;
+    put(0x20, features);
+    put(0x24, 1);
+    put(0x20, 3);
+    put(0x38, 4);
+    put(0x80, base);
+    put(0x90, base + 64);
+    put(0xa0, base + 128);
+    put(0x44, 1);
+    put(0x70, 15);
+}
+
+static void smp_setup(void)
+{
+    for (unsigned offset = 4096; offset <= 8192; offset += 4096) {
+        struct smp_desc rx = {GUEST_RAM + offset + 256, 128, 2, 0};
+        memcpy(mapping + offset, &rx, sizeof rx);
+        mapping[offset + 66] = 1;
+    }
+    smp_queue(reg_write, 4096, 0);
+    smp_queue(net_write, 8192, 0x10020);
+    smp_queue(disk_write, 12288, BLK_FLUSH);
+    assert(console.status == 15 && net.status == 15 && block.status == 15);
+}
+
+static void smp_block(unsigned request)
+{
+    // Reuse the chain only after checking the previous OUT, IN or FLUSH completion.
+    uint8_t *p = mapping + 12288;
+    if (request) {
+        assert(rings == (int)request && block.pending == VIRTIO_INT_USED && !p[300]);
+        assert(load(p + 130, 2) == request);
+        assert(load(p + 136 + 8 * (request - 1), 4) == (request == 2 ? 513 : 1));
+        if (request == 2)
+            for (unsigned i = 0; i < 512; ++i) assert(p[512 + i] == (uint8_t)(i ^ 0xa5));
+        disk_write(VIRTIO_INTERRUPT_ACK, VIRTIO_INT_USED);
+    }
+    if (request == 3) {
+        assert(write_calls == 1 && sync_calls == 1);
+        return;
+    }
+    const uint32_t base = GUEST_RAM + 12288;
+    struct smp_desc chain[] = {{base + 256, 16, 1, request == 2 ? 2 : 1},
+                               {base + 512, 512, request ? 3 : 1, 2}, {base + 300, 1, 2, 0}};
+    memcpy(p, chain, sizeof chain);
+    p[256] = request == 0 ? 1 : request == 1 ? 0 : 4;
+    p[264] = request != 2;
+    p[300] = 0xff;
+    for (unsigned i = 0; i < 512; ++i) p[512 + i] = request ? 0 : (uint8_t)(i ^ 0xa5);
+    p[66] = (uint8_t)(request + 1);
+}
+
+static bool smp_wait(atomic_int *counter, int target)
+{
+    for (int i = 0; i < 1000 && *counter < target; ++i) usleep(1000);
+    return *counter >= target;
+}
+
+static int smp_event(unsigned cpu, struct Sm8750GunyahEvent *e)
+{
+    int step = ++steps[cpu];
+    if (IS("smp-spawn")) {
+        assert(smp_wait(&stops, 1));
+        return 1;
+    }
+    // A reused counter could acquire the peer's *next* arrival, ordering the two traps.
+    static atomic_int arrived[2][10];
+    assert(step <= 9);
+    arrived[cpu][step] = 1;
+    assert(smp_wait(&arrived[1 - cpu][step], 1));
+    if (step == 1) {
+        assert(!e->value);
+        if (!cpu) smp_setup();
+        *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventNone, 0, 0, 41 + cpu};
+    } else if (step == 2) {
+        assert(e->value == 41 + cpu);
+        if (!cpu) {
+            assert(write(feed[1], "x", 1) == 1);
+            assert(send(pair[1], arp, sizeof arp, 0) == sizeof arp);
+        }
+        *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventWrite, GUEST_UART, 4, 'A' + cpu};
+    } else if (step <= 5) {
+        assert(e->value == (!cpu && step > 3));
+        if (cpu) {
+            smp_block((unsigned)step - 3);
+            *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventWrite, BLOCK_BASE + VIRTIO_NOTIFY, 4, 0};
+        } else {
+            *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventRead, BLOCK_BASE + 0x44, 4, 0};
+        }
+    } else if (step == 6) {
+        assert(e->value == !cpu);
+        if (cpu) smp_block(3);
+        assert(smp_wait(&net_bells, 1));
+        assert(smp_wait(&bells, 1));
+        if (!cpu) {
+            uint8_t *rx = mapping + 8192, *tty = mapping + 4096;
+            assert(net_bells == 1 && load(rx + 130, 2) == 1 && load(rx + 136, 4) == 12 + sizeof arp);
+            assert(rx[266] == 1 && !memcmp(rx + 268, arp, sizeof arp));
+            assert(bells == 1 && load(tty + 130, 2) == 1 && load(tty + 136, 4) == 1 && tty[256] == 'x');
+        }
+        *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventNone, 0, 0, 0};
+    } else if (step == 7) {
+        // No intervening synchronization between QueueReady and the peer's device reset.
+        *e = cpu ? (struct Sm8750GunyahEvent){kSm8750GunyahEventWrite, BLOCK_BASE + 0x70, 4, 0}
+                 : (struct Sm8750GunyahEvent){kSm8750GunyahEventRead, BLOCK_BASE + 0x44, 4, 2};
+    } else if (step == 8) {
+        assert(e->value <= 1);
+        *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventRead, BLOCK_BASE + 0x44, 4, 1};
+    } else {
+        assert(step == 9 && !e->value);
+        if (!cpu) {
+            if (IS("smp-off")) {
+                *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventExit, 0, 0, kSm8750GunyahExitOff};
+                return 0;
+            }
+            if (IS("smp-error")) return 1;
+            assert(!kill(getpid(), IS("smp-int") ? SIGINT : SIGTERM));
+        }
+        assert(smp_wait(&stops, 1));
+        return 1;
+    }
+    return 0;
+}
+
 int IOConnectTrap2(uint32_t connection, uint32_t index, uintptr_t first, uintptr_t second)
 {
     assert(connection == 44);
@@ -646,8 +800,9 @@ int IOConnectTrap2(uint32_t connection, uint32_t index, uintptr_t first, uintptr
         ++rings;
         return 0;
     }
-    assert(index == kSm8750GunyahTrapRun && !first && second);
+    assert(index == kSm8750GunyahTrapRun && first < requested && second);
     struct Sm8750GunyahEvent *e = (void *)second;
+    if (requested == 2) return smp_event((unsigned)first, e);
     if (net_fd >= 0) return net_event(e);
     if (disk >= 0) return disk_event(e);
     if (hvc) return console_event(e);
@@ -697,6 +852,14 @@ static int checked_launch(int argc, char **argv, int blocked)
         assert(errno == EAGAIN && !fcntl(diag[1], F_SETFL, flags));
     }
     assert(dup2(blocked ? STDOUT_FILENO : diag[1], STDERR_FILENO) == STDERR_FILENO);
+    char *explicit_one[12] = {0};
+    if (getenv("GH_TEST_ONE_CPU")) {
+        assert(argc <= 9);
+        memcpy(explicit_one, argv, (size_t)argc * sizeof *argv);
+        explicit_one[argc++] = "--cpus";
+        explicit_one[argc++] = "1";
+        argv = explicit_one;
+    }
     int rc = launch(argc, argv);
     assert(dup2(saved, STDERR_FILENO) == STDERR_FILENO);
     close(saved);
@@ -726,6 +889,9 @@ static int checked_launch(int argc, char **argv, int blocked)
         if (IS("denied")) assert(strstr(line, "Open") && strstr(line, "0x1"));
         if (IS("collision")) assert(strstr(line, "Create (0xe00002bc)"));
         if (IS("start")) assert(strstr(line, "Start (0x1)"));
+        if (IS("smp-count")) assert(strstr(line, "Start CPUs (0x1)"));
+        if (IS("smp-error")) assert(strstr(line, "Run (0x1)"));
+        if (IS("cpu-bad")) assert(strstr(line, "--cpus"));
         if (IS("cpus")) assert(strstr(line, "Start CPUs (0x2)"));
         if (IS("trap")) assert(strstr(line, "Run (0x1)"));
         if (IS("reset")) assert(strstr(line, "RM exit (0x2)"));
@@ -751,6 +917,31 @@ int main(int argc, char **argv)
         while (write(ends[1], "x", 1) == 1) {}
         assert(errno == EAGAIN && !fcntl(ends[1], F_SETFL, flags));
         assert(dup2(ends[1], STDOUT_FILENO) == STDOUT_FILENO);
+    }
+    if (IS("cpu-bad")) {
+        char *args[] = {argv[0], argv[1], argv[2], "--cpus", argv[4], "--cpus", "2", NULL};
+        int duplicate = argc == 5 && !strcmp(argv[4], "1");
+        assert(checked_launch(duplicate ? 7 : argc, args, 0) == 2);
+        assert(!opens && !creates);
+        return 0;
+    }
+    if (!strncmp(mode, "smp-", 4)) {
+        assert(!socketpair(AF_UNIX, SOCK_DGRAM, 0, pair));
+        assert(!pipe(feed) && dup2(feed[0], STDIN_FILENO) == STDIN_FILENO);
+        char number[32];
+        snprintf(number, sizeof number, "%d", pair[0]);
+        char *args[] = {argv[0], argv[1], argv[2], "--net-fd", number,
+                        IS("smp-one") ? "--disk" : "--disk-rw", IS("smp-one") ? "disk.img" : "rw.img",
+                        "--console", "--cpus", IS("smp-one") ? "1" : "2", NULL};
+        assert(checked_launch(10, args, 0) == !(IS("smp-off") || IS("smp-one")));
+        assert(creates == 1 && starts == 1 && stops == 1 && unmaps == 1 && closes == 1);
+        if (IS("smp-count")) assert(!steps[0] && !steps[1]);
+        else if (IS("smp-spawn")) assert(steps[0] == 1 && !steps[1]);
+        else if (!IS("smp-one")) assert(steps[0] == 9 && steps[1] == 9);
+        close(pair[1]);
+        close(feed[0]);
+        close(feed[1]);
+        return 0;
     }
     if (!strncmp(mode, "net-", 4)) {
         int bad = IS("net-bad") || IS("net-pipe") || IS("net-stream") || IS("net-unconnected") || IS("net-closed") ||

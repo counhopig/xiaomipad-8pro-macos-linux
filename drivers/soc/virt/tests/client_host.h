@@ -20,7 +20,15 @@ static void IOLockFree(IOLock *p) { delete p; }
 static void IOLockLock(IOLock *) { assert(!clientLocked && !locked); clientLocked = true; }
 static void IOLockUnlock(IOLock *) { assert(clientLocked && !locked); clientLocked = false; }
 static void IOLockWakeup(IOLock *, unsigned *, bool) { assert(clientLocked); }
-static void IOLockSleep(IOLock *, unsigned *, int) { assert(false); }
+// Simulate the last two sleeping runners draining after halt kicks both.
+static void IOLockSleep(IOLock *, unsigned *running, int mode)
+{
+  assert(clientLocked && mode == THREAD_UNINT && *running == 3);
+  assert(!rm.machines->resumeMask && rm.machines->vcpuCount == 2);
+  for (unsigned i = 0; i < 2; ++i)
+    assert(rm.lines[i].used && rm.lines[i].generation == 1);
+  *running = 0;
+}
 static unsigned tasks;
 static void task_reference(task_t t) { assert(t == 1); ++tasks; }
 static void task_deallocate(task_t t) { assert(t == 1 && tasks); --tasks; }
@@ -86,7 +94,9 @@ static uint64_t answer;
 static Registers hvc(uint64_t call, uint64_t cap, uint64_t value)
 {
   if (call == kBellSend) { assert(cap == 88 && value == 1); return {}; }
-  assert(call == kVcpuRun && cap == 99 && rm.machines->resumeMask == 1);
+  assert(call == kVcpuRun);
+  if (cap == 100) assert(rm.machines->resumeMask == 3);
+  else assert(cap == 99 && rm.machines->resumeMask == 1);
   answer = value;
   assert(qos && !locked && !clientLocked);
   if (stopOnRun) *stopOnRun = true;
@@ -149,7 +159,7 @@ static void clientTests()
   close();
 
   fragmented = false;
-  for (int scenario = 0; scenario < 7; ++scenario) {
+  for (int scenario = 0; scenario < 8; ++scenario) {
     rm = {};
     copied = 0;
     assert(!open(1) && tasks == 1);
@@ -228,7 +238,27 @@ static void clientTests()
       failOut = true;
       assert(run() == kIOReturnVMError);
       failOut = false;
-      if (scenario == 6) {
+      if (scenario == 7) {
+        // Park CPU 0 inside Run. Only a distinct index may enter EL2.
+        auto *c = static_cast<Sm8750GunyahClient *>(client);
+        auto &m = *rm.machines;
+        enabled[12] = true;
+        rm.lines[1] = {12, true, false};
+        m.vcpus[m.vcpuCount++] = {100, &rm.lines[1]};
+        c->running = 1;
+        m.resumeMask = 1;
+        event = {};
+        assert(run() == kIOReturnBadArgument);
+        result = {{0, kReady}};
+        assert(!trap(0, 1, &event) && !event.event);
+        assert(c->running == 1 && m.resumeMask == 1);
+        rm.lines[0].generation = 0;
+        c->running = 3;
+        m.resumeMask = 3;
+        args = {};
+        assert(!call(2) && !c->running && !m.vcpuCount);
+        assert(!enabled[11] && !enabled[12]);
+      } else if (scenario == 6) {
         // Stop published while EL2 returns an error. Close must find no live run.
         auto *c = static_cast<Sm8750GunyahClient *>(client);
         stopOnRun = &c->stopping;

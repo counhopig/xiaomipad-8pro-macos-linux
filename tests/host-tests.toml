@@ -2685,15 +2685,22 @@ for mode in off late-term late-int late-full reset absent denied collision cpus 
     timeout 10 ./named Image initrd "$mode" >console
     if [ "$mode" = off ]; then test "$(cat console)" = Q; fi
 done
+check_one_cpu() {
+    sha256sum linux.dtb rm.dtb >default.sha256
+    GH_TEST_ONE_CPU=1 timeout -k 1 3 ./named Image initrd "$@" </dev/null >console
+    sha256sum -c default.sha256
+}
 # Full padded trees from the pre-disk launcher at 7acfa519.
 echo "8ee4ea6caa2d321b720de9ad0ca82b27714ef0cfdefd0d96a3ecf39302e7fc84  linux.dtb" | sha256sum -c -
 echo "b25b91dd39295fd28a1b3d743faef5ecda5541db28432b9bbb49a58440cb5853  rm.dtb" | sha256sum -c -
+check_one_cpu off
 for mode in tx rx ring rx-error bounds direction empty width invalid pipe input-error spawn cancel; do
     timeout -k 1 3 ./named Image initrd "hvc-$mode" >console
     if [ "$mode" = tx ]; then test "$(cat console)" = TX; fi
 done
 echo "0ef4516bc11c6e97467fd4753332596079e35553e4c15c8cf46b1a3664810df3  linux.dtb" | sha256sum -c -
 echo "c05072da11004f8fccb8c5499d38f5e1e84578b6f640c3b85c467397b86f0a5c  rm.dtb" | sha256sum -c -
+check_one_cpu hvc-tx
 node=/virtio_mmio@a000000
 bell=/gunyah-vm-config/vdevices/bell-10
 test "$(fdtget -tx linux.dtb "$node" reg)" = "0 a000000 0 1000"
@@ -2750,6 +2757,7 @@ done
 # Full padded disk-only and disk + console trees from 6bca934e.
 echo "fd834d283273a966e96ceca93e6ab9d6c5fd0cd0ba917fb2eb32e15108d84b30  linux.dtb" | sha256sum -c -
 echo "47acd1cff2f5f6d112fbe0bd9012bfb8df99e6fec42722113b46bc65eb2bdad2  rm.dtb" | sha256sum -c -
+check_one_cpu blk-read disk.img
 if fdtget -l linux.dtb "$node" || fdtget -l rm.dtb "$bell"; then exit 1; fi
 disk=/virtio_mmio@a001000
 irq=/gunyah-vm-config/vdevices/bell-11
@@ -2760,6 +2768,7 @@ test "$(fdtget -tu rm.dtb "$irq" label)" = 11
 timeout 3 ./named Image initrd blk-both disk.img </dev/null
 echo "ce2123313d0828603738b267ace1e5c55eff29999276fa943537db2378b58ff7  linux.dtb" | sha256sum -c -
 echo "d533a64278b96201ea1826018dfc591e4f853f376b9a1b35dcd6785f011151d1  rm.dtb" | sha256sum -c -
+check_one_cpu blk-both disk.img
 test "$(fdtget -tu linux.dtb "$node" interrupts)" = "0 16 1"
 test "$(fdtget -tu linux.dtb "$disk" interrupts)" = "0 17 1"
 test "$(fdtget -tu rm.dtb "$bell" label)" = 10
@@ -2772,6 +2781,20 @@ for mode in pipe stream closed unconnected duplicate missing single retry big sh
     timeout -k 1 3 ./named Image initrd "net-$mode" </dev/null
     case "$mode" in
         single|hvc|disk|all)
+            # Full padded network trees from 1bba8db8.
+            case "$mode" in
+                single) linux=892b415f43eae60f7f283d09c4261821e7dc740983905bc892d412634537aaf2
+                     rm=1e15ad2bf3ece00a3a68f427c7af1e7c2c55d9d06e382f0c5e8ae516fa02620a;;
+                hvc) linux=4d24b15cf2fad9c041d36219f671f7713bb8caf097222eb85a40c2ab7b3cc146
+                     rm=deb7b30f63071cb94d7ccda48817460a4a48954f32e156fca4ac686786dfff77;;
+                disk) linux=ecb5f17aa606b15a98eb39df9fd79553253d9bd49e7061bce4abbd0689c92f76
+                     rm=21eeafa9620d0ee75730946a0588df02af8fa442a5e0b6dfbbf061a9dc91b5b3;;
+                all) linux=054fb90507ba527f41fb85ae30f3db5ab7b8b090e3c0331f60d75479ea63a63d
+                     rm=bc28393f6f312237ebc30149a0e4ba3754bb2384eaf2989379bd86727b899136;;
+            esac
+            echo "$linux  linux.dtb" | sha256sum -c -
+            echo "$rm  rm.dtb" | sha256sum -c -
+            check_one_cpu "net-$mode"
             net=/virtio_mmio@a002000
             nb=/gunyah-vm-config/vdevices/bell-12
             test "$(fdtget -tx linux.dtb "$net" reg)" = "0 a002000 0 1000"
@@ -2792,6 +2815,38 @@ for mode in pipe stream closed unconnected duplicate missing single retry big sh
                 done
             done;;
     esac
+done
+timeout 3 ./named Image initrd cpu-bad
+for value in 0 3 abc 1 +2 02 '2 ' ''; do
+    timeout 3 ./named Image initrd cpu-bad "$value"
+done
+for mode in one count spawn error int term off; do
+    cp disk.img rw.img
+    timeout -k 1 3 ./named Image initrd "smp-$mode" >console
+    case "$mode" in
+        one)
+            echo "$linux  linux.dtb" | sha256sum -c -
+            echo "$rm  rm.dtb" | sha256sum -c -
+            nodes=cpu@0
+            reg="0 9fd0000 0 10000 0 9fe0000 0 20000";;
+        count|spawn) continue;;
+        *)
+            case "$(cat console)" in AB|BA) ;; *) exit 1;; esac
+            nodes="cpu@0 cpu@1"
+            reg="0 9fb0000 0 10000 0 9fc0000 0 40000";;
+    esac
+    for tree in linux.dtb rm.dtb; do
+        test "$(fdtget -tx "$tree" /interrupt-controller reg)" = "$reg"
+        test "$(fdtget -l "$tree" /cpus | xargs)" = "$nodes"
+        for node in $nodes; do
+            test "$(fdtget -tu "$tree" /cpus/"$node" reg)" = "${node#cpu@}"
+            test "$(fdtget "$tree" /cpus/"$node" enable-method)" = psci
+        done
+    done
+    vcpus=/gunyah-vm-config/vcpus
+    test "$(fdtget rm.dtb "$vcpus" affinity)" = proxy
+    test "$(fdtget rm.dtb "$vcpus" config)" = /cpus
+    test "$(fdtget -tu rm.dtb "$vcpus" sched-timeslice)" = 5000
 done
 timeout -k 1 2 ./named Image initrd pipe-term
 timeout -k 1 2 ./named Image initrd pipe-int

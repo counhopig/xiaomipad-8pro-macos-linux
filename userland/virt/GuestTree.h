@@ -113,8 +113,11 @@ static inline uint32_t build_tree(const struct named_boot *boot, uint8_t *out, u
     FLAG(&t, "interrupt-controller");
     CELLS(&t, "#interrupt-cells", 3);
     CELLS(&t, "#address-cells", 0);
-    // Gic::below(GUEST_VIRTIO, 1), dev 95acd47e gunyah/src/lib.rs.
-    if (boot) CELLS(&t, "reg", 0, GUEST_VIRTIO - 0x30000, 0, 0x10000, 0, GUEST_VIRTIO - 0x20000, 0, 0x20000);
+    // Gic::below(GUEST_VIRTIO, cpus), dev 95acd47e gunyah/src/lib.rs.
+    if (boot) {
+        uint32_t size = cpus * 0x20000, redist = GUEST_VIRTIO - size;
+        CELLS(&t, "reg", 0, redist - 0x10000, 0, 0x10000, 0, redist, 0, size);
+    }
     CELLS(&t, "phandle", gic);
     tree_close(&t);
     tree_open(&t, "cpus");

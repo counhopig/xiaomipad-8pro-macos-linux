@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Single-vCPU optional hvc0 example. Sign with com.apple.security.hypervisor.
+// Optional SMP and hvc0 example. Sign with com.apple.security.hypervisor.
 #include "../GuestTree.h"
 #include "../../../drivers/soc/virt/Sm8750GunyahNamed.h"
 #include <errno.h>
@@ -20,6 +20,9 @@ int gh_run(uint32_t, uint32_t, struct Sm8750GunyahEvent *);
 enum { unit = SM8750_GUNYAH_CHUNK, dt = 128 << 20, initrd = 256 << 20, ram = 512 << 20 };
 static uint8_t parcel[2 * unit];
 static uint32_t client;
+static unsigned requested = 1;
+static pthread_t waiter;
+static atomic_int finished;
 static sigset_t signals;
 static int hvc, disk = -1, net_fd = -1;
 static uint64_t sectors;
@@ -57,8 +60,8 @@ static int prepare(uint8_t *mem, off_t n)
     unsigned mask = hvc | (disk >= 0) << 1 | (net_fd >= 0) << 2;
     const struct named_boot boot = {0x40200000, GUEST_RAM + initrd, GUEST_RAM + initrd + n, mask};
     const unsigned slots = 3;
-    return build_tree(&boot, parcel + unit, unit, sizeof parcel, 0, SM8750_GUNYAH_RAM_LABEL, 1, slots, NULL) &&
-           build_tree(&boot, mem + dt, unit, ram, 0, 0, 1, slots,
+    return build_tree(&boot, parcel + unit, unit, sizeof parcel, 0, SM8750_GUNYAH_RAM_LABEL, requested, slots, NULL) &&
+           build_tree(&boot, mem + dt, unit, ram, 0, 0, requested, slots,
                       hvc ? "earlycon=uart8250,mmio32,0x09000000 console=hvc0 rdinit=/init" :
                       "earlycon=uart8250,mmio32,0x09000000 keep_bootcon rdinit=/init");
 }
@@ -84,10 +87,13 @@ static int transmit(const uint8_t *data, size_t bytes)
 #include "blk.h"
 #include "net.h"
 
-static int run(void)
+static int run(unsigned index)
 {
     struct Sm8750GunyahEvent e = {0};
-    while (!check("Run", gh_run(client, 0, &e))) {
+    while (!finished && !failed) {
+        int rc = gh_run(client, index, &e);
+        if (finished) return 0; // Stop may abort a peer's outstanding Run.
+        if (check("Run", rc)) return 0;
         if (e.event == kSm8750GunyahEventNone) continue;
         if (e.event == kSm8750GunyahEventExit) return e.value == kSm8750GunyahExitOff || !report("RM exit", e.value);
         if (net_fd >= 0 && e.address >= NET_BASE && e.address < NET_BASE + 4096) {
@@ -106,12 +112,50 @@ static int run(void)
         if (e.event == kSm8750GunyahEventRead) {
             e.value = e.address == GUEST_UART + 20 ? 0x60 : 0;
         } else if (e.event == kSm8750GunyahEventWrite) {
-            if (e.address == GUEST_UART && !transmit((const uint8_t *)&e.value, 1)) break;
+            if (e.address == GUEST_UART) {
+                pthread_mutex_lock(&lock);
+                int ok = transmit((const uint8_t *)&e.value, 1);
+                pthread_mutex_unlock(&lock);
+                if (!ok) break;
+            }
             e.value = 0;
         } else break;
     }
-    report("MMIO event", e.event);
+    if (!finished) report("MMIO event", e.event);
     return 0;
+}
+
+// Elect one result before waking Stop. A blocked peer may need the pipe
+// hangup or a kernel kick before it can return from transmit or Run.
+static void finish(int ok)
+{
+    int pending = 0;
+    if (atomic_compare_exchange_strong(&finished, &pending, ok ? 1 : -1))
+        pthread_kill(waiter, SIGUSR1);
+}
+
+static void *runner(void *arg)
+{
+    finish(run(*(unsigned *)arg));
+    return NULL;
+}
+
+static int run_cpus(void)
+{
+    pthread_t threads[2];
+    unsigned indices[2] = {0, 1}, count = 0;
+    int ok = 1;
+    while (count < requested && !finished) {
+        if (check("pthread_create vCPU", pthread_create(&threads[count], NULL, runner, &indices[count]))) {
+            ok = 0;
+            finish(0);
+            break;
+        }
+        ++count;
+    }
+    while (count)
+        if (check("pthread_join vCPU", pthread_join(threads[--count], NULL))) ok = 0;
+    return ok && finished == 1;
 }
 
 // Stop must be callable while Run sleeps in the kernel.
@@ -119,13 +163,14 @@ static void *wait_stop(void *unused)
 {
     (void)unused;
     int sig = 0, error = sigwait(&signals, &sig);
+    if (error || sig != SIGUSR1) finished = -1;
     close(wakeup[1]);
     stopped = !check("Stop", gh_stop(client)) && !check("sigwait", error);
     if (!error && sig != SIGUSR1) termination_signal = sig;
     return NULL;
 }
 
-static int serve(uint8_t *mem, pthread_t waiter, int flags)
+static int serve(uint8_t *mem, int flags)
 {
     struct region shared = {mem, GUEST_RAM, ram};
     console.shared = block.shared = net.shared = &shared;
@@ -141,11 +186,11 @@ static int serve(uint8_t *mem, pthread_t waiter, int flags)
             started = hvc;
             if (net_fd >= 0)
                 listening = !check("pthread_create net", pthread_create(&receiver, NULL, net_receive, NULL));
-            if (net_fd < 0 || listening) ok = run();
+            if (net_fd < 0 || listening) ok = run_cpus();
         }
         else report("console fcntl", errno);
     }
-    pthread_kill(waiter, SIGUSR1);
+    if (!ok) finish(0);
     if (listening && check("pthread_join net", pthread_join(receiver, NULL))) ok = 0;
     if (started && check("pthread_join reader", pthread_join(reader, NULL))) ok = 0;
     if (connected) {
@@ -179,7 +224,6 @@ static int boot(int image, int archive)
     int ok = 0;
     if (!check("Create", gh_create(client, ram, address))) {
         uint64_t cpus = 0;
-        pthread_t waiter;
         int flags = fcntl(STDOUT_FILENO, F_GETFL);
         if (flags < 0) report("stdout F_GETFL", errno);
         int in = hvc ? fcntl(STDIN_FILENO, F_GETFL) : 0;
@@ -187,11 +231,11 @@ static int boot(int image, int archive)
         memcpy(mem, header, 64);
         if (flags >= 0 && (in >= 0 || !report("stdin F_GETFL", errno)) && LOAD(image, mem + 64, bytes - 64) &&
             LOAD(archive, mem + initrd, n) && (prepare(mem, n) || !report("build_tree", EINVAL)) &&
-            !check("Start", gh_start(client, parcel, sizeof parcel, &cpus)) && (cpus == 1 || !report("Start CPUs", cpus)) &&
+            !check("Start", gh_start(client, parcel, sizeof parcel, &cpus)) && (cpus == requested || !report("Start CPUs", cpus)) &&
             !SYS(pipe(wakeup)) && !check("pthread_create waiter", pthread_create(&waiter, NULL, wait_stop, NULL))) {
             if (!SYS(fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK)))
-                ok = serve(mem, waiter, in);
-            else pthread_kill(waiter, SIGUSR1);
+                ok = serve(mem, in);
+            else finish(0);
             if (check("pthread_join waiter", pthread_join(waiter, NULL)) || !stopped) ok = 0;
             else if (check("termination signal", termination_signal)) ok = 0;
             if (SYS(fcntl(STDOUT_FILENO, F_SETFL, flags))) ok = 0;
@@ -218,10 +262,17 @@ static int launch_guest(int argc, char **argv)
 {
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) return report("signal SIGPIPE", errno);
     const char *path = NULL;
-    int i = 3;
+    int i = 3, seen_cpus = 0;
     for (; i < argc; ++i) {
         if (!hvc && !strcmp(argv[i], "--console")) hvc = 1;
-        else if (net_fd < 0 && !strcmp(argv[i], "--net-fd") && i + 1 < argc) {
+        else if (!strcmp(argv[i], "--cpus")) {
+            if (seen_cpus || ++i == argc || (strcmp(argv[i], "1") && strcmp(argv[i], "2"))) {
+                report("specify --cpus 1 or 2 once", EINVAL);
+                return 2;
+            }
+            seen_cpus = 1;
+            requested = argv[i][0] - '0';
+        } else if (net_fd < 0 && !strcmp(argv[i], "--net-fd") && i + 1 < argc) {
             if (!net_endpoint(argv[++i])) return 2;
         } else if (i + 1 < argc && (!strcmp(argv[i], "--disk") || !strcmp(argv[i], "--disk-rw"))) {
             if (path) {
@@ -233,7 +284,7 @@ static int launch_guest(int argc, char **argv)
         } else break;
     }
     if (i != argc) {
-        report("Usage: gh-linux Image initramfs [--console] [--disk read-only.img | --disk-rw writable.img] [--net-fd N]",
+        report("Usage: gh-linux Image initramfs [--cpus 1|2] [--console] [--disk read-only.img | --disk-rw writable.img] [--net-fd N]",
                EINVAL);
         return 2;
     }

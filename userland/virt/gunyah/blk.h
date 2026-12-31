@@ -101,14 +101,13 @@ static int access_block(struct Sm8750GunyahEvent *e)
 {
     uint32_t at = (uint32_t)(e->address - BLOCK_BASE);
     if (e->width != 4 || (at & 3)) return 0;
+    pthread_mutex_lock(&lock);
     if (e->event == kSm8750GunyahEventRead) {
         e->value = virtio_read(&block, at, 4);
     } else if (e->event == kSm8750GunyahEventWrite) {
-        // Console RX may target the same guest pages as a disk queue.
-        pthread_mutex_lock(&lock);
         virtio_write(&block, at, (uint32_t)e->value);
-        pthread_mutex_unlock(&lock);
         e->value = 0;
-    } else return 0;
+    } else failed = 1;
+    pthread_mutex_unlock(&lock);
     return !failed;
 }
