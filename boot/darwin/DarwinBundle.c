@@ -406,9 +406,10 @@ BOOLEAN darwin_adt_set_root_property(UINT8 *t, UINTN *tlen, UINTN cap,
     return darwin_adt_set_node_property(t, tlen, cap, 0U, key, val, vlen);
 }
 
-static BOOLEAN darwin_adt_find_chosen(UINT8 *t, UINTN n, UINTN *node_off, BOOLEAN scrub)
+static BOOLEAN darwin_adt_find_chosen(UINT8 *t, UINTN n, UINTN *node_off, const CHAR8 *scrub)
 {
-    UINTN chosen = 0, inherited = 0;
+    UINTN chosen = 0, inherited = 0, keyBytes = 0;
+    if (scrub) while (scrub[keyBytes]) ++keyBytes;
     if (!t || !node_off || n < 8U) return FALSE;
     UINTN props = darwin_le32(t), children = darwin_le32(t + 4U), pos = 8U, pl, pad;
     for (UINTN i = 0; i < props; ++i) {
@@ -438,7 +439,7 @@ static BOOLEAN darwin_adt_find_chosen(UINT8 *t, UINTN n, UINTN *node_off, BOOLEA
             chosen += names;
             for (UINTN p = child_off + 8U; p < scan; p += 36U + pad) {
                 if (!darwin_adt_prop(t, n, p, &pl, &pad)) return FALSE;
-                if (!CompareMem(t + p, "piano-ota-v1", sizeof("piano-ota-v1"))) {
+                if (!CompareMem(t + p, scrub, keyBytes + 1)) {
                     ZeroMem(t + p + 36U, pl);
                     ++inherited;
                 }
@@ -453,8 +454,22 @@ static BOOLEAN darwin_adt_find_chosen(UINT8 *t, UINTN n, UINTN *node_off, BOOLEA
 BOOLEAN darwin_adt_ota(UINT8 *t, UINTN *len, UINTN cap, const DARWIN_OTA *ota)
 {
     UINTN off;
-    return darwin_adt_find_chosen(t, *len, &off, TRUE) &&
+    return darwin_adt_find_chosen(t, *len, &off, "piano-ota-v1") &&
            darwin_adt_set_node_property(t, len, cap, off, "piano-ota-v1", (const UINT8 *)ota, sizeof(*ota));
+}
+
+BOOLEAN darwin_adt_prev(UINT8 *t, UINTN *len, UINTN cap, const DARWIN_OTA_PREV *prev)
+{
+    UINTN off;
+    const CHAR8 *key = "piano-ota-prev-v1";
+    if (!darwin_adt_find_chosen(t, *len, &off, key) ||
+        prev->version != 1 || prev->probe > 3 || !darwin_is_zero(prev->reserved, sizeof(prev->reserved)) ||
+        (prev->flags & ~(DARWIN_PREV_VALID | DARWIN_PREV_REUSED))) return FALSE;
+    if (prev->flags & DARWIN_PREV_VALID) {
+        if (darwin_is_zero(prev->bytes, sizeof(prev->bytes))) return FALSE;
+    } else if (prev->flags || !darwin_is_zero(prev->bytes, sizeof(prev->bytes)) ||
+               !darwin_is_zero(prev->sha256, sizeof(prev->sha256))) return FALSE;
+    return darwin_adt_set_node_property(t, len, cap, off, key, (const UINT8 *)prev, sizeof(*prev));
 }
 
 // Inserts or replaces a property on ADT /chosen (direct child of root whose name is "chosen").
@@ -462,7 +477,7 @@ BOOLEAN darwin_adt_set_chosen_property(UINT8 *t, UINTN *tlen, UINTN cap,
                                        const CHAR8 *key, const UINT8 *val, UINTN vlen)
 {
     UINTN chosen_off = 0;
-    if (!t || !tlen || *tlen > cap || !darwin_adt_find_chosen(t, *tlen, &chosen_off, FALSE)) return FALSE;
+    if (!t || !tlen || *tlen > cap || !darwin_adt_find_chosen(t, *tlen, &chosen_off, NULL)) return FALSE;
     return darwin_adt_set_node_property(t, tlen, cap, chosen_off, key, val, vlen);
 }
 
@@ -541,7 +556,7 @@ BOOLEAN darwin_adt_append_chosen_boot_args(UINT8 *t, UINTN *tlen, UINTN cap,
     if (!add_len) return TRUE;
 
     UINTN chosen_off = 0;
-    if (!darwin_adt_find_chosen(t, *tlen, &chosen_off, FALSE)) return FALSE;
+    if (!darwin_adt_find_chosen(t, *tlen, &chosen_off, NULL)) return FALSE;
     UINTN props = darwin_le32(t + chosen_off), pos = chosen_off + 8U, pl = 0, pad = 0;
     BOOLEAN found = FALSE;
     const UINT8 *existing = NULL;
@@ -678,11 +693,7 @@ static EFI_STATUS ReadBundle(struct mailbox *box, EFI_FILE_PROTOCOL *file, const
     if (EFI_ERROR(status)) return status;
     if (read != sizeof(header)) return EFI_END_OF_FILE;
     FileMark(box, "header", read);
-    // Each length is u32; widening before addition covers their full sum.
-    UINT64 wanted = (UINT64)sizeof(header) + header.kernel_bytes + header.tree_bytes +
-                    header.seed_bytes + header.trust_bytes;
-    if (wanted != fileSize || !header.kernel_bytes || !header.tree_bytes ||
-        !ScanMem8(header.command_line, sizeof(header.command_line), 0))
+    if (!DarwinBundleHeaderValid(&header, fileSize))
         return EFI_COMPROMISED_DATA;
     UINTN pages = EFI_SIZE_TO_PAGES((UINTN)fileSize);
     FileMark(box, "pages", pages);

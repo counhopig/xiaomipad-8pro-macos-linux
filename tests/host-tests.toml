@@ -1387,8 +1387,9 @@ assert struct.unpack("<I", props["nvram-raw"])[0] == 0
 assert len(props["nvram-proxy-data"]) == 0x10000
 open(sys.argv[1], "wb").write(props["nvram-proxy-data"])
 PY
+sed -n '/^[[:space:]]*UINTN tree_cap =/p' boot/darwin/DarwinLoader.c > "$OUT/DarwinTreeCapacity.inc"
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/include -c boot/darwin/DarwinHash.cpp -o "$OUT/hash.o"
-cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/hash.o" -DDARWIN_IDENTITY_HOST_TEST -Iboot/darwin boot/darwin/tests/identity.c boot/darwin/DarwinBundle.c -o "$OUT/t"
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/hash.o" -DDARWIN_IDENTITY_HOST_TEST -I"$OUT" -Iboot/darwin boot/darwin/tests/identity.c boot/darwin/DarwinBundle.c -o "$OUT/t"
 "$OUT/t" "$OUT/nvram.bin"
 '''
 

@@ -886,6 +886,8 @@ static struct {
     BOOLEAN prev_bin_null_on_success;
     const char *version_data;
     const char *prev_id_data;
+    UINT64 reported;
+    int reads, fail_read;
     int open_handles;
     int open_prev_bin_calls;
     int open_version_calls;
@@ -919,12 +921,16 @@ static EFI_STATUS mock_file_set_pos(EFI_FILE_PROTOCOL *self, UINT64 pos)
 
 static EFI_STATUS mock_file_get_pos(EFI_FILE_PROTOCOL *self, UINT64 *pos)
 {
-    *pos = (UINT64)self->pos;
+    *pos = self == &gMockEsp.prev_bin_file && gMockEsp.reported ? gMockEsp.reported : self->pos;
     return EFI_SUCCESS;
 }
 
 static EFI_STATUS mock_file_read(EFI_FILE_PROTOCOL *self, UINTN *buf_size, VOID *buf)
 {
+    if (self == &gMockEsp.prev_bin_file) {
+        assert(*buf_size <= 65536);
+        if (++gMockEsp.reads == gMockEsp.fail_read) return EFI_END_OF_FILE;
+    }
     UINTN avail = self->len - self->pos;
     UINTN n = *buf_size < avail ? *buf_size : avail;
     if (n > 0) {
@@ -1089,6 +1095,15 @@ static void test_prev_bundle_compatible_volume(void)
 static int feeds;
 static EFI_STATUS DarwinPingWatchdog(void) { ++feeds; return EFI_SUCCESS; }
 static BOOLEAN darwin_is_zero(const UINT8 *p, UINTN n) { return !memcmp(p, (UINT8[16]){0}, n); }
+// Mirror Handoff.h without pulling firmware checkpoint dependencies into the host shim.
+struct boot_bundle {
+    UINT32 kernel_bytes, tree_bytes, seed_bytes, trust_bytes;
+    char command_line[1024];
+};
+#define CopyMem memcpy
+#define FreePool free
+#define ScanMem8(p, n, v) memchr(p, v, n)
+static VOID *AllocatePool(UINTN n) { assert(n == 65536); return malloc(n); }
 #include "DarwinEvidence.h"
 
 static void test_measure(void)
@@ -1143,6 +1158,197 @@ static void test_measure(void)
     assert(ota.source == 2 && memcmp(ota.loaded, expected, 32));
     DarwinMeasure(&ota, NULL, NULL, 1, 0, 0, NULL, 0);
     assert(!memcmp(&ota, &(DARWIN_OTA){.version=1,.source=3}, sizeof(ota)));
+}
+
+static void test_prev_stream(void)
+{
+    static const char *vectors[] = {
+        "62c035e377ac32cd7c7729757c0b2e2bef0a2e97fc414a9707c7f773bb730470",
+        "35a256f2c2da400850b20aa34ab1fdb040a0d50a1e60b453c729937bde1b37aa"
+    };
+    static const char id[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    static const char version[] =
+        "{\"root_code_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}";
+    static UINT8 data[65549 + 1];
+    DARWIN_OTA ota;
+    DARWIN_OTA_PREV prev;
+    for (int i = 0; i < 2; ++i) {
+        UINTN n = i ? 65549 : 65536;
+        put_le32(data, n - 1041);
+        put_le32(data + 4, 1);
+        mock_esp_reset(TRUE, i ? version : NULL, i ? id : NULL);
+        gMockEsp.prev_bin_file.data = data;
+        gMockEsp.prev_bin_file.len = n;
+        DarwinMeasure(&ota, &partition, NULL, 0, 0, 0, (const void *)data, n);
+        UINT8 legacy[96] = {1, 1, 2 + i, 0, i ? 7 : 3};
+        put_le32(legacy + 8, n);
+        for (int j = 0; j < 16; ++j) legacy[16+j] = j + 1;
+        assert(dpc_parse_hex64((const UINT8 *)vectors[i], 64, legacy + 32));
+        if (i) memset(legacy + 64, 0xaa, 32);
+        assert(!memcmp(&ota, legacy, sizeof(legacy)));
+        DARWIN_OTA before = ota;
+        feeds = 0;
+        DarwinMeasurePrev(&prev, &partition, &ota);
+        assert(!memcmp(&before, &ota, 96));
+        UINT8 expected[48] = {1, ota.prev, 1};
+        put_le32(expected + 8, n);
+        assert(dpc_parse_hex64((const UINT8 *)vectors[i], 64, expected + 16));
+        assert(!memcmp(&prev, expected, 48));
+        assert(feeds == i + 1 && gMockEsp.reads == i + 2 && !gMockEsp.open_handles);
+    }
+
+    DARWIN_OTA primary = ota;
+    DarwinMeasure(&ota, &partition, NULL, 0, 0, 1, (const void *)data, 65549);
+    int opens = gMockEsp.open_prev_bin_calls, reads = gMockEsp.reads;
+    data[65548] = 1;
+    DarwinMeasurePrev(&prev, &partition, &ota);
+    assert(prev.flags == 3 && !memcmp(prev.bytes, ota.bytes, 8) && !memcmp(prev.sha256, ota.loaded, 32));
+    assert(gMockEsp.open_prev_bin_calls == opens && gMockEsp.reads == reads);
+    DarwinMeasurePrev(&prev, &partition, &primary);
+    assert(prev.flags == 1 && memcmp(prev.sha256, ota.loaded, 32));
+
+    // At the inclusive limit, stop on the first read without a 256 MiB fixture.
+    for (int at_limit = 0; at_limit <= 1; ++at_limit) {
+        mock_esp_reset(TRUE, NULL, NULL);
+        gMockEsp.prev_bin_file.data = data;
+        gMockEsp.prev_bin_file.len = at_limit ? 65549 : 0;
+        gMockEsp.reported = at_limit ? 256U * 1024 * 1024 : 0;
+        gMockEsp.fail_read = 1;
+        DarwinMeasurePrev(&prev, &partition, &primary);
+        assert(gMockEsp.reads == at_limit);
+        assert(!memcmp(&prev, &(DARWIN_OTA_PREV){.version=1, .probe=primary.prev}, 48));
+        assert(!gMockEsp.open_handles);
+    }
+
+    for (int mode = 0; mode < 19; ++mode) {
+        mock_esp_reset(TRUE, NULL, NULL);
+        gMockEsp.prev_bin_file.data = data;
+        gMockEsp.prev_bin_file.len = 65549;
+        gMockEsp.reported = 65549;
+        memset(data, 0, 1040);
+        put_le32(data, 65549 - 1041);
+        put_le32(data + 4, 1);
+        ota = primary;
+        switch (mode) {
+        case 0: gMockEsp.has_prev_bin = FALSE; break;
+        case 1: gMockEsp.fail_read = 2; break;
+        case 2: gMockEsp.fail_read = 3; break;
+        case 3: --gMockEsp.prev_bin_file.len; break;
+        case 4: ++gMockEsp.prev_bin_file.len; break;
+        case 5: put_le32(data, 0); put_le32(data + 4, 65549 - 1040); break;
+        case 6: memset(data + 16, 'x', 1024); break;
+        case 7: put_le32(data + 8, UINT32_MAX); ++data[0]; break;
+        case 8: put_le32(data, 65549 - 1040); put_le32(data + 4, 0); break;
+        case 9: gMockEsp.reported = 256U * 1024 * 1024 + 1; break;
+        case 10: gMockEsp.reported = UINT64_MAX; break;
+        case 11: gMockEsp.reported = 1039; break;
+        case 12: ota.source = 0; break;
+        case 13: ota.source = 3; break;
+        case 14: ota.source = 4; break;
+        case 15: ota.source = 5; break;
+        case 16: ota.mask[0] = 2; break;
+        case 17: ota.prev = 1; break;
+        case 18: ota.prev = 0; break;
+        }
+        DARWIN_OTA before = ota;
+        memset(&prev, 0xff, sizeof(prev));
+        DarwinMeasurePrev(&prev, &partition, &ota);
+        assert(!memcmp(&prev, &(DARWIN_OTA_PREV){.version=1, .probe=ota.prev}, 48));
+        assert(!memcmp(&before, &ota, 96) && !gMockEsp.open_handles);
+        if (mode >= 9) assert(!gMockEsp.reads);
+        if (mode >= 12) assert(!gMockEsp.open_prev_bin_calls);
+    }
+}
+
+static void test_loader_tree_capacity(void)
+{
+    DARWIN_OTA ota = {.version=1, .source=1, .prev=3, .mask={7}, .bytes={12}, .loaded={99}};
+    DARWIN_OTA_PREV prevEvidence = {.version=1, .probe=3};
+    UINT8 tree[512 + DARWIN_ADT_EXTRA_BYTES] = {0};
+    put_le32(tree + 4, 1);
+    put_le32(tree + 8, 1);
+    UINTN tree_bytes = append_prop(tree, 16, "name", "chosen", 7);
+    // Compile the actual tree_cap declaration from DarwinLoader.c.
+#include "DarwinTreeCapacity.inc"
+    assert(tree_cap == tree_bytes + DARWIN_ADT_EXTRA_BYTES + 216);
+    assert(tree_cap <= sizeof(tree));
+
+    // Consume the general allowance with one property before publishing both records.
+    put_le32(tree + 8, 2);
+    static const UINT8 padding[DARWIN_ADT_EXTRA_BYTES - 36] = {0};
+    tree_bytes = append_prop(tree, tree_bytes, "padding", padding, sizeof(padding));
+    assert(darwin_adt_ota(tree, &tree_bytes, tree_cap, &ota));
+    assert(darwin_adt_prev(tree, &tree_bytes, tree_cap, &prevEvidence));
+    assert(tree_bytes == tree_cap);
+}
+
+static void test_prev_tree(void)
+{
+    const char key[] = "piano-ota-prev-v1";
+    DARWIN_OTA_PREV prev = {.version=1, .probe=3, .flags=1, .bytes={13,0,1}, .sha256={42}};
+    DARWIN_OTA ota = {.version=1, .source=1, .prev=3, .mask={7}, .bytes={12}, .loaded={99}};
+    for (int reverse = 0; reverse < 2; ++reverse) {
+        for (int mode = 0; mode < 5; ++mode) {
+            UINT8 tree[512] = {0}, saved[128];
+            UINTN pos = 8, other = 0, span = 0, chosen = 0, stale = 0;
+            put_le32(tree + 4, 2);
+            for (int i = 0; i < 2; ++i) {
+                if (i == reverse) {
+                    other = pos;
+                    put_le32(tree + pos, 2);
+                    pos = append_prop(tree, pos + 8, key, "KEEP", 4);
+                    pos = append_prop(tree, pos, "name", "other", 6);
+                    span = pos - other;
+                    memcpy(saved, tree + other, span);
+                } else {
+                    chosen = pos;
+                    put_le32(tree + pos, mode == 0 ? 1 : mode == 4 ? 3 : 2);
+                    pos += 8;
+                    stale = pos + 36;
+                    if (mode) pos = append_prop(tree, pos, key, &prev, mode == 3 ? 4 : 48);
+                    if (mode == 4) pos = append_prop(tree, pos, key, &prev, 48);
+                    pos = append_prop(tree, pos, "name", "chosen", 7);
+                }
+            }
+            UINTN cap = pos + 132 + (mode == 0 ? 84 : 0);
+            assert(darwin_adt_ota(tree, &pos, cap, &ota));
+            DARWIN_OTA_PREV fresh = mode == 1 ? prev : (DARWIN_OTA_PREV){.version=1};
+            fresh.sha256[0] = mode == 1 ? 77 : 0;
+            assert(darwin_adt_prev(tree, &pos, cap, &fresh) == (mode < 3));
+            assert(pos == cap);
+            if (mode >= 3) {
+                assert(!memcmp(tree + stale, (UINT8[48]){0}, mode == 3 ? 4 : 48));
+                if (mode == 4) assert(!memcmp(tree + stale + 84, (UINT8[48]){0}, 48));
+            }
+            assert(!memcmp(saved, tree + (reverse ? pos - span : other), span));
+            // Present just the chosen child to the single-child fixture reader.
+            UINT8 view[512] = {0};
+            memcpy(view + 8, tree + chosen, pos - chosen);
+            UINTN bytes;
+            const UINT8 *v = find_adt_chosen_prop(view, sizeof(view), "piano-ota-v1", &bytes);
+            assert(v && bytes == 96 && !memcmp(v, &ota, 96));
+            v = find_adt_chosen_prop(view, sizeof(view), key, &bytes);
+            if (mode < 3) assert(v && bytes == 48 && !memcmp(v, &fresh, 48));
+            if (!mode) {
+                const UINT8 *published = tree + chosen - 8 + (v - view);
+                assert(darwin_adt_prev(tree, &pos, cap, &prev));
+                assert(!darwin_adt_prev(tree, &pos, cap - 1, &prev));
+                assert(!memcmp(published, (UINT8[48]){0}, 48));
+                for (int j = 0; j < 6; ++j) {
+                    DARWIN_OTA_PREV bad = prev;
+                    if (j == 0) bad.version++;
+                    if (j == 1) bad.flags |= 4;
+                    if (j == 2) bad.flags = 2;
+                    if (j == 3) bad.reserved[4] = 1;
+                    if (j == 4) bad.probe++;
+                    if (j == 5) bad.flags = 0;
+                    assert(darwin_adt_prev(tree, &pos, cap, &prev));
+                    assert(!darwin_adt_prev(tree, &pos, cap, &bad));
+                    assert(!memcmp(published, (UINT8[48]){0}, 48));
+                }
+            }
+        }
+    }
 }
 
 static void test_ota_sibling(UINTN inherited)
@@ -1221,6 +1427,9 @@ static void test_ota_tree(void)
 int main(int argc, char **argv)
 {
     test_measure();
+    test_prev_stream();
+    test_loader_tree_capacity();
+    test_prev_tree();
     test_ota_tree();
     test_identity_v2();
     test_v3_nvram(argc > 1 ? argv[1] : NULL);

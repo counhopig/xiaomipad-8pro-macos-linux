@@ -185,6 +185,7 @@ DarwinLoaderBoot(
     }
 
     DARWIN_OTA ota;
+    DARWIN_OTA_PREV prevEvidence;
     UINTN loadedBytes;
 TryBundle:
     loadedBytes = 0;
@@ -209,6 +210,7 @@ TryBundle:
     }
 
     DarwinMeasure(&ota, Request->Volume, Request->KernelPath, embedded, next != NULL, usedPrev, input, loadedBytes);
+    DarwinMeasurePrev(&prevEvidence, Request->Volume, &ota);
     KERNEL kernel;
     status = ParseKernel(input->data, input->kernel_bytes, &kernel);
     if (EFI_ERROR(status)) {
@@ -274,7 +276,7 @@ TryBundle:
     UINT64 trust_pa = 0;
     UINT64 top = 0;
     UINTN tree_bytes = input->tree_bytes;
-    UINTN tree_cap = tree_bytes + DARWIN_ADT_EXTRA_BYTES + 36 + sizeof(ota);
+    UINTN tree_cap = tree_bytes + DARWIN_ADT_EXTRA_BYTES + 2 * 36 + sizeof(ota) + sizeof(prevEvidence);
     BOOLEAN layout_ok =
         ram_base == memLayout.main_base &&
         kernel.End >= kernel.Base &&
@@ -360,6 +362,7 @@ TryBundle:
     }
 
     (VOID)darwin_adt_ota(tree, &tree_bytes, tree_cap, &ota);
+    (VOID)darwin_adt_prev(tree, &tree_bytes, tree_cap, &prevEvidence);
     mExpectedWindowSize = memLayout.main_span;
     UINTN pos = 0, seed = MAX_UINTN, trust = MAX_UINTN, addon = MAX_UINTN, policy = MAX_UINTN;
     UINT64 owned = 0;
