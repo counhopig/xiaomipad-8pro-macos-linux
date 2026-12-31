@@ -5,6 +5,21 @@
 
 > `counhopig/xiaomipad-8pro-macos-linux` uses independent versioning starting at **`1.0.0`** for Xiaomi Pad 8 Pro (`piano`); section `0.11.0` and earlier are preserved verbatim from upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro.
 
+## 2.4.4
+
+2026-12-31 · **Stable release** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)
+
+### Gunyah hardware virtualization (standalone tools, excluded from the default bundle)
+
+- `virtio-blk` keeps request state per device, routes MMIO and doorbells by disk slot and returns a deterministic serial for each slot via `VIRTIO_BLK_T_GET_ID`. (#231, #233)
+- `gh-linux` accepts `--seed-ro <path>` alongside `--disk-rw` for a read-only project disk (slot 3, bell 13). It rejects paths that refer to the same file. When the host sets `/chosen/piano,seed-ro`, `init-switchroot` in the two-disk image built by `alpine-vm.sh` checks both disks’ fixed serials and access modes before mounting the project disk read-only at `/mnt/project`. See the [Gunyah guide](docs/GUNYAH.en.md). (#235, #236)
+- When Gunyah `Create` returns `kIOReturnNoMemory` (`0xe00002bd`), `gh-linux` prints a hint on stderr to retry after host memory pressure falls or reduce `--mem-mb`. (#237)
+- The `--raw-console` watcher replaces `sigwait(SIGWINCH)` with a POSIX self-pipe, `sigaction(SIGWINCH)` and `poll()`. It resamples the terminal size under lock at startup. This restores live terminal resizing on macOS/XNU and lets the watcher exit cleanly at guest shutdown. (#238)
+
+### Read-only Wi-Fi / SSH ESP OTA checks
+
+- Differential host tests compare C++ `EspNextLayout.h` and Python `next_layout.py` on the same synthetic disk images and flag unresolved length mismatches between the payload and its container. NEXT trial boot remains disabled and `write_provider` remains `unsupported`. (#234)
+
 ## 2.4.3
 
 2026-12-31 · **Stable release** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)

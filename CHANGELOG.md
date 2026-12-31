@@ -5,6 +5,21 @@
 
 > 本仓采用独立版本号（自 **`1.0.0`** 起），记录 `counhopig/xiaomipad-8pro-macos-linux` 在小米平板 8 Pro（`piano`）上的演进；下方 `0.11.0` 及更早版本为上游 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 的历史记录（原样保留）。小米平板 8 Pro 的实际支持情况以[本仓硬件状态](README.md#硬件支持状态)为准。
 
+## 2.4.4
+
+2026-12-31 · **正式版** · 小米平板 8 Pro（`piano`）· macOS 27.3（`26C62`）
+
+### Gunyah 硬件虚拟化（独立工具，默认不打包）
+
+- `virtio-blk` 按设备封装请求状态，按磁盘槽位路由 MMIO 和门铃，并通过 `VIRTIO_BLK_T_GET_ID` 返回各槽位固定的磁盘序列号。（#231、#233）
+- `gh-linux` 可搭配 `--disk-rw` 使用 `--seed-ro <path>` 挂接只读项目盘（槽位 3，门铃 13），拒绝两个路径指向同一文件。宿主机设置 `/chosen/piano,seed-ro` 后，`alpine-vm.sh` 构建的双盘镜像中的 `init-switchroot` 核对两块盘的固定序列号和读写模式，再将项目盘只读挂载到 `/mnt/project`。见 [Gunyah 指南](docs/GUNYAH.md)。（#235、#236）
+- Gunyah `Create` 返回 `kIOReturnNoMemory`（`0xe00002bd`）时，`gh-linux` 在标准错误中提示等宿主机内存压力下降后重试，或调低 `--mem-mb`。（#237）
+- `--raw-console` 用 POSIX 自管道、`sigaction(SIGWINCH)` 和 `poll()` 替代 `sigwait(SIGWINCH)`，启动时在锁内重新读取终端尺寸，修复 macOS/XNU 上实时调整终端尺寸和客户机关机时监听线程退出的问题。（#238）
+
+### Wi-Fi / SSH ESP OTA 只读检查
+
+- 宿主机差分测试用同一组合成磁盘镜像对比 C++ 的 `EspNextLayout.h` 和 Python 的 `next_layout.py`，标出尚未解决的载荷与容器长度不匹配问题。NEXT 试启动仍禁用，`write_provider` 仍为 `unsupported`。（#234）
+
 ## 2.4.3
 
 2026-12-31 · **正式版** · 小米平板 8 Pro（`piano`）· macOS 27.3（`26C62`）
