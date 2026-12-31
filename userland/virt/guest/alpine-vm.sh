@@ -74,7 +74,16 @@ ram=$base/ram
 mkdir -p "$ram"/{dev,proc,sys,newroot,bin} "$r"
 install -m755 "$bb" "$ram/bin/busybox"
 install -m755 "$(dirname "$0")/init-switchroot" "$ram/init"
-for cmd in sh mount cat grep tr date readlink sleep sync poweroff switch_root; do
+# Opt in when building the matching root and initramfs for the chosen marker.
+extra=()
+case ${PIANO_SEED_RO:-0} in
+    0)
+        # Keep the original single-disk init byte for byte.
+        sed -i '/^# BEGIN SEED$/,/^else # SINGLE DISK$/d; /^fi # END SEED$/d' "$ram/init" ;;
+    1) extra=(stat ls) ;;
+    *) die 'invalid PIANO_SEED_RO' ;;
+esac
+for cmd in "${extra[@]}" sh mount cat grep tr date readlink sleep sync poweroff switch_root; do
     ln -s busybox "$ram/bin/$cmd"
 done
 (cd "$ram" && find . -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} + &&
@@ -105,6 +114,12 @@ if [[ -L $init ]]; then
     esac
 fi
 [[ ! -L ${init%/*} && ! -L $init && -f $init && -x $init ]] || die 'invalid /sbin/init'
+if [[ ${PIANO_SEED_RO:-0} == 1 ]]; then
+    [[ ! -L mnt ]] || die 'linked /mnt'
+    mkdir -p mnt
+    [[ $(stat -c '%u:%g:%a' mnt) == 0:0:755 ]] || die 'unsafe /mnt'
+    mkdir -m755 mnt/project || die 'existing /mnt/project'
+fi
 mkdir -p dev proc sys run etc/{network,ssh,runlevels/{sysinit,boot,default,shutdown}}
 rm -f etc/ssh/ssh_host_*
 grep -rIlE -- '^-----BEGIN .*PRIVATE KEY-----' . >"$base/private" || [[ $? == 1 ]]

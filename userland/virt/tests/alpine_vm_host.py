@@ -29,13 +29,14 @@ with TemporaryDirectory() as tmp:
     os.chdir(tmp)
     for directory in ("tools", "dev", "sys/block/vda", "proc", "newroot/sbin", "newroot/bin"):
         Path(directory).mkdir(parents=True)
-    for tool in ("tr", "readlink", "cat", "grep"):
+    for tool in ("tr", "readlink", "cat", "grep", "stat", "ls"):
         Path("tools", tool).symlink_to(shutil.which(tool))
     Path("tools/busybox").write_text('#!/bin/sh\necho "$$ $*" >>trace\n')
     Path("tools/busybox").chmod(0o755)
     script = init.replace("/bin:/sbin:/usr/bin:/usr/sbin", "$PWD/tools")
     script = script.replace("/bin/busybox switch_root", "busybox switch_root")
-    script = script.replace("-b /dev/vda", "-f /dev/vda").replace("-c ", "-e ")
+    script = script.replace("-b ", "-f ").replace("[ -c ", "[ -e ")
+    script = script.replace("0:0:755", f"{os.getuid()}:{os.getgid()}:755")
     script = re.sub(r"(?<![\w/])/(?=(dev|proc|sys|newroot|\$fs)\b)", tmp + "/", script)
     assert not re.search(r"\b(mkfs|mke2fs|wipefs|dd)\b", script)
     # Prevent shells from implicitly execing the last command.
@@ -113,6 +114,91 @@ poweroff() { record poweroff "$@"; exit 42; }
     mounts.write_text(writable.replace("rw,", "ro,"))
     boot("writable root")
     mounts.write_text(writable)
+    marker = clock.with_name("piano,seed-ro")
+    for value in (b"", b"1", b"0\0", b"1@", b"1\0\n", b"1\0\0", b"1\0x"):
+        marker.write_bytes(value)
+        assert boot("seed marker")[:-2] == early + [set_time]
+    marker.write_bytes(b"1\0")
+    assert boot("wait for disk pair", waits=10).count("sleep 1") == 10
+
+    def device(name, serial, mode):
+        folder = Path("sys/block", name)
+        folder.mkdir(exist_ok=True)
+        (folder / "serial").write_text(serial)
+        (folder / "ro").write_text(mode + "\n")
+        Path("dev", name).touch()
+
+    project = Path("newroot/mnt/project")
+    project.mkdir(parents=True)
+    for directory in (project.parent, project):
+        directory.chmod(0o755)
+    legacy = handoff
+    for root, seed in (("vda", "vdb"), ("vdb", "vda")):
+        device(root, "piano-gh-linux", "0")
+        device(seed, "piano-gh-seed", "1")
+        table = (f"{tmp}/dev/{root} {tmp}/newroot ext4 rw,relatime 0 0\n"
+                 f"{tmp}/dev/{seed} {tmp}/newroot/mnt/project ext4 ro,nosuid,nodev,noexec,relatime 0 0\n")
+        mounts.write_text(table)
+        handoff = [f"mount -t ext4 -o rw /dev/{root} /newroot",
+                   f"mount -t ext4 -o ro,noload,nodev,nosuid,noexec /dev/{seed} /newroot/mnt/project",
+                   *legacy[1:]]
+        boot()
+
+    def before_mount(reason):
+        calls = boot(reason)
+        assert calls[:-2] == early + [set_time], calls
+
+    for serial, reason in (("piano-gh-linux", "duplicate root"), ("piano-gh-seed", "duplicate seed"),
+                           ("piano-gh-seed2", "unknown disk")):
+        device("vdc", serial, "1")
+        before_mount(reason)
+    shutil.rmtree("sys/block/vdc")
+    Path("dev/vdc").unlink()
+    for value in ("0", "", "10"):
+        ro.write_text(value)
+        before_mount("seed mode")
+    ro.unlink()
+    before_mount("seed mode")
+    ro.write_text("1")
+    device("vdb", "piano-gh-linux", "1")
+    before_mount("read-only /dev/vdb")
+    device("vdb", "piano-gh-linux", "0")
+    disk.unlink()
+    assert handoff[0] not in boot("wait for disk pair", waits=10)
+    disk.touch()
+    for directory in (project, project.parent):
+        backup = directory.with_name("other")
+        directory.rename(backup)
+        directory.symlink_to("other")
+        assert handoff[1] not in boot("project path")
+        directory.unlink()
+        backup.rename(directory)
+    project.chmod(0o777)
+    assert handoff[1] not in boot("project permissions")
+    project.chmod(0o755)
+    for name in (".hidden", "\n"):
+        (project / name).touch()
+        assert handoff[1] not in boot("project not empty")
+        (project / name).unlink()
+    for tool, failure in (("stat", "stat"), ("ls", "ls"), ("cat", "serial")):
+        link = Path("tools", tool)
+        link.unlink()
+        assert handoff[1] not in boot(failure)
+        link.symlink_to(shutil.which(tool))
+    assert boot("mount project", error=handoff[1])[-3] == handoff[1]
+    for old, new, failure in (("vda ", "vdb ", "project source"), ("rw,", "ro,", "writable root"),
+                              ("project ext4", "project tmpfs", "project source"),
+                              ("project ext4", "other ext4", "project missing")):
+        mounts.write_text(table.replace(old, new))
+        assert legacy[1] not in boot(failure)
+    for flag in ("ro", "nosuid", "nodev", "noexec"):
+        mounts.write_text(table.replace(flag + ",", "x" + flag + ","))
+        assert legacy[1] not in boot("project flags")
+    marker.unlink()
+    handoff = legacy
+    mounts.write_text(writable)
+    ro.write_text("0")
+    boot()
     for fs in ("proc", "sys", "dev"):
         dest = Path("newroot", fs)
         dest.symlink_to("bin")
@@ -195,7 +281,7 @@ with TemporaryDirectory() as tmp:
     prefix = ["fakeroot"] if os.geteuid() else []
     tools = Path("tools").absolute()
     tools.mkdir()
-    env = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}", RECORD=tmp,
+    env = dict(os.environ, PIANO_SEED_RO="0", PATH=f"{tools}:{os.environ['PATH']}", RECORD=tmp,
                FSCK=shutil.which("e2fsck"))
     (tools / "e2fsck").write_text("""#!/bin/sh
 echo "$*" >>"$RECORD/fsck"
@@ -293,7 +379,9 @@ echo "$*" >"$RECORD/apk"
     assert archive.startswith(b"070701")
     names = check_output(["cpio", "-it"], input=archive).decode().splitlines()
     assert {"init", "bin/busybox", "bin/sh", "dev", "proc", "sys", "newroot"} <= set(names)
-    assert check_output(["cpio", "-i", "--to-stdout", "init"], input=archive) == init.encode()
+    single = check_output(["cpio", "-i", "--to-stdout", "init"], input=archive)
+    # Original single-disk PID 1 at d9695e72.
+    assert hashlib.sha256(single).hexdigest() == "f0c9d6fe0ec248e15dcf5b66f7fb6596d651c2109e25dc93164289970db8935c"
     disk = Path("out/alpine.ext4")
     assert disk.stat().st_size == 32 << 20
     run(["e2fsck", "-fn", disk], check=True)
@@ -301,6 +389,28 @@ echo "$*" >"$RECORD/apk"
     def inspect(command):
         return check_output(["debugfs", "-R", command, disk]).decode()
 
+    assert "bin/stat" not in names and "bin/ls" not in names
+    assert not inspect("stat /mnt/project")
+    env["PIANO_SEED_RO"] = "1"
+    parent = Path("root/mnt")
+    parent.symlink_to("sbin")
+    build(b"linked /mnt")
+    parent.unlink()
+    parent.mkdir(mode=0o755)
+    parent.chmod(0o755)
+    (parent / "project").symlink_to("../sbin")
+    build(b"existing /mnt/project")
+    (parent / "project").unlink()
+    parent.rmdir()
+    build()
+    archive = gzip.decompress(Path("out/initramfs-switchroot.gz").read_bytes())
+    assert check_output(["cpio", "-i", "--to-stdout", "init"], input=archive) == init.encode()
+    assert {"bin/stat", "bin/ls"} <= set(check_output(["cpio", "-it"], input=archive).decode().splitlines())
+    for path in ("/mnt", "/mnt/project"):
+        info = inspect("stat " + path).split()
+        assert "directory" in info and "0755" in info and info[info.index("User:") + 1] == "0"
+    del env["PIANO_SEED_RO"]
+    build()
     features = inspect("stats").split("Filesystem features:")[1].splitlines()[0]
     assert {"extent", "has_journal", "filetype"} <= set(features.split())
     ssh = "/home/dev/.ssh"

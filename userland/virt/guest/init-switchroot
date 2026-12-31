@@ -38,6 +38,68 @@ else
     valid_utc "$(date +%s)" || echo "switchroot: RTC out of range, continuing without trusted time" >&2
 fi
 
+# BEGIN SEED
+# The chosen property is exactly the DT string "1".
+marker=/sys/firmware/devicetree/base/chosen/piano,seed-ro
+discover_pair() {
+    root=
+    seed=
+    for sys in /sys/block/vd*; do
+        [ -d "$sys" ] || continue
+        dev=/dev/${sys##*/}
+        [ -b "$dev" ] && [ -f "$sys/serial" ] || return 1
+        id=$(cat "$sys/serial") || fail serial
+        case "$id" in
+            piano-gh-linux)
+                [ -z "$root" ] || fail "duplicate root"
+                root=$dev ;;
+            piano-gh-seed)
+                [ -z "$seed" ] || fail "duplicate seed"
+                seed=$dev ;;
+            *) fail "unknown disk" ;;
+        esac
+    done
+    [ -n "$root" ] && [ -n "$seed" ]
+}
+
+mount_project() {
+    project=/newroot/mnt/project
+    for dir in /newroot/mnt "$project"; do
+        [ ! -L "$dir" ] && [ -d "$dir" ] || fail "project path"
+        owner=$(stat -c '%u:%g:%a' "$dir") || fail stat
+        [ "$owner" = 0:0:755 ] || fail "project permissions"
+    done
+    entries=$(ls -A "$project" && echo .) || fail ls
+    [ "$entries" = . ] || fail "project not empty"
+    mount -t ext4 -o ro,noload,nodev,nosuid,noexec "$seed" "$project" || fail "mount project"
+    # noload suppresses journal replay. Check the effective VFS flags separately.
+    while read -r source dest type flags rest; do
+        [ "$dest" = "$project" ] || continue
+        [ "$source" = "$seed" ] && [ "$type" = ext4 ] || fail "project source"
+        for flag in ro nodev nosuid noexec; do
+            case ",$flags," in *,"$flag",*) ;; *) fail "project flags" ;; esac
+        done
+        return 0
+    done </proc/mounts
+    fail "project missing"
+}
+
+# Allow ten seconds for virtio block discovery.
+left=10
+if [ -e "$marker" ]; then
+    value=$(tr '\000@\n' '@XX' <"$marker") || fail "seed marker"
+    [ "$value" = '1@' ] || fail "seed marker"
+    until discover_pair; do
+        [ "$left" -gt 0 ] || fail "wait for disk pair"
+        sleep 1
+        left=$((left - 1))
+    done
+    mode=$(cat "/sys/block/${seed##*/}/ro") && [ "$mode" = 1 ] || fail "seed mode"
+    mode=$(cat "/sys/block/${root##*/}/ro") && [ "$mode" = 0 ] || fail "read-only $root"
+    mount -t ext4 -o rw "$root" /newroot || fail "mount ext4"
+    grep -q "^$root /newroot ext4 rw," /proc/mounts || fail "writable root"
+    mount_project
+else # SINGLE DISK
 # Allow ten seconds for virtio block discovery.
 left=10
 while [ ! -b /dev/vda ]; do
@@ -48,6 +110,7 @@ done
 [ "$(cat /sys/block/vda/ro)" = 0 ] || fail "read-only /dev/vda"
 mount -t ext4 -o rw /dev/vda /newroot || fail "mount ext4"
 grep -q '^/dev/vda /newroot ext4 rw,' /proc/mounts || fail "writable root"
+fi # END SEED
 
 # Alpine may use an absolute link to BusyBox.
 init=/newroot/sbin/init
