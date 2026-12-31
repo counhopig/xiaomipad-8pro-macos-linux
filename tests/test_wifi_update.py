@@ -182,6 +182,151 @@ class Receipt(unittest.TestCase):
         return self.api['verify_receipt'](self.raw, self.sig, self.status,
                                           pinned_key=self.path / key, min_generation=floor)
 
+    def mailbox(self):
+        boot = (struct.pack('<BBBBIQ', 1, 1, 3, 0, 7, len(DATA)) + bytes(range(16))
+                + hashlib.sha256(DATA).digest() + bytes.fromhex('bb' * 32))
+        prev = struct.pack('<BBB5xQ', 1, 3, 1, 20) + bytes.fromhex('cc' * 32)
+        guard = dict(self.status, boot_evidence=boot, prev_boot_evidence=prev)
+        del guard['write_provider']
+        reply = plistlib.dumps([{'ota-status': guard}])
+        with patch('subprocess.check_output', return_value=reply) as read:
+            result = API['service']('PianoBootMailbox')['ota-status']
+        read.assert_called_once()
+        return result
+
+    def measured(self, guard):
+        return self.api['verify_receipt'](self.raw, self.sig, self.api['mailbox_v1'](guard),
+                                          pinned_key=self.path / 'installer.pem', min_generation=6)
+
+    def test_measured(self):
+        guard = self.mailbox()
+        self.status = dict(guard, write_provider='unsupported')
+        before = self.verify()
+        self.assertEqual(before, self.measured(guard))
+        self.assertNotIn('write_provider', guard)
+        self.assertEqual(json.loads(before), {**self.status,
+                         'boot_evidence': guard['boot_evidence'].hex(),
+                         'prev_boot_evidence': guard['prev_boot_evidence'].hex()})
+        self.api['check_after_stream'](before, self.api['mailbox_v1'](guard))
+        with self.assertRaisesRegex(ValueError, 'stale'):
+            self.verify(7)
+        with self.assertRaisesRegex(ValueError, 'signature'):
+            self.verify(key='other.pem')
+        for size, digest in ((len(DATA), MANIFEST['sha256']), (240 << 20, '0' * 64), (1, 'a' * 64)):
+            self.sign(prev_bytes=size, prev_sha256=digest)
+            guard['prev_boot_evidence'] = struct.pack('<BBB5xQ', 1, 3, 1, size) + bytes.fromhex(digest)
+            self.measured(guard)
+
+    def test_matching_incompatible_probes(self):
+        guard = self.mailbox()
+        boot, prev = guard['boot_evidence'], guard['prev_boot_evidence']
+        for probe in (0, 1, 2):
+            guard['boot_evidence'] = boot[:2] + bytes([probe]) + boot[3:]
+            guard['prev_boot_evidence'] = prev[:1] + bytes([probe]) + prev[2:]
+            with self.subTest(probe=probe), self.assertRaises(ValueError):
+                self.measured(guard)
+
+    def test_measured_generation_above_floor(self):
+        self.sign(generation=7)
+        self.measured(self.mailbox())
+
+    def test_mailbox_dict_subclass(self):
+        class DerivedDict(dict):
+            pass
+
+        with self.assertRaisesRegex(ValueError, 'missing mailbox'):
+            self.api['mailbox_v1'](DerivedDict(self.mailbox()))
+
+    def test_signed_measurements(self):
+        guard = self.mailbox()
+        for key, value in dict(prev_bytes=21, prev_sha256='a' * 64, active_bytes=len(DATA) + 1,
+                               active_sha256='f' * 64, esp_partition_uuid='1' * 32,
+                               root_code_sha256='d' * 64).items():
+            self.sign(**{key: value})
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                self.measured(guard)
+
+    def test_mailbox_shape(self):
+        guard = self.mailbox()
+        for key in guard:
+            partial = guard.copy()
+            del partial[key]
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                self.measured(partial)
+        for bad in (None, [], dict(guard, active_bundle=None), dict(guard, recovery_ready=True),
+                    dict(guard, write_provider='unsupported'), dict(guard, write_provider='enabled')):
+            with self.assertRaises(ValueError):
+                self.measured(bad)
+
+    def test_measured_rejections(self):
+        guard = self.mailbox()
+        before = self.measured(guard)
+        self.status = dict(guard, write_provider='unsupported')
+
+        def reject(key, value):
+            with self.subTest(key=key, value=value), patch.dict(self.status, {key: value}):
+                with self.assertRaises(ValueError):
+                    self.verify()
+                with self.assertRaises(ValueError):
+                    self.api['check_after_stream'](before, self.status)
+
+        for key, value in self.api['IDLE'].items():
+            if type(value) is bool:
+                reject(key, not value)
+                reject(key, int(value))
+            elif type(value) is int:
+                reject(key, 1)
+                reject(key, False)
+            else:
+                reject(key, 'enabled')
+            with patch.dict(self.status), self.assertRaises(ValueError):
+                del self.status[key]
+                self.verify()
+        for key, value in dict(boot_evidence=self.evidence, extra=True, active_bundle=None,
+                               prev_bytes=20, prev_sha256='c' * 64, prev_reused_loaded=False).items():
+            reject(key, value)
+        class DerivedBytes(bytes):
+            pass
+
+        for key in ('boot_evidence', 'prev_boot_evidence'):
+            record = guard[key]
+            for value in (None, record.hex(), bytearray(record), DerivedBytes(record),
+                          record[:-1], record + b'x', {}):
+                reject(key, value)
+            for offset in range(len(record)):
+                reject(key, record[:offset] + bytes([record[offset] ^ 1]) + record[offset+1:])
+        prev = guard['prev_boot_evidence']
+        for probe in (0, 1, 2, 4):
+            reject('prev_boot_evidence', bytes([1, probe]) + prev[2:])
+        for flags in (0, 2, 3, 5, 129):
+            reject('prev_boot_evidence', bytes([1, 3, flags]) + prev[3:])
+        reject('prev_boot_evidence', bytes([1, 3]) + bytes(46))
+        reject('prev_boot_evidence', prev[:8] + bytes(8) + prev[16:])
+        for source in (2, 3, 4, 5):
+            reject('boot_evidence', bytes([1, source]) + guard['boot_evidence'][2:])
+        del self.status['prev_boot_evidence']
+        legacy = self.verify()
+        with self.assertRaisesRegex(ValueError, 'ota-status changed'):
+            self.api['check_after_stream'](before, self.status)
+        self.status['prev_boot_evidence'] = prev
+        with self.assertRaisesRegex(ValueError, 'ota-status changed'):
+            self.api['check_after_stream'](legacy, self.status)
+
+    def test_flat_loses_prev_probe(self):
+        guard = self.mailbox()
+        prev = guard['prev_boot_evidence']
+        # boot-switch --ota-status and preflight expose the same trio for conflicting probes.
+        trio = API['prev_evidence'](prev)
+        self.assertEqual(trio, API['prev_evidence'](bytes([1, 2]) + prev[2:]))
+        self.status = dict(self.status, active_bundle=None, **self.evidence)
+        del self.status['boot_evidence']
+        self.verify()
+        self.status.update(trio)
+        with self.assertRaises(ValueError):
+            self.verify()
+        with self.assertRaises(ValueError):
+            self.measured(self.status)
+
     def test_live_formats(self):
         raw = (bytes([1, 1, 3, 0, 7, 0, 0, 0]) + len(DATA).to_bytes(8, 'little')
                + bytes(range(16)) + hashlib.sha256(DATA).digest() + bytes.fromhex('bb' * 32))

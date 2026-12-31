@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Read-only installation proof for a trusted caller supplying the pin and floor.
 
-Pass boot-switch ota-status JSON decoded with unique, or mailbox ota-status
-with an explicit write_provider. PREV identity comes from the installer only.
+Pass mailbox_v1(ota_status) to verify_receipt and check_after_stream to
+require both measurements. Legacy diagnostics without prev_boot_evidence
+bind PREV to the installer claim only. Flat output loses the second probe.
 A matching snapshot cannot establish current media integrity or enable staging.
 """
 import json
@@ -23,6 +24,7 @@ EVIDENCE = {*BINDINGS.values(), 'boot_source', 'prev_probe', 'next_event'}
 IDLE = dict(guard_healthy=True, attempts=0, macos_attempts=0, bundle_attempts=0,
             prev_latched=False, trial=False, trial_acked=False, selector=0,
             fastboot=False, write_provider='unsupported')
+MAILBOX_V1 = (IDLE.keys() - {'write_provider'}) | {'boot_evidence', 'prev_boot_evidence'}
 
 
 def parse_receipt(raw, min_generation):
@@ -52,15 +54,34 @@ def parse_receipt(raw, min_generation):
     return receipt
 
 
+def mailbox_v1(ota_status):
+    """Adapt one complete raw PianoBootMailbox ota-status read, before flattening."""
+    require(type(ota_status) is dict, 'missing mailbox')
+    raw = ota_status.copy()
+    require(raw.keys() == MAILBOX_V1, 'mailbox fields')
+    return {**raw, **api['PROVIDER']}
+
+
 def snapshot(status):
     """Freeze the entire supported status, including evidence, before streaming."""
     require(type(status) is dict, 'missing ota-status')
+    status = status.copy()
     for key, expected in IDLE.items():
         value = status.get(key)
         require(type(value) is type(expected) and value == expected, key)
     require(status.get('active_bundle') is None, 'unexpected active bundle')
     guard = IDLE.keys() | {'active_bundle'}
-    if 'boot_evidence' in status:
+    measured = 'prev_boot_evidence' in status
+    if measured:
+        require(status.keys() == MAILBOX_V1 | {'write_provider'}, 'measured status fields')
+        boot, prev = status['boot_evidence'], status['prev_boot_evidence']
+        require(type(boot) is bytes and type(prev) is bytes, 'raw boot records')
+        evidence = api['evidence'](boot)
+        recovery = api['prev_evidence'](prev)
+        require(recovery.get('prev_reused_loaded') is False, 'independent PREV measurement')
+        # prev_evidence validates the v1 record but omits its probe (3 = compatible).
+        require(prev[1] == 3, 'PREV probe')
+    elif 'boot_evidence' in status:
         require(status.keys() <= guard | {'boot_evidence'}, 'unexpected status fields')
         evidence = status['boot_evidence']
         if type(evidence) is bytes:
@@ -74,6 +95,8 @@ def snapshot(status):
     require(type(evidence['loaded_bytes']) is int, 'loaded length')
     for key in ('esp_partition_uuid', 'loaded_sha256', 'esp_root_code_sha256'):
         require(type(evidence[key]) is str, key)
+    if measured:
+        evidence.update(recovery)
     # Keep the original representation so even a changed field layout fails closed.
     return evidence, json.dumps(status, sort_keys=True, allow_nan=False, default=bytes.hex)
 
@@ -94,6 +117,9 @@ def verify_receipt(raw, signature, status, *, pinned_key, min_generation):
     evidence, before = snapshot(status)
     for field, key in BINDINGS.items():
         require(receipt[field] == evidence[key], field)
+    if 'prev_bytes' in evidence:
+        for field in ('prev_bytes', 'prev_sha256'):
+            require(receipt[field] == evidence[field], field)
     return before
 
 
