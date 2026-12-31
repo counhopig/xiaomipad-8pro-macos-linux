@@ -12,9 +12,13 @@ static int spawn(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *)
 #include <signal.h>
 static int notify_waiter(pthread_t, int);
 #define pthread_kill notify_waiter
+#include <unistd.h>
+static ssize_t disk_pread(int, void *, size_t, off_t);
+#define pread disk_pread
 #define main launch
 #include "../gunyah/linux.c"
 #undef main
+#undef pread
 #undef pthread_kill
 #undef pthread_create
 #undef munmap
@@ -29,6 +33,27 @@ static int opens, releases, closes, creates, starts, runs, rings;
 static atomic_int stops;
 static uint8_t *mapping;
 #define IS(name) (!strcmp(mode, name))
+
+static int read_calls;
+static ssize_t disk_pread(int fd, void *dst, size_t bytes, off_t offset)
+{
+    if (IS("blk-eio")) {
+        errno = EIO;
+        return -1;
+    }
+    if (IS("blk-eintr") || IS("blk-partial")) {
+        size_t done = read_calls && IS("blk-partial") ? 128 : 0;
+        assert(fd == disk && offset == (off_t)(512 + done) && bytes == 512 - done);
+        if (++read_calls == 1) {
+            if (IS("blk-eintr")) {
+                errno = EINTR;
+                return -1;
+            }
+            bytes = 128;
+        }
+    }
+    return pread(fd, dst, bytes, offset);
+}
 
 static int notify_waiter(pthread_t waiter, int sig)
 {
@@ -127,7 +152,7 @@ int IOConnectCallMethod(uint32_t connection, uint32_t selector, const uint64_t *
     assert(in[0] == unit && in[1] == unit && bytes == 2 * unit && !data && !len && *n == 1);
     assert(!memcmp(mapping + 56, "ARMd", 4) && !memcmp(mapping + initrd, "hello", 5));
     assert(!memcmp(p, "\x00\x00\xb1\xd2", 4) && !memcmp(p + 16, "\x04\x00\xb0\xd2\x80\x00\x1f\xd6", 8));
-    if (IS("off") || IS("hvc-tx")) {
+    if (IS("off") || IS("hvc-tx") || IS("blk-read") || IS("blk-both")) {
         dump("rm.dtb", p + unit);
         dump("linux.dtb", mapping + dt);
     }
@@ -228,10 +253,109 @@ static int console_event(struct Sm8750GunyahEvent *e)
     }
 }
 
+static void disk_write(unsigned offset, uint32_t value)
+{
+    struct Sm8750GunyahEvent e = {kSm8750GunyahEventWrite, BLOCK_BASE + offset, 4, value};
+    assert(access_block(&e) && !e.value);
+}
+
+static int disk_event(struct Sm8750GunyahEvent *e)
+{
+    const uint32_t base = GUEST_RAM + 4096;
+    uint8_t *p = mapping + 4096;
+    int id = IS("blk-id"), out = IS("blk-out");
+    int retry = IS("blk-eintr") || IS("blk-partial");
+    int success = IS("blk-read") || IS("blk-both") || retry;
+    int error = IS("blk-range") || IS("blk-wrap") || IS("blk-cross") || IS("blk-unaligned") ||
+                IS("blk-short") || IS("blk-eio");
+    switch (++runs) {
+    case 1:
+        if (IS("blk-term") || IS("blk-int")) {
+            assert(!kill(getpid(), IS("blk-term") ? SIGTERM : SIGINT));
+            while (!atomic_load(&stops)) sched_yield();
+            return 1;
+        }
+        assert((fcntl(disk, F_GETFL) & (O_NONBLOCK | O_ACCMODE)) == (O_NONBLOCK | O_RDONLY));
+        assert(lseek(disk, 17, SEEK_SET) == 17);
+        *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventRead, BLOCK_BASE + 8, 4, 0};
+        return 0;
+    case 2:
+        assert(e->value == 2 && virtio_read(&block, 4, 4) == 2);
+        assert(virtio_read(&block, 0x10, 4) == 32);
+        assert(virtio_read(&block, 0x100, 4) == 2 && !virtio_read(&block, 0x104, 4));
+        disk_write(0x20, 32);
+        disk_write(0x24, 1);
+        disk_write(0x20, 3);
+        disk_write(0x38, 4);
+        disk_write(0x80, base);
+        disk_write(0x90, base + 64);
+        disk_write(0xa0, base + 128);
+        disk_write(0x44, 1);
+        disk_write(0x70, 15);
+        assert(block.status == 15);
+        // Header, two non-contiguous data buffers, status.
+        struct desc { uint64_t at; uint32_t len; uint16_t flags, next; };
+        struct desc chain[] = {
+            {base + 256, 16, 1, 1}, {base + 512, id ? 8 : 128, out ? 1 : 3, 2},
+            {base + 1024, id ? 12 : 384, out ? 1 : 3, 3}, {base + 300, 1, 2, 0}
+        };
+        if (IS("blk-bounds")) chain[2].at = GUEST_RAM + ram - 1;
+        if (IS("blk-gpa")) chain[0].at = UINT64_MAX;
+        if (IS("blk-loop")) chain[2].next = 1;
+        if (IS("blk-status")) chain[3].flags = 0;
+        if (IS("blk-direction")) chain[2].flags = 1;
+        if (IS("blk-header")) chain[0].len = 15;
+        if (IS("blk-large")) chain[2].len = 1 << 20;
+        if (IS("blk-unaligned")) --chain[2].len;
+        if (IS("blk-cross")) chain[2].len += 512;
+        if (IS("blk-short")) assert(!truncate("short.img", 700));
+        memcpy(p, chain, sizeof chain);
+        p[66] = 1;
+        p[256] = id ? 8 : out ? 1 : 0;
+        uint64_t sector = IS("blk-wrap") ? UINT64_MAX : IS("blk-range") ? 2 : 1;
+        memcpy(p + 264, &sector, 8);
+        p[300] = 0xff;
+        memset(p + 512, 0xcc, 1536);
+        *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventWrite, BLOCK_BASE + VIRTIO_NOTIFY, 4, 0};
+        return 0;
+    case 3:
+        assert(!e->value && rings == 1 && lseek(disk, 0, SEEK_CUR) == 17);
+        if (success || id || error || out) {
+            assert(block.pending == VIRTIO_INT_USED && load(p + 130, 2) == 1);
+            assert(load(p + 136, 4) == (error || out ? 1 : id ? 21 : 513));
+            assert(p[300] == (error ? 1 : out ? 2 : 0));
+        } else {
+            assert(block.pending == VIRTIO_INT_CONFIG && block.status & VIRTIO_NEEDS_RESET);
+            assert(p[300] == 0xff && !load(p + 130, 2));
+        }
+        uint8_t expected[1536];
+        memset(expected, 0xcc, sizeof expected);
+        if (success) {
+            if (retry) assert(read_calls == 2);
+            for (unsigned i = 0; i < 512; ++i) expected[i < 128 ? i : i + 384] = (uint8_t)i;
+        } else if (id) {
+            const char serial[20] = "piano-gh-linux";
+            memcpy(expected, serial, 8);
+            memcpy(expected + 512, serial + 8, 12);
+        }
+        assert(!memcmp(p + 512, expected, sizeof expected));
+        disk_write(0x70, 0);
+        assert(!block.pending && !block.status && !block.queue[0].ready);
+        *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventExit, 0, 0, kSm8750GunyahExitOff};
+        return 0;
+    default: abort();
+    }
+}
+
 int IOConnectTrap2(uint32_t connection, uint32_t index, uintptr_t first, uintptr_t second)
 {
     assert(connection == 44);
     if (index == kSm8750GunyahTrapRing) {
+        if (disk >= 0) {
+            assert(first == 11 && !second);
+            ++rings;
+            return 0;
+        }
         if (hvc) {
             assert(first == 10 && !second);
             atomic_fetch_add(&bells, 1);
@@ -243,6 +367,7 @@ int IOConnectTrap2(uint32_t connection, uint32_t index, uintptr_t first, uintptr
     }
     assert(index == kSm8750GunyahTrapRun && !first && second);
     struct Sm8750GunyahEvent *e = (void *)second;
+    if (disk >= 0) return disk_event(e);
     if (hvc) return console_event(e);
     switch (++runs) {
     case 1:
@@ -328,7 +453,7 @@ static int checked_launch(int argc, char **argv, int blocked)
 
 int main(int argc, char **argv)
 {
-    assert(argc == 4);
+    assert(argc == 4 || argc == 5);
     mode = argv[3];
     uint64_t cpus;
     assert(gh_start(44, parcel, unit, &cpus) && gh_start(44, parcel, (64u << 20) + 1, &cpus));
@@ -341,6 +466,17 @@ int main(int argc, char **argv)
         while (write(ends[1], "x", 1) == 1) {}
         assert(errno == EAGAIN && !fcntl(ends[1], F_SETFL, flags));
         assert(dup2(ends[1], STDOUT_FILENO) == STDOUT_FILENO);
+    }
+    if (!strncmp(mode, "blk-", 4)) {
+        assert(argc == 5);
+        char *args[] = {argv[0], argv[1], argv[2], "--disk", argv[4], "--console", NULL};
+        int bad = IS("blk-bad");
+        int cancelled = IS("blk-term") || IS("blk-int");
+        assert(checked_launch(IS("blk-both") ? 6 : 5, args, 0) == (bad || cancelled));
+        assert(opens == !bad && creates == !bad && starts == !bad);
+        assert(closes == !bad && unmaps == !bad && atomic_load(&stops) == !bad);
+        if (!bad) assert(runs == (cancelled ? 1 : 3) && fcntl(disk, F_GETFD) == -1 && errno == EBADF);
+        return 0;
     }
     if (!strncmp(mode, "hvc-", 4)) {
         assert(!pipe(feed));

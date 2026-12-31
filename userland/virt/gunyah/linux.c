@@ -21,7 +21,8 @@ enum { unit = SM8750_GUNYAH_CHUNK, dt = 128 << 20, initrd = 256 << 20, ram = 512
 static uint8_t parcel[2 * unit];
 static uint32_t client;
 static sigset_t signals;
-static int hvc;
+static int hvc, disk = -1;
+static uint64_t sectors;
 static int termination_signal;
 static int stopped, wakeup[2] = {-1, -1};
 
@@ -53,9 +54,10 @@ static int prepare(uint8_t *mem, off_t n)
     _Static_assert(GUEST_RAM == 0x80000000 && GUEST_RAM + dt == 0x88000000, "entry addresses");
     const uint32_t entry[] = {0xd2b10000, 0xaa1f03e1, 0xaa1f03e2, 0xaa1f03e3, 0xd2b00004, 0xd61f0080};
     memcpy(parcel, entry, sizeof entry);
-    const struct named_boot boot = {0x40200000, GUEST_RAM + initrd, GUEST_RAM + initrd + n};
-    return build_tree(&boot, parcel + unit, unit, sizeof parcel, 0, SM8750_GUNYAH_RAM_LABEL, 1, hvc, NULL) &&
-           build_tree(&boot, mem + dt, unit, ram, 0, 0, 1, hvc,
+    const struct named_boot boot = {0x40200000, GUEST_RAM + initrd, GUEST_RAM + initrd + n, disk >= 0 && !hvc};
+    const unsigned slots = disk >= 0 ? 2 : hvc;
+    return build_tree(&boot, parcel + unit, unit, sizeof parcel, 0, SM8750_GUNYAH_RAM_LABEL, 1, slots, NULL) &&
+           build_tree(&boot, mem + dt, unit, ram, 0, 0, 1, slots,
                       hvc ? "earlycon=uart8250,mmio32,0x09000000 console=hvc0 rdinit=/init" :
                       "earlycon=uart8250,mmio32,0x09000000 keep_bootcon rdinit=/init");
 }
@@ -78,6 +80,7 @@ static int transmit(const uint8_t *data, size_t bytes)
 }
 
 #include "console.h"
+#include "blk.h"
 
 static int run(void)
 {
@@ -85,6 +88,10 @@ static int run(void)
     while (!check("Run", gh_run(client, 0, &e))) {
         if (e.event == kSm8750GunyahEventNone) continue;
         if (e.event == kSm8750GunyahEventExit) return e.value == kSm8750GunyahExitOff || !report("RM exit", e.value);
+        if (disk >= 0 && e.address >= BLOCK_BASE && e.address < BLOCK_BASE + 4096) {
+            if (!access_block(&e)) break;
+            continue;
+        }
         if (hvc && e.address >= GUEST_VIRTIO && e.address < GUEST_VIRTIO + 4096) {
             if (!access_console(&e)) break;
             continue;
@@ -115,7 +122,7 @@ static void *wait_stop(void *unused)
 static int serve(uint8_t *mem, pthread_t waiter, int flags)
 {
     struct region shared = {mem, GUEST_RAM, ram};
-    console.shared = &shared;
+    console.shared = block.shared = &shared;
     pthread_t reader;
     int started = 0, ok = 0;
     int connected = hvc && !SYS(pipe(kick));
@@ -189,19 +196,41 @@ static int boot(int image, int archive)
     return !ok;
 }
 
+static int launch_image(int image, const char *path)
+{
+    int archive = open(path, O_RDONLY | O_NONBLOCK);
+    int rc = archive < 0 ? report("open initramfs", errno) : boot(image, archive);
+    if (archive >= 0) close(archive);
+    return rc;
+}
+
 int main(int argc, char **argv)
 {
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) return report("signal SIGPIPE", errno);
-    hvc = argc == 4 && !strcmp(argv[3], "--console");
-    if (argc != 3 && !hvc) {
-        report("Usage: gh-linux Image initramfs [--console]", EINVAL);
+    const char *path = NULL;
+    int i = 3;
+    for (; i < argc; ++i) {
+        if (!hvc && !strcmp(argv[i], "--console")) hvc = 1;
+        else if (!path && !strcmp(argv[i], "--disk") && i + 1 < argc) path = argv[++i];
+        else break;
+    }
+    if (i != argc) {
+        report("Usage: gh-linux Image initramfs [--console] [--disk read-only.img]", EINVAL);
         return 2;
     }
+    if (path) {
+        disk = open(path, O_RDONLY | O_NONBLOCK);
+        if (disk < 0) return report("open disk", errno);
+        off_t size = regular_size(disk);
+        if (size <= 0 || size > (1LL << 40) || size % SECTOR) {
+            close(disk);
+            return report("disk size", EINVAL);
+        }
+        sectors = size / SECTOR;
+    }
     int image = open(argv[1], O_RDONLY | O_NONBLOCK);
-    if (image < 0) return report("open Image", errno);
-    int archive = open(argv[2], O_RDONLY | O_NONBLOCK);
-    int rc = archive < 0 ? report("open initramfs", errno) : boot(image, archive);
-    if (archive >= 0) close(archive);
-    close(image);
+    int rc = image < 0 ? report("open Image", errno) : launch_image(image, argv[2]);
+    if (image >= 0) close(image);
+    if (disk >= 0) close(disk);
     return rc;
 }

@@ -2674,10 +2674,15 @@ for mode in off late-term late-int late-full reset absent denied collision cpus 
     timeout 10 ./named Image initrd "$mode" >console
     if [ "$mode" = off ]; then test "$(cat console)" = Q; fi
 done
+# Full padded trees from the pre-disk launcher at 7acfa519.
+echo "8ee4ea6caa2d321b720de9ad0ca82b27714ef0cfdefd0d96a3ecf39302e7fc84  linux.dtb" | sha256sum -c -
+echo "b25b91dd39295fd28a1b3d743faef5ecda5541db28432b9bbb49a58440cb5853  rm.dtb" | sha256sum -c -
 for mode in tx rx ring rx-error bounds direction empty width invalid pipe input-error spawn cancel; do
     timeout -k 1 3 ./named Image initrd "hvc-$mode" >console
     if [ "$mode" = tx ]; then test "$(cat console)" = TX; fi
 done
+echo "0ef4516bc11c6e97467fd4753332596079e35553e4c15c8cf46b1a3664810df3  linux.dtb" | sha256sum -c -
+echo "c05072da11004f8fccb8c5499d38f5e1e84578b6f640c3b85c467397b86f0a5c  rm.dtb" | sha256sum -c -
 node=/virtio_mmio@a000000
 bell=/gunyah-vm-config/vdevices/bell-10
 test "$(fdtget -tx linux.dtb "$node" reg)" = "0 a000000 0 1000"
@@ -2707,6 +2712,28 @@ timeout 10 ./named Image . bad
 timeout 10 ./named . initrd bad
 touch empty
 timeout 10 ./named Image empty bad
+truncate -s 1099511628288 oversized
+for path in missing writerless empty initrd . oversized; do
+    timeout -k 1 2 ./named Image initrd blk-bad "$path"
+done
+python3 -c 'open("disk.img","wb").write(bytes(512)+bytes(range(256))*2)'
+cp disk.img short.img
+timeout 3 ./named Image initrd blk-short short.img
+for mode in read eintr partial eio id out range wrap cross unaligned bounds gpa loop status direction header large term int; do
+    timeout 3 ./named Image initrd "blk-$mode" disk.img
+done
+if fdtget -l linux.dtb "$node" || fdtget -l rm.dtb "$bell"; then exit 1; fi
+disk=/virtio_mmio@a001000
+irq=/gunyah-vm-config/vdevices/bell-11
+test "$(fdtget -tx linux.dtb "$disk" reg)" = "0 a001000 0 1000"
+test "$(fdtget -tu linux.dtb "$disk" interrupts)" = "0 17 1"
+test "$(fdtget -tu rm.dtb "$irq" interrupts)" = "0 17 1"
+test "$(fdtget -tu rm.dtb "$irq" label)" = 11
+timeout 3 ./named Image initrd blk-both disk.img </dev/null
+test "$(fdtget -tu linux.dtb "$node" interrupts)" = "0 16 1"
+test "$(fdtget -tu linux.dtb "$disk" interrupts)" = "0 17 1"
+test "$(fdtget -tu rm.dtb "$bell" label)" = 10
+test "$(fdtget -tu rm.dtb "$irq" label)" = 11
 timeout -k 1 2 ./named Image initrd pipe-term
 timeout -k 1 2 ./named Image initrd pipe-int
 timeout 10 ./named Image missing bad
