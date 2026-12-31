@@ -131,6 +131,7 @@ class CoverFixture {
 
   std::vector<KeyReport> keys;
   std::vector<ConsumerReport> consumer;
+  bool mouseEnabled = true;
   std::vector<PointerReport> pointer;
   std::vector<CoverMtOut> mt;
   std::vector<Gesture> gestures;
@@ -252,7 +253,13 @@ class CoverFixture {
       break;
     }
     case kIdTouchpad:
-      if (gate_.pass()) touch(r.bytes, ms);
+      if (!gate_.pass()) return;
+      gate_.observeTouch();
+      touch(r.bytes, ms);
+      break;
+    case kIdMouse:
+      if (gate_.pass() && gate_.mouseFallback(mouseEnabled))
+        Pointer::mouse(r.bytes, pointer.emplace_back().data());
       break;
     }
   }

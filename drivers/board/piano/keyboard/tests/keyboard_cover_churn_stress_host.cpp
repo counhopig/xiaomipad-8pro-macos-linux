@@ -415,8 +415,45 @@ static void testAndroidAttachSequence()
   CHECK(std::equal(normalCommands.begin(), normalCommands.end(), recovery.commands.begin() + start + 1));
 }
 
+static void testMouseFallback(bool initialAttach)
+{
+  CoverFixture cover({}, false, true);
+  const auto attach = coverState(0x23), detach = coverState(0x22);
+  const std::array<uint8_t, kMouseBytes> mouse{kIdMouse, kPress, 5};
+  const PointerReport expected{kPress, 5};
+
+  // Input can precede the first attach notification.
+  if (initialAttach) send(cover, 1, {attach});
+  send(cover, 2, {kLift, mouse});
+  CHECK(cover.pointer.empty());
+  if (initialAttach) {
+    send(cover, 3, {attach, mouse});
+    CHECK(cover.pointer.empty());
+    cover.display(0, 4);
+    CHECK(!cover.power().running());
+    cover.display(1, 5);
+    CHECK(cover.power().running());
+    const auto woke = inputCounts(cover);
+    send(cover, 6, {mouse});
+    CHECK(inputCounts(cover) == woke);
+  }
+
+  send(cover, 7, {detach});
+  const auto detached = inputCounts(cover);
+  send(cover, 8, {mouse, kLift});
+  CHECK(inputCounts(cover) == detached);
+  cover.mouseEnabled = false;
+  send(cover, 9, {attach, mouse});
+  CHECK(inputCounts(cover) == detached);
+  cover.mouseEnabled = true;
+  send(cover, 10, {mouse});
+  CHECK(cover.pointer.size() == detached.pointer + 1 && cover.pointer.back() == expected);
+}
+
 int main()
 {
+  testMouseFallback(true);
+  testMouseFallback(false);
   testRolloverChurn(false);
   testRolloverChurn(true);
   testFiveContactGestures();

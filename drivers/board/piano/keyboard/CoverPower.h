@@ -30,6 +30,7 @@ class InputGate {
   {
     const bool detaching = !attached && !detached_;
     detached_ = !attached;
+    if (!attached) touchSeen_ = false;  // A replacement cover may only send 0x02.
     return detaching;
   }
   // The accepted hall level (1 open, 0 closed, -1 not read). True when the gate has just closed (release everything once).
@@ -50,6 +51,14 @@ class InputGate {
     ++droppedNow_;
     return false;
   }
+  // Called only for accepted touch reports. Log detection once per cover.
+  bool observeTouch()
+  {
+    const bool first = !touchSeen_;
+    touchSeen_ = true;
+    return first;
+  }
+  bool mouseFallback(bool enabled) const { return enabled && !touchSeen_; }
   bool enabled() const { return enabled_; }
   bool closed() const { return closed_; }
   uint32_t dropped() const { return dropped_; }       // the whole boot
@@ -57,7 +66,7 @@ class InputGate {
   uint32_t changes() const { return changes_; }
 
  private:
-  bool enabled_ = false, closed_ = false, detached_ = false;
+  bool enabled_ = false, closed_ = false, detached_ = false, touchSeen_ = false;
   uint32_t dropped_ = 0, droppedNow_ = 0, changes_ = 0;
 };
 

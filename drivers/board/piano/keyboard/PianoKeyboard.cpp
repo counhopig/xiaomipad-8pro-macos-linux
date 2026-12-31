@@ -701,7 +701,7 @@ class PianoKeyboard : public IOService {
   uint8_t fFrame[kFrameBytes];
   uint8_t fWire[kDataWire];
   // serving state (the thread's own)
-  bool fAttached = false, fTouchSeen = false, fEdgeSeen = false, fReadAgain = false, fCaps = false, fStatusLevel = false;
+  bool fAttached = false, fEdgeSeen = false, fReadAgain = false, fCaps = false, fStatusLevel = false;
   uint8_t fAttachByte = 0;
   bool fAndroidAttachTrace = false;
   uint64_t fStartMs = 0, fLastReadMs = 0, fKeepaliveMs = 0;
@@ -1780,8 +1780,7 @@ void PianoKeyboard::dispatch(const Report &r)
   case kIdTouchpad: {
     ++fTouch;
     if (!fGate.pass()) return;
-    if (!fTouchSeen) note("touchpad detected (first report 0x19): a cover with a touchpad");
-    fTouchSeen = true;
+    if (fGate.observeTouch()) note("touchpad detected (first report 0x19): a cover with a touchpad");
     if (show && (fTouch <= 120 || fTouch % 25 == 0)) note("touch %u: %s", fTouch, hex(r.bytes, r.length, line, sizeof line));
     uint8_t out[2][kPointerBytes];
     CoverMtOut &mo = fMtOut;
@@ -1828,7 +1827,7 @@ void PianoKeyboard::dispatch(const Report &r)
     ++fMouse;
     if (!fGate.pass()) return;
     if (show && (fMouse <= 40 || fMouse % 50 == 0)) note("mouse %u: %s", fMouse, hex(r.bytes, r.length, line, sizeof line));
-    if (!gArgs.mouse || fTouchSeen) return;
+    if (!fGate.mouseFallback(gArgs.mouse)) return;
     uint8_t out[kPointerBytes];
     Pointer::mouse(r.bytes, out);
     send(Kind::touchpad, out, kPointerBytes);
