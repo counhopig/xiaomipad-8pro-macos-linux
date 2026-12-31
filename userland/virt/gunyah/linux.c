@@ -88,10 +88,14 @@ static int transmit(const uint8_t *data, size_t bytes);
 #include "blk.h"
 #include "net.h"
 
-static struct gh_blk *slot_disk(void)
+static const struct block_route *block_routes(void)
 {
-    static struct gh_blk disk;
-    return &disk;
+    static struct gh_blk primary;
+    static const struct block_route routes[] = {
+        {1, "piano-gh-linux", &primary},
+        {0}
+    };
+    return routes;
 }
 
 static int prepare_trees(uint8_t *out, off_t n, struct named_boot boot)
@@ -103,7 +107,9 @@ static int prepare_trees(uint8_t *out, off_t n, struct named_boot boot)
     boot.image = 0x40200000;
     boot.initrd = GUEST_RAM + initrd;
     boot.end = boot.initrd + (uint64_t)n;
-    boot.slots = hvc | (slot_disk()->config.sectors != 0) << 1 | (net_fd >= 0) << 2;
+    boot.slots = hvc | (net_fd >= 0) << 2;
+    for (const struct block_route *r = block_routes(); r->disk; ++r)
+        if (r->disk->config.sectors) boot.slots |= 1u << r->slot;
     const unsigned slots = 3;
     return build_tree(&boot, parcel + unit, unit, sizeof parcel, 0, SM8750_GUNYAH_RAM_LABEL, requested, slots, NULL) &&
            build_tree(&boot, out, unit, ram_bytes, 0, 0, requested, slots,
@@ -155,8 +161,9 @@ static int run(unsigned index)
             if (!access_net(&e)) break;
             continue;
         }
-        if (slot_disk()->config.sectors && e.address >= BLOCK_BASE && e.address < BLOCK_BASE + 4096) {
-            if (!access_block(slot_disk(), &e)) break;
+        struct gh_blk *blk = find_block(block_routes(), e.address);
+        if (blk) {
+            if (!access_block(blk, &e)) break;
             continue;
         }
         if (hvc && e.address >= GUEST_VIRTIO && e.address < GUEST_VIRTIO + 4096) {
@@ -229,7 +236,9 @@ static void *wait_stop(void *unused)
 static int serve(uint8_t *mem, int flags)
 {
     struct region shared = {mem, GUEST_RAM, ram_bytes};
-    console.shared = slot_disk()->dev.shared = net.shared = &shared;
+    console.shared = net.shared = &shared;
+    for (const struct block_route *r = block_routes(); r->disk; ++r)
+        r->disk->dev.shared = &shared;
     pthread_t reader, receiver, watcher;
     int watching = 0;
     int listening = 0;
@@ -452,12 +461,13 @@ static int launch_guest(int argc, char **argv)
             return report(writable ? "expected regular --disk-rw file, 512-byte aligned, 512 B to 1 TiB" :
                                      "disk size", EINVAL);
         }
-        attach_block(slot_disk(), fd, size / SECTOR, writable);
+        attach_block(block_routes(), fd, size / SECTOR, writable);
     }
     int image = open(argv[1], O_RDONLY | O_NONBLOCK);
     int rc = image < 0 ? report("open Image", errno) : launch_image(image, argv[2]);
     if (image >= 0) close(image);
-    if (slot_disk()->config.sectors && close_block(slot_disk())) rc = 1;
+    for (const struct block_route *r = block_routes(); r->disk; ++r)
+        if (r->disk->config.sectors && close_block(r->disk)) rc = 1;
     return rc;
 }
 

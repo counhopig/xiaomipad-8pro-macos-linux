@@ -129,6 +129,11 @@ static int request_syncs(void)
     return write_through() || IS("blk-rw-flush") || IS("blk-rw-flush-error");
 }
 
+static struct gh_blk *slot_disk(void)
+{
+    return block_routes()->disk;
+}
+
 static int disk_sync(int fd)
 {
     assert(fd == slot_disk()->fd && slot_disk()->writable);
@@ -441,6 +446,7 @@ static int console_event(struct Sm8750GunyahEvent *e)
     }
 }
 
+#define BLOCK_BASE (GUEST_VIRTIO + 0x1000)
 static void disk_write(unsigned offset, uint32_t value)
 {
     struct Sm8750GunyahEvent e = {kSm8750GunyahEventWrite, BLOCK_BASE + offset, 4, value};
@@ -457,6 +463,85 @@ enum { max_segment = 4 << 20, payload = 8192, avail = 4096, used = 5120, header 
 struct block_desc { uint64_t at; uint32_t len; uint16_t flags, next; };
 static _Alignas(16) uint8_t mem[payload + max_segment + 512];
 
+static unsigned expected_label;
+
+static uint32_t dual_mmio(const struct block_route *routes, unsigned i, unsigned offset, int event, uint32_t value)
+{
+    uint64_t address = GUEST_VIRTIO + (i ? 0x3000 : 0x1000) + offset;
+    struct Sm8750GunyahEvent e = {event, address, 4, value};
+    struct gh_blk *disk = find_block(routes, address);
+    assert(disk && access_block(disk, &e));
+    return e.value;
+}
+
+static void check_block_routes(void)
+{
+    static struct gh_blk peer;
+    const struct block_route routes[] = {*block_routes(), {3, "piano-gh-seed", &peer}, {0}};
+    const char ids[][20] = {"piano-gh-linux", "piano-gh-seed"};
+    struct region shared = {mem, 0, sizeof mem};
+    memset(mem, 0, 8192);
+    client = 44;
+    assert(!find_block(routes, GUEST_VIRTIO + 0x3000));
+#define READ_REG(i, at) dual_mmio(routes, i, at, kSm8750GunyahEventRead, 0)
+#define WRITE_REG(i, at, v) assert(!dual_mmio(routes, i, at, kSm8750GunyahEventWrite, v))
+    for (unsigned i = 0; i < 2; ++i) {
+        FILE *file = tmpfile();
+        assert(file);
+        uint8_t sector[512];
+        memset(sector, i ? 0x36 : 0xa7, sizeof sector);
+        int fd = dup(fileno(file));
+        assert(fd >= 0 && !fclose(file));
+        assert(!ftruncate(fd, 512 * (2 + i)) && pwrite(fd, sector, 512, 0) == 512);
+        attach_block(&routes[i], fd, 2 + i, !i);
+        routes[i].disk->dev.shared = &shared;
+        unsigned base = i * 4096;
+        assert(READ_REG(i, 0x100) == 2 + i && READ_REG(i, 0x10) == (i ? 38 : 518));
+        assert(READ_REG(i, 0x108) == max_segment && READ_REG(i, 0x10c) == 254);
+        WRITE_REG(i, 0x20, i ? 38 : 518);
+        WRITE_REG(i, 0x24, 1);
+        WRITE_REG(i, 0x20, 3);
+        WRITE_REG(i, 0x38, 4);
+        WRITE_REG(i, 0x80, base);
+        WRITE_REG(i, 0x90, base + 64);
+        WRITE_REG(i, 0xa0, base + 128);
+        WRITE_REG(i, 0x44, 1);
+        WRITE_REG(i, 0x70, 15);
+    }
+    assert(!find_block(routes, NET_BASE) && !find_block(routes, GUEST_VIRTIO + 0x4000));
+    assert(!find_block(routes, BLOCK_BASE + (1ull << 32)));
+    for (unsigned id = 0; id < 2; ++id) {
+        for (unsigned i = 0; i < 2; ++i) {
+            unsigned base = i * 4096, len = id ? 20 : 512;
+            uint8_t *p = mem + base;
+            struct block_desc chain[] = {
+                {base + 256, 16, 1, 1}, {base + 512, len, 3, 2}, {base + 300, 1, 2, 0}
+            };
+            memcpy(p, chain, sizeof chain);
+            p[256] = id ? 8 : 0;
+            p[300] = 0xff;
+            p[66] = id + 1;
+            expected_label = i ? 13 : 11;
+            WRITE_REG(i, VIRTIO_NOTIFY, 0);
+            assert(!expected_label && !p[300] && load(p + 130, 2) == id + 1);
+            assert(load(p + 136 + id * 8, 4) == len + 1);
+            if (id) assert(!memcmp(p + 512, ids[i], 20));
+            else for (unsigned j = 0; j < len; ++j) assert(p[512 + j] == (i ? 0x36 : 0xa7));
+            assert(READ_REG(i, VIRTIO_INTERRUPT_STATUS) == 1);
+            if (!id) WRITE_REG(i, VIRTIO_INTERRUPT_ACK, 1);
+        }
+        assert(slot_disk()->data[0] == 0xa7 && peer.data[0] == 0x36);
+    }
+    WRITE_REG(0, 0x70, 0);
+    assert(!READ_REG(0, 0x44) && !READ_REG(0, VIRTIO_INTERRUPT_STATUS));
+    assert(READ_REG(1, 0x44) && READ_REG(1, 0x70) == 15 && READ_REG(1, VIRTIO_INTERRUPT_STATUS) == 1);
+    assert(peer.dev.accepted == (VIRTIO_REQUIRED | 38) && peer.dev.queue[0].taken == 2);
+    assert(!close_block(slot_disk()) && !find_block(routes, BLOCK_BASE));
+    assert(READ_REG(1, 0x100) == 3 && !close_block(&peer));
+#undef READ_REG
+#undef WRITE_REG
+}
+
 static FILE *large_queue(void)
 {
     struct gh_blk *disk = slot_disk();
@@ -466,7 +551,7 @@ static FILE *large_queue(void)
     disk_write(0x70, 0);
     memset(mem, 0, sizeof mem);
     large_calls = fail_write = 0;
-    attach_block(disk, fileno(file), 2 + max_segment / 512, true);
+    attach_block(block_routes(), fileno(file), 2 + max_segment / 512, true);
     assert(!ftruncate(disk->fd, disk->config.sectors * 512));
     disk->dev.shared = &shared;
     disk->dev.interrupt = block_bell;
@@ -631,7 +716,8 @@ static void check_block_instance(void)
     static struct gh_blk ro;
     int fd = dup(disk->fd);
     assert(fd >= 0);
-    attach_block(&ro, fd, 1, false);
+    const struct block_route route = {3, "piano-gh-seed", &ro};
+    attach_block(&route, fd, 1, false);
     assert(virtio_read(&ro.dev, 0x100, 4) == 1 && virtio_read(&ro.dev, 0x10, 4) == 38);
     assert(virtio_read(&ro.dev, 0x108, 4) == max_segment && virtio_read(&ro.dev, 0x10c, 4) == 254);
     uint8_t header[16] = {0}, data[512], status = 0xff;
@@ -1111,6 +1197,11 @@ int IOConnectTrap2(uint32_t connection, uint32_t index, uintptr_t first, uintptr
 {
     assert(connection == 44);
     if (index == kSm8750GunyahTrapRing) {
+        if (expected_label) {
+            assert(first == expected_label && !second);
+            expected_label = 0;
+            return 0;
+        }
         if (net_fd >= 0 && first == 12) {
             assert(!second);
             return ++net_bells == 2 && IS("net-ring");
@@ -1482,6 +1573,7 @@ int main(int argc, char **argv)
         if (files && opened[0] >= 0) assert(fcntl(opened[0], F_GETFD) == -1 && errno == EBADF);
         if (IS("blk-rw-out")) {
             mode = "large-requests";
+            check_block_routes();
             chunk_error(false, false);
             chunk_error(false, true);
             chunk_error(true, true);

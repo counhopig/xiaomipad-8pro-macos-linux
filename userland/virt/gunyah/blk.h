@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Synchronous disk in slot 1.
-#define BLOCK_BASE (GUEST_VIRTIO + 0x1000)
+// The MMIO page and doorbell share the same GuestTree slot.
+struct block_route {
+    unsigned slot;
+    uint8_t id[20];
+    struct gh_blk *disk;
+};
 enum { SECTOR = 512, BLK_RO = 1 << 5, BLK_FLUSH = 1 << 9 };
 enum { BLK_LIMITS = (1 << 1) | (1 << 2) }; // SIZE_MAX and SEG_MAX
 
 struct gh_blk {
     struct device dev;   // First member so notify can recover the owning disk.
+    const struct block_route *route;
     int fd;
     bool writable;
     struct {
@@ -31,8 +36,8 @@ static bool sync_disk(const struct gh_blk *blk)
 
 static void block_interrupt(struct device *d)
 {
-    (void)d;
-    if (check("Ring", gh_ring(client, GUEST_BELL + 1))) failed = 1;
+    const struct gh_blk *blk = (struct gh_blk *)d;
+    if (check("Ring", gh_ring(client, GUEST_BELL + blk->route->slot))) failed = 1;
 }
 
 static bool transfer_disk(struct gh_blk *blk, bool out, size_t bytes, off_t offset)
@@ -77,7 +82,6 @@ static bool transfer_chain(struct gh_blk *blk, bool out, const struct buffer *b,
 static uint32_t block_request(struct gh_blk *blk, const struct buffer *b, unsigned n)
 {
     enum { IN = 0, OUT = 1, FLUSH = 4, GET_ID = 8, OK = 0, IOERR = 1, UNSUPP = 2 };
-    static const uint8_t id[20] = "piano-gh-linux";
     if (!n) return 0; // virtio_take never dispatches an empty chain
     const uint32_t type = b[0].bytes >= 4 && !b[0].write ? (uint32_t)load(b[0].at, 4) : UINT32_MAX;
     const struct buffer status = b[n - 1];
@@ -120,8 +124,8 @@ static uint32_t block_request(struct gh_blk *blk, const struct buffer *b, unsign
     } else if (type == FLUSH && blk->writable) {
         result = !bytes && !sector && sync_disk(blk) ? OK : IOERR;
     } else if (type == GET_ID) {
-        written += virtio_fill(b + 1, n - 2, id, sizeof id);
-        result = bytes >= sizeof id ? OK : IOERR;
+        written += virtio_fill(b + 1, n - 2, blk->route->id, sizeof blk->route->id);
+        result = bytes >= sizeof blk->route->id ? OK : IOERR;
     }
     *status.at = result;
     return written;
@@ -141,8 +145,10 @@ static void block_notify(struct device *d, unsigned index)
     }
 }
 
-static void attach_block(struct gh_blk *blk, int fd, uint64_t sectors, bool writable)
+static void attach_block(const struct block_route *route, int fd, uint64_t sectors, bool writable)
 {
+    struct gh_blk *blk = route->disk;
+    blk->route = route;
     blk->fd = fd;
     blk->config.sectors = sectors;
     // Allow the Linux 7.4 default request cap in one segment. A full chain still fits used.len.
@@ -163,15 +169,24 @@ static int close_block(struct gh_blk *blk)
     if (blk->writable && !sync_disk(blk)) rc = report("fsync disk", errno);
     if (close(blk->fd) && blk->writable) rc = report("close disk", errno);
     blk->dev = (struct device){0};
+    blk->route = NULL;
     blk->fd = -1;
     blk->config.sectors = 0;
     blk->writable = false;
     return rc;
 }
 
+static struct gh_blk *find_block(const struct block_route *routes, uint64_t address)
+{
+    for (const struct block_route *r = routes; r->disk; ++r)
+        if ((address - GUEST_VIRTIO) / 4096 == r->slot && r->disk->config.sectors)
+            return r->disk;
+    return NULL;
+}
+
 static int access_block(struct gh_blk *blk, struct Sm8750GunyahEvent *e)
 {
-    uint32_t at = (uint32_t)(e->address - BLOCK_BASE);
+    uint32_t at = e->address & 4095;
     if (e->width != 4 || (at & 3)) return 0;
     pthread_mutex_lock(&lock);
     if (e->event == kSm8750GunyahEventRead) {
