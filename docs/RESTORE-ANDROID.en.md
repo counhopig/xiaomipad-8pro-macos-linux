@@ -7,22 +7,22 @@
 
 ## Try the installer first
 
-With a verified stock backup from this tablet matching the installed HyperOS build, successful active slot A and completed Virtual A/B merge, use [tablet restore or the read-only host preview](INSTALL.en.md#restore-android). Review the partition changes and boot images before separately authorizing any erase. Stop on a slot change, pending OTA, backup mismatch or unknown layout. Never force A or edit a backup to pass validation.
+Complete [preparation](INSTALL.en.md#preparation) first. Require this tablet’s verified off-device stock backup, an exact incremental build match, fully merged OTA and healthy A. Stop on uncertainty. Never force A or relock. Prefer tablet restore or host read-only preview and separately authorize erasure after reviewing GPT and images. Reconfirm target, serial and slot at every mode change. Both routes require the final boot checks below.
 
 ## Manual recovery for a known custom layout
 
-Only the owner should proceed, for example if the installer backup directory is unavailable but independent stock records and images are intact. Resolve any installer refusal first. Verify the exact piano region and build, stock `init_boot_a` and `vendor_boot_a`, and the original images for each slot before changing anything. If any evidence is missing, seek Xiaomi service.
+Only the owner should proceed, for example if the installer backup directory is unavailable but independent stock records and images are intact. Resolve any installer refusal first. Verify the exact piano region and build, stock `init_boot_a` and `vendor_boot_a`, and the original images for each slot before changing anything. If any evidence is missing, seek Xiaomi service. Before changing GPT, stop unless a complete recovery and wipe procedure has been validated for this device.
 
 ### Identify and back up LUN0
 
-Use a trusted RAM Linux or recovery shell on the **tablet** as root, with affected filesystems unmounted and swap off. Never run these commands on the host. Confirm the internal UFS LUN0 by disk GUID, capacity, 4096-byte logical sectors and protected prefix against the original records and [board manifest](../boards/piano/board.toml). It must be `/dev/sda`. Never edit the boot LUN GPT (`/dev/sde`).
+Use a trusted RAM Linux or recovery shell on the **tablet** as root, with affected filesystems unmounted and swap off. Never run these commands on the host. Confirm the internal UFS LUN0 by disk GUID, capacity, 4096-byte logical sectors and protected prefix against the original records and [board manifest](../boards/piano/board.toml). It must be `/dev/sda`. Never edit the boot LUN GPT (`/dev/sde`). Substitute the live partition number for `USERDATA_NUMBER` before uncommenting and use an unused backup path.
 
 ```sh
 lsblk -o NAME,SIZE,LOG-SEC,PARTLABEL,MOUNTPOINTS
 sgdisk -p /dev/sda
 sgdisk -v /dev/sda
 sgdisk --backup=/tmp/piano-before.bin /dev/sda
-sgdisk -i <live-userdata-number> /dev/sda
+# sgdisk -i USERDATA_NUMBER /dev/sda
 ```
 
 Use a fresh backup filename. Copy the binary and listings off-device and verify the copies. Stop on any warning or mismatch. Inspect each tail entry with `-i`. **Never copy partition numbers from another table.** Confirm the original `userdata` number, first LBA, exact name, full type GUID (Partition GUID code), separate unique GUID and hexadecimal attributes. Use the live last usable LBA as the end.
@@ -46,21 +46,8 @@ Use the same live `userdata` number for every U. Check the [sgdisk preview](http
 
 ### Restore stock boot and wipe
 
-Return to unlocked bootloader Fastboot. On the host check the serial, product, slot and bootloader mode first.
+Return to unlocked bootloader Fastboot. Reidentify the tablet with `fastboot devices` and set `SERIAL` to its actual serial. Repeat all preparation queries. Require `piano`, unlocked, `is-userspace=no`, active bootable successful A and valid retries. Stop on any failure.
 
-```sh
-fastboot devices
-fastboot -s "$SERIAL" getvar product
-fastboot -s "$SERIAL" getvar current-slot
-fastboot -s "$SERIAL" getvar is-userspace
-```
+Only with an owner-approved, device-validated procedure and separate erase consent restore the matching stock `boot_a` and wipe data using that procedure. Verify stock `init_boot_a` and `vendor_boot_a` and leave B on its own stock build. Never copy A to B. Otherwise seek Xiaomi service. External Fastboot `-w` may differ in scope from the project’s explicit `userdata` and `metadata` erases.
 
-Require the intended `piano`, slot `a` and `is-userspace: no`. This project replaces only `boot_a`. Verify `boot_b` is still stock for its own build and leave it untouched. If B also needs restoration, stop for vendor recovery. Never duplicate A onto B. Set `BOOT_A` to the verified stock HyperOS boot image for A. Run each command separately and stop at the first error.
-
-```sh
-fastboot -s "$SERIAL" flash boot_a "$BOOT_A"
-fastboot -s "$SERIAL" -w
-fastboot -s "$SERIAL" reboot
-```
-
-The wipe destroys Android user data. Complete HyperOS setup and check storage capacity. Keep the independent backups.
+Flashing clears success. Complete stock setup, verify the ADB target and require `ro.boot.slot_suffix=_a`, `sys.boot_completed=1` and `ro.build.version.incremental` matching the backup. Check capacity, then return to bootloader Fastboot to recheck target, A bootability, `slot-successful:a=yes` and retries before repeated boots.

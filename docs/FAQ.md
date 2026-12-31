@@ -14,7 +14,7 @@
 
 这里介绍的实验性 Route B 仅用于所有者在本机图形会话中执行的 `sudo`（例如在终端中），仍可回退到密码。驱动默认关闭（未指定 `piano-fp` 或设为 `piano-fp=0`）。如需试用，请编辑 `EFI/UniXNU/unixnu.toml` 中 `id = "macos"` 的启动项。在原有 `args` 引号内保留其他参数，确保只有一个 `piano-fp=1`。仅当没有该键时才添加 `args = "piano-fp=1"`。修改或移除该参数后需重启。
 
-仅修改启动参数无法启用认证。还需[单独配置所有者环境](../userland/fingerprint/README.md)，包括安装代理服务、准备私有资源、选择 `sudo` 选项安装 PAM、录入指纹并由所有者启用 `sudo-on`。打开 PianoStatus 时会检查驱动 ABI 和代理服务连通性，不会扫描指纹。“代理服务可连接”仅表示这两项检查通过，无法确认录入情况、PAM 策略或指纹匹配结果。
+Goodix 需[机主单独配置](../userland/fingerprint/README.md)代理、私有文件、PAM、录入和 `sudo-on`。PianoStatus 检查 ABI 和辅助程序安全性，再读取摘要中的录入数量和 sudo 状态，不代表现场匹配成功。已配置的个人设备以机主身份单独运行 `/private/var/piano/fingerprint/bin/piano-fp-cli doctor`，读取状态，禁用时也可能返回 0。
 
 请准备来自同一设备和固件的 16 个私有文件。如果已备好完整 TA（`firmware/gfpia.mdt`）和 `persist/data/fingerprint_version`，还需 14 个文件，包括 4 个 `init/payload-{1000,1001,1005,1014}.bin`、6 个 `init/payload-1113-{asp,palm}-{0,1,2}.bin` 和 4 个 `data/vendor_de/0/fpdata/{gf_calibration,gf_fdt_base,gf_module_info_0,gf_otp_info}.so`。运行 `perl userland/fingerprint/validate-assets.pl --report /path/to/assets` 可离线只读检查全部 16 个路径。
 
@@ -22,13 +22,15 @@
 
 ## 会清空数据吗，能装回 Android 吗
 
-主机 `tools/install install` 新装和重装只在 RAM 里预览，不重分区、不擦除、也不生成完整备份。平板 `installer.img` 在最终确认页长按 2 秒后能写盘，全新安装清空 Android 用户数据，重装清空 macOS 数据。恢复原厂同样擦除数据。先另存个人文件和可独立恢复的原厂 GPT、A 槽启动三件套，再按[准备](INSTALL.md#准备)及[平板安装](INSTALL.md#在平板上安装)核对设备和布局。实测仅在 BOE 样机启动 RAM 安装器、使用 THP 触控、同步 RTC、扫描 Wi-Fi 和采集固件，另更新 ESP 并启动无密钥 macOS。未在真机执行上述擦盘操作或在 FAT 重命名时断电。
+先执行只读 `python3 tools/install preflight` 和[准备](INSTALL.md#准备)。保存个人文件和本机同版本改分区前的机外原厂备份。`OK-BACKUP-VERIFIED` 只核对 `gpt.bin` 摘要及三镜像大小和摘要。另核对 `table.txt` 的 SHA-256 和来源。没有内置完整备份命令，不能依赖后续 ESP 副本。
+
+禁止手刷 `installer.img`、`UniXNU.efi` 或项目镜像到 `boot_a`、`boot_b`，禁止向 UFS 裸写 `disk.img` 或临时镜像，禁止重放稀疏操作。主机新装和重装仅预览。[平板安装](INSTALL.md#在平板上安装)从 RAM 启动，机主长按 2 秒只批准所选界面事务，EFI 确认可另写 ESP。新装清空 Android 数据，重装清空 macOS，恢复原厂清空各系统数据。
 
 恢复原厂布局前核对备份与当前 Android 版本。旧 GPT 与启动镜像无法恢复 OTA 改动的共享系统数据，详见[恢复 Android](INSTALL.md#恢复-android)。
 
 ## 需要自己编译吗
 
-有配套正式版时，机主可核验安装器镜像和清单，在平板联网组装。也可在 Linux 主机核验[六文件公开目录](BUILD.md#option-a-公开组件)后私下组装，或从源码构建。公开件不含 Apple 资产、专有固件或私钥。链接后的内核集合、`BOOT.BIN`、系统盘与完整安装包不得分发。
+有配套正式版时，机主可核验安装器镜像和清单，在平板联网组装。也可在 Linux 主机核验[六文件公开目录](BUILD.md#option-a-公开组件)后私下组装，或从源码构建。公开件不含 Apple 资产、专有固件或私钥。链接后的内核集合、`BOOT.BIN`、系统盘与完整安装包不得分发。 即使使用预构建组件，macOS bundle 也需 x86_64 Linux 和可读写 KVM。Mac Fastboot 支持不代表 Apple Silicon 可构建。
 
 - 仓库不提供 Apple 专有的恢复镜像、SDK、KDK 镜像或系统二进制文件。请按 Apple 许可自行获取。仓库包含开源 XNU 补丁和 12 份 IONetworkingFamily 头文件（APSL-1.1），来源与许可见 [NOTICE](../NOTICE)。
 - 私有内核集合将 GPL-2.0-only 的 Linux 驱动与 APSL-2.0 的 XNU、Apple 自有内核扩展链接在一起。该组合不可再分发。具体文件见 [NOTICE](../NOTICE)。
@@ -46,6 +48,8 @@
 
 可以。两端安装同一款开源工具 **Deskflow** 或 **Input Leap**（平板选 arm64 版），按提示授予辅助功能和输入监控权限。将 Mac 设为服务端，在屏幕布局中按平板的客户端名称添加屏幕，放在对应的一侧。平板设为客户端，连接 Mac 的 IP 地址。把指针移过这一侧的屏幕边缘，键盘和指针就会切换到平板。
 
+本机也可从 PianoStatus 开关 `PianoTouchKeyboard`。停靠、分体之外，桌面悬浮键盘可拖动底部手柄，记住相对位置并在旋转后保持可见。受保护会话不要依赖悬浮模式。
+
 - **局域网**：两端接入同一个可互访的 Wi-Fi 或有线网络，填写 Mac 的局域网地址。
 - **USB-C 直连**：用支持数据传输的线连接两端。桌面版已通过 `sm8750-usb-net=1` 启用 USB 以太网（NCM），可绕开 Wi-Fi 干扰，降低延迟。可在两端的 USB 网络接口上手动设置同一空闲子网的 IPv4 地址，例如 Mac 用 `192.168.77.1`、平板用 `192.168.77.2`，子网掩码均为 `255.255.255.0`。此时客户端填写 `192.168.77.1`。
 
@@ -53,9 +57,9 @@
 
 ## 怎么检查和安装更新
 
-Apple 系统更新不受支持。打开 PianoStatus 面板时通常每 86400 秒最多自动检查一次。若上次检查的时间戳晚于当前时间，可提前自动重试。也可手动检查。无论界面语言，均依次直接读取 main 的 `CHANGELOG.md` 和 `CHANGELOG.en.md`，拒绝重定向。先选最新合格版本更高的日志，再按是否覆盖已装版、条目数和语言偏好选择。单份可用时说明可能不完整。构建时从根目录 `VERSION` 读取 `2.2.0`，写入 `PianoStatus.app` 的 `CFBundleShortVersionString`。“关于”显示此版本，更新检查也用它与最新版本比较。有可用的更新启动项时，PianoStatus 可提示重启更新。发布页按钮只打开网页。双语日志最高合格版本为 `2.2.0` 时，`2.1.0`、`2.1.1` 和 `2.2.0-rc1` 均提示更新，`2.2.0` 显示已是最新版。
+不支持 Apple 系统更新。PianoStatus 从根目录 `VERSION` 取得构建版本，与 main 双语日志中最高合格版本比较。版本相同时依次考虑已装版覆盖、条目数和语言偏好。通常每天自动检查一次，也可手动检查。有更新启动项时可选择重启。
 
-平板安装器另查 GitHub 发布资产。更新安装环境后重启，再进「安装与更新」。同一 macOS 构建且扫描、APFS 检查点、机主数据与引导兼容时可本机更新。缺扫描、需试启或跨构建时用[主机升级](INSTALL.md#升级)。跨构建由主机校验独立空间后用 `blkstream` 在原卷旁写入 System/Preboot，保留 Data。不得降级。
+平板安装器另查 GitHub 发布资产。更新安装环境后重启，再进「安装与更新」。同一 macOS 构建且扫描、APFS 检查点、机主数据与引导兼容时可本机更新。缺扫描、需试启或跨构建时用[主机升级](INSTALL.md#升级)。跨构建由主机校验独立空间后用 `blkstream` 在原卷旁写入 System/Preboot，保留 Data。不得降级。 缺入口可用主机 `update-installer`。安装器 Wi-Fi 下载与[实验性 SSH OTA](WIFI-OTA-DESIGN.md)分开，后者 `write_provider=unsupported`、`trial=NULL`。
 
 ## 迁移助理传完数据后，每次开机都要求重新启动怎么办？
 
@@ -79,10 +83,9 @@ grep -E 'SMShoveStep|systemmigrationd' /var/log/install.log | tail -n 200
 
 - 若主机接管、触控不可用或停在只读提示，先检查 USB 和操作进度。写入期间或存在 `/run/installer-hold` 时不得强制重启。安全返回 Fastboot 后再按[准备](INSTALL.md#准备)检查。
 - **能扫描 Wi-Fi 却无法下载**　确认 DHCP、DNS 正常且 GitHub 无需门户跳转。原厂 RTC 可能停在 1970 年。安装器会[分两次校验 HTTPS 时间](ARCHITECTURE.md#ram-安装器)，第二次必须通过完整 TLS 检查。保留未确认标记并重试连接。实测样机已由 RTC 同步，未实测从 1970 年开始的 Wi-Fi 发布下载。
-- **不知道停在哪**：在 fastboot 下运行只读的 `python3 tools/install inspect --serial "$SERIAL" --bundle "$OUT/bundle-android-macos" --work "$WORK"`，它打印当前分区表，不写盘，见[平板开不了机](INSTALL.md#平板开不了机)。可用独立核验的 `--installer-image` 替代 `--bundle`。
+- 不确定停在哪一步时先做只读预检。`inspect` 会启动 RAM，见[平板开不了机](INSTALL.md#平板开不了机)。
 - **安装中断**：保存工作目录和日志，先看[恢复步骤](INSTALL.md#安装中途停下)。
-- `/init` 保留 `umask 077` 保护私有的 `/run` 和 `/lib/firmware`。每个 APFS `volume_job` 使用 `umask 022`，覆盖包显式写入 `root:root 0755` 父目录。Data 用 `tar --no-overwrite-dir` 解包，保留模板已有目录的权限和属主。失败时保留日志和进度，勿递归执行 `chmod`。
-- **进不了桌面或意外进入 Android**。先从 Fastboot 读取活动槽、启动成功位和剩余重试次数。UniXNU 的[启动守卫](ARCHITECTURE.md#启动守卫与回退)与 Android 槽位状态相互独立。先核对系统版本和备份，再判断如何恢复，切勿直接刷入旧版启动分区。
+- 禁止递归 `chmod`。意外进入 Android 时查槽位成功和重试数，与[启动保护](ARCHITECTURE.md)分开。保留 `EFI/DARWIN/BOOT.PREV.BIN` 和 `EFI/DARWIN/BOOT.PREV.ID`、完整固件（含 `previous/`、`update.new/`、`update.old/`）。轮换有条件，仅兼容且 64 位十六进制根哈希匹配才允许第 3、4 次尝试，否则两次未确认即暂停。禁止清零修复。
 - **需要恢复 Android**。先确认备份与当前系统匹配，按[恢复 Android](INSTALL.md#恢复-android)核对前提。
 
 仍无法定位时，可提交 Issue，附上脱敏后的相关输出。详见[怎么取日志](#怎么取日志)。
@@ -102,13 +105,15 @@ grep -E 'SMShoveStep|systemmigrationd' /var/log/install.log | tail -n 200
 
 设备限制见[硬件状态](../README.md#硬件支持状态)。HardwareDiag 未找到外设时，先确认连接和驱动。默认启用内置摄像头与闪光灯（`sm8750-camera=5`、`sm8750-torch=2`）。此前已实测闪光灯，本版未实测内置摄像头采集。蓝牙 H4 注册已确认，配对和音频串流未验证。暂不支持红外发射和 Hexagon NPU。手写笔遥测不会创建设备。Metal 4 与 ICB 的实机验证仍在进行。
 
-**实验性 USB-C DisplayPort** `sm8750-dp` 默认开启，供社区试用。未接显示器时已连续启动 3 次并验证 `pmset displaysleepnow` 后唤醒。外接显示器和整机睡眠唤醒（`pmset sleepnow`）仍待实测。若 USB-C 转接器或扩展坞影响启动，**先拔掉转接器或扩展坞**，恢复正常启动。随后从双启动 Ubuntu 或 RAM 安装器编辑 `macos_esp` 上的 `EFI/UniXNU/unixnu.toml`，或回退到 `v2.1.1`。在 `id = "macos"` 的 `[[entry]]` 中，若已有 `args`，**在原值的结束引号前追加 ` sm8750-dp=0`**。重复的 `args` 键可能导致加载器无法解析 TOML。仅在该键不存在时添加 `args = "sm8750-dp=0"`。无需重建 `BOOT.BIN` 即可停用 DP 的路径仅在加载器和驱动代码中核对过，尚未在实机上复测。
+**实验性 USB-C DisplayPort** 默认开启。影响启动时**先拔掉扩展坞或转接器**再正常启动。仅经授权并备份 `EFI/UniXNU/unixnu.toml` 原件后，在 `id = "macos"` 入口保留所有其他参数，将唯一的 `args` 值内的 DP 参数替换或补成恰好一个 `sm8750-dp=0`。仅缺键时新增 `args = "sm8750-dp=0"`。此方法待实测。保持 KC 与 Project 配套。
 
-`PianoBacklight` 将零亮度请求限制在 `piano` 最低可见亮度。TurnipMetal 已同步至 360 项一致性测试套件，memoryless 缓冲池保留空闲缓冲区 15 秒，内存紧张时清空。显示唤醒后重新学习失效的矩阵基线，避免残留按压帧造成误触（#34）。手写笔 PR1 仅提供笔报告和解算基础，默认 `piano-touch-stylus=0`。BOE 实机平面转置和 HID Pen 接入仍待 PR2a/PR2b。
+显示器睡眠唤醒不证明整机睡眠或外显可用。入睡至少 45 秒后处于稳定 DarkWake 时，新电源键、开盖或实体键盘输入仍可触发完全唤醒。充电监督期间阻止空闲睡眠。CPU 首次采样达到 94°C 即限制睿频。
+
+`PianoBacklight` 将零亮度请求限制在 `piano` 最低可见亮度。TurnipMetal 的 memoryless 缓冲池保留空闲缓冲区 15 秒，内存紧张时清空。显示唤醒后重新学习失效的矩阵基线，避免残留按压帧造成误触（#34）。手写笔扫描默认关闭（`piano-touch-stylus=0`）。在 BOE 面板上，启用扫描且手写笔服务运行时，驱动可发送鼠标事件。完整的原生 HID Pen 支持仍待实机验证。
 
 0.11.0 的 AirDrop 收发记录来自上游。已为 AirDrop 校验 `en0` 父节点、准备 AirLink TX 池，并默认设置 `PINPairingAirDrop = 0`。`piano` 端到端传输仍待实测。CSOT 和 Global 硬件需分别验证。
 
-TurnipMetal 1.0.0 使用 GPU ABI 2，7 是提交方法编号。[独立测试](../userland/bench/README.md)须另行构建。
+[TurnipMetal](METAL.md) 1.1.0 使用 GPU ABI 2。登记的 361 项普通测试和 4 项故意触发故障的测试不代表实机通过。随附 `piano-bench modes`，另见[独立测试](../userland/bench/README.md)。
 
 VideoToolbox 有 8K HEVC 实测和客户端低延迟码率控制路径，8 位编码每边至多 8192 像素，总块预算相当于 8192×4352，P010 测试上限 4096×2176。最多 16 路共享预算，不能推断 16 路全速或 8K60。支持 HEIC 瓦片解码，不支持瓦片编码。
 
@@ -116,7 +121,7 @@ VideoToolbox 有 8K HEVC 实测和客户端低延迟码率控制路径，8 位�
 
 当前移植不支持 Docker Desktop。[Row-hj 在 #44 中报告](https://github.com/counhopig/xiaomipad-8pro-macos-linux/issues/44)，在 2.0.0（`7dcc47c9e391`）和 macOS 27.3 上，Docker Desktop 4.103.0 查询 `kern.hv_support` 时遇到 `unknown oid`，后端在兼容性检查阶段退出。[原厂 Gunyah 运行在 EL2，XNU 运行在 EL1](ARCHITECTURE.md)。即使让查询返回 0，也无法提供硬件虚拟化加速。
 
-也可以在 [Gunyah Alpine 虚拟机](GUNYAH.md)内运行 Docker。构建镜像时加 `--docker`，由客体管理员操作。此路径尚未在平板上验证。
+另用临时 arm64 Linux 构建 [Gunyah Alpine 客体](GUNYAH.md)镜像，`--docker` 可在客体内提供 root 权限的 Docker。阶段 16 的只读共享已有独立实机证据，端到端 Docker 仍待验证。
 
 如果只需运行轻量容器，报告者用 Colima 0.10.3 和 QEMU 11.2.0 的 TCG 软件模拟跑通了 `hello-world`。启动可能需要几分钟，运行也很慢。已安装 Docker CLI 的用户可用以下配置新建虚拟机。
 
@@ -128,13 +133,9 @@ docker --context colima run --rm hello-world
 
 ## 智能旁路供电与充电上限怎么工作
 
-PianoStatus 登录时只读驱动状态，不自动写回。上限为 0（未设）或 55–100%，0 与 100 的显示等价。自定义值可能不选中任何预设。上限和手动旁路互相清除。只有驱动接受并回读确认后才保存。若有效的已存值不同、控件可写且无待处理请求，点「恢复已保存的设置 · 80%」（值随设置变化）再次请求。v2.1.0 已在 macOS 27.3 通过 5 组签名测试。机主在桌面确认菜单栏图标与数值紧邻，双语更新日志均返回 HTTP 200。取消或重启失败后重开面板，若「下次启动」仍有目标，点「取消」并确认已清除。
+PianoStatus 登录时只读。上限为 0（未设）或 55–100%，0 和 100 显示等价。可选 80%、85%、100% 或旁路。上限与手动旁路互相清除，回读确认后才保存。控件可写且无待处理请求时可手动恢复已保存的不同值。未知功率不能当零。
 
-概览和供电同步显示 80%、85%、100% 和旁路。驱动确认标准预设后隐藏重复说明。不可用、自定义未选中、等待、错误或超时时保留左对齐详情。
-
-菜单栏读数采用紧凑对称留白。「未限频 · 最高 1100 MHz」中的频率是 GPU 上限。面板隐藏仅有 `--` 的详情行和缺少接口的网络行，已有名称的接口即使流量为零也可显示。未知功率不等于零。
-
-公开无密钥版保留 5 V、符合条件的 9/12 V PD、QC、9 V PPS、上限与旁路。桌面默认 `piano-power-policy=1`，泵默认关闭。显式启用 `piano-power-cp=1` 且通过检查时，标准 PPS 2:1 电源预算最高 5000 mA。仅小米 MiPPS 5 A → 6 A 扩展需本地 `mipps_keys_local.h`、兼容电源及成功认证，上限 6000 mA。 OS4 无密钥实测中 `PianoChargePolicy` 正常监管，`PianoChargePump` 显示 `Present=1`、`Enabled=1`、`Faults=0`、`HwFaultLatched=0`，无 `MiPpsKeys` 属性。这些状态不能证明已获得 6 A 合约。
+公开版默认关闭充电泵，保留 5 V、符合条件的 9/12 V PD、QC、9 V PPS、上限和旁路。早期私有版测量不能证明新版性能。初始 5 V 有限 MiPPS 探测和 CC/CV 切换调整已通过主机测试，仍待小米 67 W 实机复测。
 
 仅在状态一致时显示 `9V PD` 或 `12V PD` 等徽章。区分泵启动、CC/CV 切换运行、停止、失联与故障，以及认证 MiPPS、标准 PPS 与 SC8541 回退。请求、上限保持、抑制、失败或未知均不能证明旁路生效。手动、上限、温控及满电须按已确认原因判断。优先看实测输入，泵 ADC 勿重复相加，协商功率与带符号的电池净功率另计。
 
@@ -150,8 +151,6 @@ PianoStatus 登录时只读驱动状态，不自动写回。上限为 0（未设
 
 启动默认 120 Hz，可选 144/120/90/60 Hz。先看实际面板模式，再区分应用提交与扫描。Safari 节流只是可能原因之一。
 
-五档 HiDPI 的 2× 画布依次为 150% `4266x2848` · 175% `3658x2442` · 200% `3200x2136` · 225% `2844x1898` · 250% `2560x1708`。200% 从原点覆盖全屏时无需重采样。切换到 250% 用 `piano-bench modes 1280x854`，参数是逻辑尺寸。BOE `35-02-0b` 五档实测欠载、解码错误、SMMU 故障和锁存超时均为零。分别核对缩放就绪 `sm8750-dpu-scale-ready=Yes`、显示结果 `result=shown` 和复制计数 `frames-copied=0`。公开线性滤波与常规 LUT 构建应在相同模式和刷新率下比较。
-
 ## 装完和原生 macOS 有哪些设置不同
 
 下表账户和语言为默认主机配方。平板的六种地区预设分别设置系统语言、区域和时区，与安装界面语言无关。
@@ -163,7 +162,7 @@ PianoStatus 登录时只读驱动状态，不自动写回。上限为 0（未设
 | 自动登录 `admin`，管理员 | 开 | 同上 |
 | 账户的 SecureToken | 不启用 | 默认账户只用密码校验登录；在“用户与群组”里新建的账户使用纯软件的 SecureToken（没有安全芯片保护，见 [SECURITY](../SECURITY.md)） |
 | 锁屏延时 | 多了一项系统配置 | 没有安全芯片时系统会一熄屏就锁屏；有了这一项，锁屏按原生的延时 |
-| 后台服务：watchdogd、mobileactivationd、prngseedd、xprotectd、endpointsecurityd，以及下载 Apple 智能模型的 modelcatalogd 和 ModelCatalogAgent | 关闭 | 前五个在这台平板上跑起来有害：反复重启、让调用它们的程序一直等待，或者退出时让内核出错。macOS 把所有不是虚拟机的 Mac 都算作支持 Apple 智能，会给这里没有的神经网络引擎下载几 GB 的模型，所以不下载模型，Apple 智能的功能显示为模型不可用；Spotlight 和 Siri（`com.apple.campo`）以及 SMB、SSO、PerfPowerServices 照常可用。触控 ID、NFC、蜂窝等服务照常运行，自己发现没有硬件，和没有这些硬件的 Mac 一样。清单和每项的原因见 `image/disabled-jobs`。升级时也会在开机时关闭；新版本不再关闭的服务，升级后开机时重新打开 |
+| 后台服务：watchdogd、mobileactivationd、prngseedd、xprotectd、endpointsecurityd，以及下载 Apple 智能模型的 modelcatalogd 和 ModelCatalogAgent | 关闭 | 前五个在这台平板上跑起来有害：反复重启、让调用它们的程序一直等待，或者退出时让内核出错。macOS 把所有不是虚拟机的 Mac 都算作支持 Apple 智能，会给这里没有的神经网络引擎下载几 GB 的模型，所以不下载模型，Apple 智能的功能显示为模型不可用；Spotlight 和 Siri（`com.apple.campo`）以及 SMB、SSO、PerfPowerServices 照常可用。原生触控 ID 关闭，Goodix 使用单独的机主路径。清单和每项的原因见 `image/disabled-jobs`。升级时也会在开机时关闭；新版本不再关闭的服务，升级后开机时重新打开 |
 | 屏幕共享 | 关闭高性能连接 | 避免请求不兼容的模式 |
 | AirPlay 镜像 | 偏好 H.264（`avc1`）与 4:2:0 | 避开 4:4:4，实际协商仍待复测 |
 
@@ -176,8 +175,6 @@ PianoStatus 登录时只读驱动状态，不自动写回。上限为 0（未设
 - `/Library/Application Support/xiaomipad-8pro-macos-linux/` 里的 `VERSION` 记着项目版本、提交号和 UTC 构建日期；同一目录还有项目和各组件的声明与许可（`NOTICE`、`LICENSE`、`LICENSES`、`components`）。这个目录和项目的应用、工具一样在 `BOOT.BIN` 里，随升级一起换；要确认当前载入的内核，看上面两条。
 
 项目版本只有一个来源，是源码根目录的 `VERSION`；提交号是构建时仓库的 Git 提交，不包含本地没提交的改动。构建时可以用 `SOURCE_DATE_EPOCH` 固定构建日期。
-
-`tools/installer-build` 将完整提交号的前 12 位十六进制写入 `/etc/installer-board`，`/init` 导出 `PROJECT_REVISION`。运行时先用非空环境值，再取 `ROOT.parent` 下 `release-identity.json` 的 `commit`（12–40 位十六进制，取前 12 位转小写），最后才调用 `git`。正确打包后平板无需 Git 仓库即可离线解析短提交号。项目 `VERSION`、短提交号、完整提交号和 Apple 构建号 `26C62` 分别核对。在线安装仍需下载发布资产和 Apple 文件。
 
 ## 怎么取日志
 
@@ -193,6 +190,6 @@ PianoStatus 登录时只读驱动状态，不自动写回。上限为 0（未设
 
 `OS3.0.303.0.WPYCNXM` 和 `OS4.0.6.0.XPYCN` 是已知参考。后续 OTA 文件须通过[分区、路径、格式与大小检查](BUILD.md#输入)。`COMPLETE` 记录本代长度和 SHA-256，不能证明来源。无线板文件由硬件地区决定，Global 的 `bd_p81gl.elf` 仅有主机合成测试。
 
-已知 HyperOS 4.0.6.0 固件配置不能保证旧安装器能解析 `super` 的 LP 元数据。Virtual A/B 合并未确认完成时停止。合并后允许空 `cow` 组、零 extent 的 `*-cow` 占位，分区属性仅允许 `0x0`、`READONLY`（`0x1`）、`UPDATED`（`0x4`）或两者组合（`0x5`）。仍拒绝分配了 extent 的 COW 或快照成员（包括快照组内的普通名称）、槽位不符及非法标志（含禁用和槽位后缀标志）。切勿手改 `super`。
+OTA 未完全合并即停。禁止手改 `super`。参见[固件检查](BUILD.md#输入)。
 
 传感器包另用 `persist`、SoC 属性和 ROM。主机优先采集 `rom.tar`，仅在缺失时使用本地配置。OS3 参考清单的 66 条记录只覆盖 ODM 与 vendor。平板可使用绑定的缓存或校验过的实时归档，主机可在 `BOOT.BIN` 未变时[独立修复](INSTALL.md#升级)。OS4 真机从 ESP 加载了 318 项、338,483 字节的完整包，机主确认实时环境光、自动亮度、四向重力旋转和接上键盘盖后暂停旋转均正常。

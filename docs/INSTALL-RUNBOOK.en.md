@@ -8,13 +8,10 @@
 ## Scope & Invariants
 
 - Confirm authorization for the device, action and data scope. Recheck the serial after mode changes. Never patch code, bypass checks or switch slots to pass a gate.
+- The macOS bundle, including prebuilt assembly, requires the host below. Gunyah guest images use a separate disposable arm64 Linux builder.
 - x86_64 Linux · Python 3.12+ · Docker · KVM (rw) · file · adb · fastboot · 75 GiB (25 GiB cached disk) + 8 GiB (uncached Docker).
-- **Host scope.** `tools/install install` and `--keep-android-linux` reinstall are read-only previews. A large transfer previously disconnected on the host route. A separately authorized `tools/install update --execute` on an installed system can update ESP, replace System/Preboot while preserving Data and conditionally trial and re-hook boot. Android restore requires separate authorization.
-- **Owner scope.** A released `installer.img` can write interactively after RAM boot. Clean installation erases Android user data. Reinstallation erases macOS data. For fresh installs and reinstalls, assistants stop at preview and must never perform or bypass tablet confirmation. The BOE `p81 35-02-0b` tablet on `OS4.0.6.0.XPYCN` ran the RAM display, THP, RTC, Wi-Fi scan and owner collection. A separate keyless Option A ESP update booted macOS. Destructive fresh install, reinstall, Android restore and Wi-Fi downloads of GitHub assets from a 1970 clock remain unverified on hardware. If the host takes control, follow host progress only.
-
-**Installer regressions (v2.1.1, #27)**. Alongside `test_install.py` and `test_transport.py`, check directory modes with `tests/image/test_system_disk.py`, synthetic post-merge placeholders and rejection of allocated snapshots with `tests/installer/test_stock.py`, and Git-free resolution with `tests/installer/test_installer_image.py`. Separately verify the packaged image’s identity file and exported value. Live HyperOS 4.0.6.0 read-only RAM and ARM64 tmpfs checks passed. Host fresh installs stop at preview. Destructive fresh installation requires owner confirmation and remains unverified.
-
-`/init` keeps `umask 077` for private `/run` and `/lib/firmware`. Each APFS `volume_job` uses `umask 022`. Overlays include explicit `root:root 0755` parent directories. Data extraction uses `tar --no-overwrite-dir` to preserve existing template directory modes and ownership. On failure keep logs and progress and avoid recursive `chmod`.
+- Run read-only `python3 tools/install preflight` first, then complete [preparation](INSTALL.en.md#preparation). `inspect` boots RAM. Independently verify the digest for direct `--installer-image`. Never manually flash `installer.img`, `UniXNU.efi` or project images to `boot_a` or `boot_b`, write raw `disk.img` or scratch images to UFS, or replay printed sparse operations.
+- Host fresh and reinstall stop at preview. Local fresh starts only from stock. Resume interrupted work only as recorded. Only the owner may hold for 2 seconds to confirm the selected UI transaction. EFI confirmation may write ESP independently. Assistants must never confirm. Follow host progress only during takeover.
 
 ## Hard Stops (Non-Negotiable Invariants)
 
@@ -48,8 +45,7 @@ ADB buckets are estimates. Use Phase 2 inspection for uncertain or conflicting g
 - Use a clean checkout matching the release tag and full manifest commit. Check `VERSION`, `git rev-parse HEAD` and Apple build 26C62. Keep keyless inputs, build output and work directories outside the checkout, with none nested inside another. At setup, only `OUT` starts empty. `WORK` must already contain the stock backup, including `$WORK/backup/backup.json`. Use a fresh, empty `UPDATE_WORK` for updates.
 - Source builds need KDK 26.5.2 (25F84), `iPhoneOS26.5.sdk`, `MacOSX26.1.sdk` and owner firmware. The `--prebuilt` route needs zstd/libzstd, all 17 private files and the matching six-file directory or HTTPS URL. Both need Apple restore members and RAM installer dependencies. See [offline inputs](BUILD.en.md#inputs).
 - Check the [firmware rules](BUILD.en.md#inputs). OS3 and OS4 have reference records. Later OTAs remain subject to partition, path, format and size limits. Check the Wi-Fi board file against `androidboot.hwc` independently of the UI region. Global and CSOT hardware remain unverified.
-- A known HyperOS 4.0.6.0 firmware profile does not guarantee older installers can parse `super` LP metadata. Stop until Virtual A/B merge completion is confirmed. After merge, empty `cow` groups and zero-extent `*-cow` placeholders are allowed. Partition attributes are limited to `0x0`, `READONLY` (`0x1`), `UPDATED` (`0x4`) or both (`0x5`). Reject allocated COW or snapshot members including ordinary names in snapshot groups, slot mismatches and invalid flags including disabled and slot-suffixed flags. Never edit `super` by hand.
-- `tools/installer-build` stamps the first 12 hex digits of the full commit into `/etc/installer-board`. `/init` exports `PROJECT_REVISION`. Runtime prefers the nonempty environment value, then `commit` in `release-identity.json` under `ROOT.parent` (12–40 hex digits, first 12 lowercased), then `git`. The packaged installer resolves the short revision offline without a Git checkout. Check project `VERSION`, short revision, full commit and Apple build `26C62` separately. Online installation still downloads release and Apple assets.
+- Stop unless OTA is fully merged. Never edit `super` by hand or use recursive `chmod`. See [installer architecture](ARCHITECTURE.en.md).
 - Below is the source route. For prebuilt assembly omit `--inputs "$INPUTS"` from Doctor calls to avoid source SDK/KDK checks. Verify actual inputs through the matching build preflight and assembly.
 - **Command**:
   ```sh
@@ -59,23 +55,20 @@ ADB buckets are estimates. Use Phase 2 inspection for uncertain or conflicting g
   export WORK=/path/to/install-piano
   python3 tools/piano-doctor.py --inputs "$INPUTS" --output "$OUT" --work-dir "$WORK" --json
   ```
-Connect one device. Doctor auto-detects it and accepts no `--serial`. Verify the serial separately with `fastboot devices`. Require product=piano, unlocked=yes, is-userspace=no and current-slot=a. Review success, bootability and retry flags. Verify required GPU and Wi-Fi files. Exit 0 may include WARN-DEV-NONE, WARN-WSL-USB, WARN-BACKUP-MISSING or WARN-DEV-STORAGE. Resolve the corresponding condition at its gate. `feat/turnipmetal` is the check profile. Doctor checks video, GPU, Wi-Fi and selected optional files for presence. It cannot certify all 17 files or backup ownership.
+Connect one device. Doctor auto-detects and accepts no `--serial`. Verify serial separately with `fastboot devices`. Require `product=piano`, `unlocked=yes`, `is-userspace=no`, `current-slot=a`, `slot-successful:a=yes`, `slot-unbootable:a=no` and valid retries. Exit 0 can include warnings. Stop on `WARN-DEV-SLOT-UNCONFIRMED` and resolve each warning at its gate. Verify all 17 files separately.
 
 **WSL2.** Build on the Linux ext4 filesystem under your home directory. Keep the checkout, inputs and output off `/mnt/c`. With WSL running, use elevated Windows PowerShell to run `usbipd list`, identify the tablet, then run `usbipd bind --busid <BUSID>` and `usbipd attach --wsl --busid <BUSID>`. After each Fastboot, ADB or RAM installer reboot, list devices again, bind if no longer shared and reattach if detached using the current bus ID. Recheck the serial in WSL with `fastboot devices` or `adb devices` where applicable. Stop on any identity mismatch.
 
 ### Phase 1: Stock Backup & Dual SHA-256 Verification
 
-Boot Android A, verify the ADB serial and authorization and require `_a`, `1` and the stock build. Verify a pre-existing backup. Doctor, inspect and preview do not create a complete one.
-- **Command**:
-  ```sh
-  adb -s "$SERIAL" shell getprop ro.boot.slot_suffix
-  adb -s "$SERIAL" shell getprop sys.boot_completed
-  adb -s "$SERIAL" shell getprop ro.build.version.incremental
-  python3 tools/piano-doctor.py --work-dir "$WORK" --no-device
-  ```
-Keep the original `$WORK/backup` intact including `backup.json`, `table.txt`, `gpt.bin` and `android/{boot_a,init_boot_a,vendor_boot_a}.img`. Doctor takes its parent. Back up personal files separately. Digests do not establish serial, disk GUID, protected prefix, partition table identity or Android origin. Keep `EFI/piano-installer/backup/` separate. It cannot replace independent copies. Stop for verification of the original A triplet if a stock layout already has a hooked `boot_a`.
+Verify Android A values `_a`, `1` and incremental build under [preparation](INSTALL.en.md#preparation). Save personal files and the same tablet’s matching pre-partition stock set independently off-device. There is no built-in complete backup command. Never synthesize `backup.json` or rely on a later ESP copy.
 
-Require `OK-BACKUP-VERIFIED`. Return to unlocked bootloader Fastboot on A and recheck the serial.
+```sh
+python3 tools/piano-doctor.py --work-dir "$WORK" --no-device
+sha256sum "$WORK/backup/table.txt"
+```
+
+`OK-BACKUP-VERIFIED` checks only the `gpt.bin` digest and triplet sizes and digests. Separately compare `table_sha256`, serial, disk GUID, parsed protected prefix and `android_source`. Stop on missing evidence. Recheck target and slot on return to bootloader Fastboot.
 
 ### Phase 2: TurnipMetal Build / Pack Verification
 
@@ -88,16 +81,24 @@ Require `OK-BACKUP-VERIFIED`. Return to unlocked bootloader Fastboot on A and re
       --installer-image "$INSPECT_OUT/installer.img" --work "$WORK"
   ```
   Wait for a successful return to Fastboot. Set `DISK_SECTORS` to the positive integer `N` in `Disk: N sectors` (4096 bytes per sector). Stop if the count is missing, conflicts with known geometry, or GPT or live FDT validation fails. Never infer total capacity from resized `userdata`.
-- **Android allocation**. Set `ANDROID_GIB` in the same shell. Use the approved allocation for a fresh layout (minimum 16 GiB). For an existing dual boot, use the exact Android `userdata` size from the inspected GPT in GiB. Stop if unknown. Keep this value through validation and installation.
+- **Choose layout first.** In one Bash session set `LAYOUT` and `ANDROID_GIB` as approved. With Linux also set `LINUX_GIB` (root plus data, omission risks a half split). For existing systems use exact live GPT sizes. Stop on boundary or Linux presence mismatch. Never remove `--keep-android-linux` to bypass refusal.
+  ```bash
+  case "${LAYOUT:?}" in
+    android-macos) linux_args=() ;;
+    android-linux-macos) linux_args=(--linux-gib "${LINUX_GIB:?}") ;;
+    *) exit 1 ;;
+  esac
+  BUNDLE="${OUT:?}/bundle-$LAYOUT"
+  ```
 - **Prebuilt route.** Set `DIST` and `OWNER_FW` per [owner assembly](BUILD.en.md#owner-assembly-on-a-host). Keep `OUT` empty and separate from capacity checks, logs and other builds. Run this block, then proceed to manifest checks and skip the source block.
-  ```sh
+  ```bash
   python3 tools/build bundle --inputs "$INPUTS" --output "$OUT" \
-    --layout android-macos --disk-sectors "$DISK_SECTORS" --android-gib "$ANDROID_GIB" \
+    --layout "$LAYOUT" "${linux_args[@]}" --disk-sectors "$DISK_SECTORS" --android-gib "$ANDROID_GIB" \
     --prebuilt "$DIST" --firmware-root "$OWNER_FW" &&
-    python3 tools/build-support/release_manifest.py verify "$OUT/bundle-android-macos"
+    python3 tools/build-support/release_manifest.py verify "$BUNDLE"
   ```
 - **Source route.** Build using the verified sector count.
-  ```sh
+  ```bash
   (
     set -e
     case "$ANDROID_GIB" in ''|*[!0-9]*|0*) exit 1 ;; esac
@@ -105,17 +106,17 @@ Require `OK-BACKUP-VERIFIED`. Return to unlocked bootloader Fastboot on A and re
     case "$DISK_SECTORS" in ''|*[!0-9]*|0*) exit 1 ;; esac
     python3 tools/build bundle --dry-run \
       --inputs "$INPUTS" --output "$OUT" \
-      --layout android-macos --disk-sectors "$DISK_SECTORS" --android-gib "$ANDROID_GIB"
+      --layout "$LAYOUT" "${linux_args[@]}" --disk-sectors "$DISK_SECTORS" --android-gib "$ANDROID_GIB"
     python3 tools/build bundle \
       --inputs "$INPUTS" --output "$OUT" \
-      --layout android-macos --disk-sectors "$DISK_SECTORS" --android-gib "$ANDROID_GIB"
+      --layout "$LAYOUT" "${linux_args[@]}" --disk-sectors "$DISK_SECTORS" --android-gib "$ANDROID_GIB"
     test -d "$OUT/graphics/TurnipMetal.bundle"
     test -s "$OUT/graphics/TurnipMetal.bundle/Contents/MacOS/TurnipMetal"
     test -s "$OUT/graphics/TurnipMetal.bundle/Contents/Resources/libAdrenoCompiler.dylib"
-    python3 tools/build-support/release_manifest.py verify "$OUT/bundle-android-macos"
+    python3 tools/build-support/release_manifest.py verify "$BUNDLE"
   )
   ```
-Bundle sets `--esp --persistent-data --reset-after 0` internally for desktop. Never pass them or `--boot-arg` directly to bundle. Check REVISION, JSON VERSION, BUILD-MANIFEST.json and separate format-2 install.json. Verify checks listed files only, without proving provenance or extras. SHA256SUMS is optional.
+Bundle sets `--esp --persistent-data --reset-after 0` internally for desktop. Never pass them or `--boot-arg` directly to bundle. Check REVISION, JSON VERSION, BUILD-MANIFEST.json and separate format-2 install.json. Verify checks listed files only, without proving provenance or extras. SHA256SUMS is optional. Standalone `boot` and `desktop` default to a 300-second reset. `--reset-after 0` uses a 180-second WindowServer guard.
 
 ### Phase 3: Partition Layout Dry-Run & Operator Confirmation
 
@@ -124,42 +125,43 @@ First check identity, GPT, live FDT and disk sectors. For an existing upgrade co
 If the RAM UI stalls, first check whether ACM has taken control. Keep `/run/installer-setup.log` local. A scan establishes radio operation only. Network readiness also requires DHCP, DNS and [clock verification](ARCHITECTURE.en.md#ram-installer). Preserve `/run/installer/clock-unconfirmed` and keep TLS checks enabled.
 
 ```sh
-python3 tools/install inspect --serial "$SERIAL" --bundle "$OUT/bundle-android-macos" --work "$WORK"
+python3 tools/install inspect --serial "$SERIAL" --bundle "$BUNDLE" --work "$WORK"
 ```
 
 Choose one preview based on intent. Reinstallation additionally checks retained partitions, identity and menu. Stop after preview and never execute plan fragments.
 
 Fresh layout
 
-```sh
-python3 tools/install install --serial "$SERIAL" --bundle "$OUT/bundle-android-macos" --work "$WORK" --layout android-macos --android-gib "$ANDROID_GIB"
+```bash
+python3 tools/install install --serial "$SERIAL" --bundle "$BUNDLE" --work "$WORK" --layout "$LAYOUT" "${linux_args[@]}" --android-gib "$ANDROID_GIB"
 ```
 
 Keep Android/Linux reinstall
 
-```sh
-python3 tools/install install --serial "$SERIAL" --bundle "$OUT/bundle-android-macos" --work "$WORK" --layout android-macos --android-gib "$ANDROID_GIB" --keep-android-linux --android-backup "$WORK/backup/android"
+```bash
+python3 tools/install install --serial "$SERIAL" --bundle "$BUNDLE" --work "$WORK" --layout "$LAYOUT" "${linux_args[@]}" --android-gib "$ANDROID_GIB" --keep-android-linux --android-backup "$WORK/backup/android"
 ```
 
 ### Phase 4 · Existing system update
 
-Preview in a fresh empty directory. Keep the original backup separate. Update does not verify the original backup.json. Only the same macOS build with matching scan and live APFS checkpoint, compatible hook and owner data qualifies for local update by the owner. Missing scans, cross-build Data preservation, boot changes and trials require the host. After refreshing the installer reboot and re-enter “Install and update” to confirm separately from OS update.
+Select the [upgrade route](INSTALL.en.md#upgrade) first. Preview `update-installer` separately for a missing entry. Keep the original backup separate. Update does not verify it. Create a new private empty directory below and stop if creation fails.
 
 ```sh
 export UPDATE_WORK=/path/to/new-update-work
-python3 tools/install update --serial "$SERIAL" --bundle "$OUT/bundle-android-macos" --work "$UPDATE_WORK"
+mkdir -m 700 -- "$UPDATE_WORK" &&
+python3 tools/install update --serial "$SERIAL" --bundle "$BUNDLE" --work "$UPDATE_WORK"
 ```
 
-Review System/Preboot, boot and ESP independently. Cross-build replacement requires verified disjoint space beside the installed volumes. A System UUID or `root_code_sha256` mismatch or `--reinstall-system` requests System/Preboot replacement via RAM Linux blkstream. Metadata and bitmap checks before commit and superblock and block-0 checks after commit do not verify every data page. Preserve Data, VM and LUN0 layout. Never downgrade.
+Review APFS, boot and ESP separately. Either System UUID or Preboot UUID changing, a `root_code_sha256` mismatch or `--reinstall-system` can trigger replacement of both volumes. Interrupted work also requires live checkpoint and transaction proof. The current preview governs. If either volume changes, recheck disjoint device space and host space and renew consent. Never downgrade.
 
-**Storage gate before approving `tools/install update --execute`.** If the preview calls for System replacement, check `df -B1 "$UPDATE_WORK"` on the host and `stat -c %s "$OUT/bundle-android-macos/disk.sparse"` for the selected bundle (adjust the layout path). Require free bytes on the `$UPDATE_WORK` filesystem **strictly greater than the logical size of `disk.sparse` plus overhead** for staging, backups and filesystem metadata. Stop if you cannot confirm this margin. The installer writes `PREPARED` before its own space check.
+**Storage gate before approving `tools/install update --execute`.** If the preview calls for System replacement, check `df -B1 "$UPDATE_WORK"` on the host and `stat -c %s "$BUNDLE/disk.sparse"` for the selected bundle. Require free bytes on the `$UPDATE_WORK` filesystem **strictly greater than the logical size of `disk.sparse` plus overhead** for staging, backups and filesystem metadata. Stop if you cannot confirm this margin. The installer writes `PREPARED` before its own space check.
 
-Matching boot components (`boot_a: unchanged`) skip trial and flash even after System replacement. Stage 0 or UEFI changes may report `re-hook required` and need matching Android v4 input. Existing layouts without Android require matching boot components. Review firmware generation separately. When needed the host publishes it before replacing `BOOT.BIN`. Even with no payload change, execution checks `EFI/UniXNU/piano-sensors.pack` for independent repair. Capture failure preserves the old copy. Check the 17 lengths and SHA-256 digests in `EFI/DARWIN/firmware/current/COMPLETE` and preserve a valid `previous/`. Real power loss during a FAT rename remains untested.
+`boot_a: unchanged` skips trial and flash. Re-hook needs matching Android v4. Check sensor pack and 17 lengths and digests in `firmware/current/COMPLETE`. Preserve `previous/`, `update.new/` and `update.old/`. Keep `EFI/DARWIN/BOOT.PREV.BIN` and `EFI/DARWIN/BOOT.PREV.ID`. Rotation is conditional. Only compatibility with matching 64-hex root hash allows attempts 3–4. Otherwise two unconfirmed attempts pause automatic boot. Never clear attempts as a repair.
 
 **Stop for separate authorization.** Review preview, backup, power and scope. Keep USB power connected. First boot can take 5–6 minutes.
 
 ```sh
-python3 tools/install update --serial "$SERIAL" --bundle "$OUT/bundle-android-macos" --work "$UPDATE_WORK" --execute
+python3 tools/install update --serial "$SERIAL" --bundle "$BUNDLE" --work "$UPDATE_WORK" --execute
 ```
 
 ### Phase 5 · Conditional trial within the same execution
@@ -168,7 +170,7 @@ Only a re-hook requires a trial of `uefi-esp.img` in RAM with a 180-second reset
 
 Every completed update requests a slot-A success mark. This may modify GPT attributes and CRCs on LUN4 `/dev/sde`. Check warnings and slot flags on the next Fastboot return. Never force a reboot through `/run/installer-hold`. Verify cold boot separately.
 
-After an interrupted update keep the same bundle, original menu, `$UPDATE_WORK/update-backup/<timestamp>/`, logs and `EFI/DARWIN/UPDATE.TXN`. Preview update again with the same bundle and follow transaction proofs. Never use legacy resume or edit state. New ESP components may remain after System replacement. Timeout can leave a trial menu. A boot_a mismatch triggers a verified restoration attempt. A torn image may require intact `--android-backup`. Neither rollback nor return to Fastboot is guaranteed. Tablet install progress, staged updates and pending installer in `EFI/DARWIN/setup/` are separate. Retain previous generations and backups. Resume only the offered matching mode, layout and region.
+After interruption preserve the original bundle, menu, workspace, ESP transaction and logs. Follow [recovery](INSTALL.en.md#recovery). Never use legacy resume for updates.
 
 Collect only this update workspace locally. Preserve the original failure separately. The following command works for both routes. For source-build input diagnostics only, add `--inputs "$INPUTS"`.
 
@@ -180,12 +182,12 @@ python3 tools/piano-doctor.py --output "$OUT" --work-dir "$UPDATE_WORK" --collec
 
 Check macOS desktop, touch, Wi-Fi and Bluetooth. Fresh Data without a custom recipe uses admin/admin with automatic login. Custom tablet accounts also enable automatic login. Change the password at first login and disable automatic login separately. Boot updates preserve accounts. Select Android separately and repeat Phase 1 ADB checks. Record Bluetooth H4 registration, pairing and audio streaming separately. Only registration was verified in this release run.
 
-After checking Android A, return separately to unlocked bootloader Fastboot and recheck the serial. This read-only preview erases nothing. Direct `--installer-image` bypasses bundle digest checks and needs independent verification.
+Before restore reconfirm off-device stock backup, matching build, merged OTA and Android A boot. Recheck device, serial and slot after each mode change. Back in unlocked bootloader Fastboot verify success, bootability and retries before read-only preview.
 
 ```sh
-python3 tools/install restore-android --serial "$SERIAL" --bundle "$OUT/bundle-android-macos" --backup "$WORK/backup"
+python3 tools/install restore-android --serial "$SERIAL" --bundle "$BUNDLE" --backup "$WORK/backup"
 ```
 
-Only after checking the stock build and full backup and receiving separate authorization does adding `--erase-android` erase userdata and metadata and restore stock GPT and the A-slot triplet. Never rewrite slot B, super, vbmeta, dtbo or calibration data or relock the bootloader. Tablet restore instead verifies the auxiliary images, writes only the original `boot_a` of the triplet, restores GPT and erases metadata and userdata. Assistants must leave tablet confirmation to the owner.
+Only with separate approval add `--erase-android` to restore GPT, explicitly erase `userdata` and `metadata` and restore the stock A triplet. External `-w` may differ in scope. Never force A or relock. Finish stock setup and verify `_a`, `sys.boot_completed=1` and matching incremental build. Return to Fastboot to recheck A success, bootability and retries before repeated boots.
 
 [Quickstart](HOW-TO-START.en.md) · [Installation](INSTALL.en.md)
