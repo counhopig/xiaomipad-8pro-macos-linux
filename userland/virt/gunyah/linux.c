@@ -211,26 +211,37 @@ int main(int argc, char **argv)
     int i = 3;
     for (; i < argc; ++i) {
         if (!hvc && !strcmp(argv[i], "--console")) hvc = 1;
-        else if (!path && !strcmp(argv[i], "--disk") && i + 1 < argc) path = argv[++i];
-        else break;
+        else if (i + 1 < argc && (!strcmp(argv[i], "--disk") || !strcmp(argv[i], "--disk-rw"))) {
+            if (path) {
+                report("specify only one of --disk and --disk-rw", EINVAL);
+                return 2;
+            }
+            writable = !strcmp(argv[i], "--disk-rw");
+            path = argv[++i];
+        } else break;
     }
     if (i != argc) {
-        report("Usage: gh-linux Image initramfs [--console] [--disk read-only.img]", EINVAL);
+        report("Usage: gh-linux Image initramfs [--console] [--disk read-only.img | --disk-rw writable.img]", EINVAL);
         return 2;
     }
     if (path) {
-        disk = open(path, O_RDONLY | O_NONBLOCK);
-        if (disk < 0) return report("open disk", errno);
+        disk = open(path, (writable ? O_RDWR : O_RDONLY) | O_NONBLOCK);
+        if (disk < 0) return report(writable ? "open --disk-rw" : "open disk", errno);
         off_t size = regular_size(disk);
         if (size <= 0 || size > (1LL << 40) || size % SECTOR) {
             close(disk);
-            return report("disk size", EINVAL);
+            return report(writable ? "expected regular --disk-rw file, 512-byte aligned, 512 B to 1 TiB" :
+                                     "disk size", EINVAL);
         }
         sectors = size / SECTOR;
+        if (writable) block.features = BLK_FLUSH;
     }
     int image = open(argv[1], O_RDONLY | O_NONBLOCK);
     int rc = image < 0 ? report("open Image", errno) : launch_image(image, argv[2]);
     if (image >= 0) close(image);
-    if (disk >= 0) close(disk);
+    if (disk >= 0) {
+        if (writable && !sync_disk()) rc = report("fsync disk", errno);
+        if (close(disk) && writable) rc = report("close disk", errno);
+    }
     return rc;
 }

@@ -2715,13 +2715,30 @@ timeout 10 ./named Image empty bad
 truncate -s 1099511628288 oversized
 for path in missing writerless empty initrd . oversized; do
     timeout -k 1 2 ./named Image initrd blk-bad "$path"
+    timeout -k 1 2 ./named Image initrd blk-rw-bad "$path"
 done
 python3 -c 'open("disk.img","wb").write(bytes(512)+bytes(range(256))*2)'
+for mode in conflict rw-conflict rw-denied; do
+    timeout 3 ./named Image initrd "blk-$mode" disk.img
+done
+for mode in out eintr partial exit-error through through-retry through-error; do
+    cp disk.img rw.img
+    timeout 3 ./named Image initrd "blk-rw-$mode" rw.img
+    python3 -c 'assert open("rw.img","rb").read() == bytes(512)+bytes(i^165 for i in range(256))*2'
+done
+cp disk.img rw.img
+for mode in range wrap cross unaligned empty direction status zero eio id flush flush-retry flush-error flush-data term int; do
+    timeout 3 ./named Image initrd "blk-rw-$mode" rw.img
+    cmp disk.img rw.img
+done
 cp disk.img short.img
 timeout 3 ./named Image initrd blk-short short.img
 for mode in read eintr partial eio id out range wrap cross unaligned bounds gpa loop status direction header large term int; do
     timeout 3 ./named Image initrd "blk-$mode" disk.img
 done
+# Full padded disk-only and disk + console trees from 6bca934e.
+echo "fd834d283273a966e96ceca93e6ab9d6c5fd0cd0ba917fb2eb32e15108d84b30  linux.dtb" | sha256sum -c -
+echo "47acd1cff2f5f6d112fbe0bd9012bfb8df99e6fec42722113b46bc65eb2bdad2  rm.dtb" | sha256sum -c -
 if fdtget -l linux.dtb "$node" || fdtget -l rm.dtb "$bell"; then exit 1; fi
 disk=/virtio_mmio@a001000
 irq=/gunyah-vm-config/vdevices/bell-11
@@ -2730,6 +2747,8 @@ test "$(fdtget -tu linux.dtb "$disk" interrupts)" = "0 17 1"
 test "$(fdtget -tu rm.dtb "$irq" interrupts)" = "0 17 1"
 test "$(fdtget -tu rm.dtb "$irq" label)" = 11
 timeout 3 ./named Image initrd blk-both disk.img </dev/null
+echo "ce2123313d0828603738b267ace1e5c55eff29999276fa943537db2378b58ff7  linux.dtb" | sha256sum -c -
+echo "d533a64278b96201ea1826018dfc591e4f853f376b9a1b35dcd6785f011151d1  rm.dtb" | sha256sum -c -
 test "$(fdtget -tu linux.dtb "$node" interrupts)" = "0 16 1"
 test "$(fdtget -tu linux.dtb "$disk" interrupts)" = "0 17 1"
 test "$(fdtget -tu rm.dtb "$bell" label)" = 10

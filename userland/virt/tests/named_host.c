@@ -14,11 +14,20 @@ static int notify_waiter(pthread_t, int);
 #define pthread_kill notify_waiter
 #include <unistd.h>
 static ssize_t disk_pread(int, void *, size_t, off_t);
+static ssize_t disk_pwrite(int, const void *, size_t, off_t);
+static int disk_sync(int);
+static int disk_open(const char *, int);
+#define open disk_open
+#define fsync disk_sync
+#define pwrite disk_pwrite
 #define pread disk_pread
 #define main launch
 #include "../gunyah/linux.c"
 #undef main
 #undef pread
+#undef pwrite
+#undef fsync
+#undef open
 #undef pthread_kill
 #undef pthread_create
 #undef munmap
@@ -33,6 +42,56 @@ static int opens, releases, closes, creates, starts, runs, rings;
 static atomic_int stops;
 static uint8_t *mapping;
 #define IS(name) (!strcmp(mode, name))
+
+static int write_calls, sync_calls;
+static int disk_open(const char *path, int flags)
+{
+    if (IS("blk-rw-denied")) {
+        assert((flags & O_ACCMODE) == O_RDWR);
+        errno = EACCES;
+        return -1;
+    }
+    return open(path, flags);
+}
+
+static int write_through(void)
+{
+    return IS("blk-rw-through") || IS("blk-rw-through-retry") || IS("blk-rw-through-error");
+}
+
+static int request_syncs(void)
+{
+    if (IS("blk-rw-flush-retry") || IS("blk-rw-through-retry")) return 2;
+    return write_through() || IS("blk-rw-flush") || IS("blk-rw-flush-error");
+}
+
+static int disk_sync(int fd)
+{
+    assert(fd == disk && writable);
+    ++sync_calls;
+    int retry = IS("blk-rw-flush-retry") || IS("blk-rw-through-retry");
+    if (sync_calls == 1 && (retry || IS("blk-rw-flush-error") || IS("blk-rw-through-error") ||
+                            IS("blk-rw-exit-error"))) {
+        errno = retry ? EINTR : EIO;
+        return -1;
+    }
+    return fsync(fd);
+}
+
+static ssize_t disk_pwrite(int fd, const void *src, size_t bytes, off_t offset)
+{
+    size_t done = write_calls && IS("blk-rw-partial") ? 128 : 0;
+    assert(fd == disk && writable && offset == (off_t)(512 + done) && bytes == 512 - done);
+    if (!write_calls++) {
+        if (IS("blk-rw-eintr") || IS("blk-rw-eio")) {
+            errno = IS("blk-rw-eintr") ? EINTR : EIO;
+            return -1;
+        }
+        if (IS("blk-rw-zero")) return 0;
+        if (IS("blk-rw-partial")) bytes = 128;
+    }
+    return pwrite(fd, src, bytes, offset);
+}
 
 static int read_calls;
 static ssize_t disk_pread(int fd, void *dst, size_t bytes, off_t offset)
@@ -263,27 +322,39 @@ static int disk_event(struct Sm8750GunyahEvent *e)
 {
     const uint32_t base = GUEST_RAM + 4096;
     uint8_t *p = mapping + 4096;
-    int id = IS("blk-id"), out = IS("blk-out");
+    int rw = !strncmp(mode, "blk-rw-", 7);
+    int flush = !strncmp(mode, "blk-rw-flush", 12);
+    int id = IS("blk-id") || IS("blk-rw-id");
+    int out = IS("blk-out") || (rw && !flush && !id);
+    int wrote = write_through() || IS("blk-rw-out") || IS("blk-rw-eintr") ||
+                IS("blk-rw-partial") || IS("blk-rw-exit-error");
+    int write_error = IS("blk-rw-eio") || IS("blk-rw-zero");
+    int malformed = IS("blk-rw-direction") || IS("blk-rw-status");
     int retry = IS("blk-eintr") || IS("blk-partial");
     int success = IS("blk-read") || IS("blk-both") || retry;
-    int error = IS("blk-range") || IS("blk-wrap") || IS("blk-cross") || IS("blk-unaligned") ||
-                IS("blk-short") || IS("blk-eio");
+    int range = IS("blk-range") || IS("blk-rw-range");
+    int wrap = IS("blk-wrap") || IS("blk-rw-wrap");
+    int cross = IS("blk-cross") || IS("blk-rw-cross");
+    int unaligned = IS("blk-unaligned") || IS("blk-rw-unaligned");
+    int error = range || wrap || cross || unaligned || IS("blk-short") || IS("blk-eio") || write_error ||
+                IS("blk-rw-empty") || IS("blk-rw-through-error") || IS("blk-rw-flush-error") ||
+                IS("blk-rw-flush-data");
     switch (++runs) {
     case 1:
-        if (IS("blk-term") || IS("blk-int")) {
-            assert(!kill(getpid(), IS("blk-term") ? SIGTERM : SIGINT));
+        if (IS("blk-term") || IS("blk-int") || IS("blk-rw-term") || IS("blk-rw-int")) {
+            assert(!kill(getpid(), (IS("blk-term") || IS("blk-rw-term")) ? SIGTERM : SIGINT));
             while (!atomic_load(&stops)) sched_yield();
             return 1;
         }
-        assert((fcntl(disk, F_GETFL) & (O_NONBLOCK | O_ACCMODE)) == (O_NONBLOCK | O_RDONLY));
+        assert((fcntl(disk, F_GETFL) & (O_NONBLOCK | O_ACCMODE)) == (O_NONBLOCK | (rw ? O_RDWR : O_RDONLY)));
         assert(lseek(disk, 17, SEEK_SET) == 17);
         *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventRead, BLOCK_BASE + 8, 4, 0};
         return 0;
     case 2:
         assert(e->value == 2 && virtio_read(&block, 4, 4) == 2);
-        assert(virtio_read(&block, 0x10, 4) == 32);
+        assert(virtio_read(&block, 0x10, 4) == (rw ? 512 : 32));
         assert(virtio_read(&block, 0x100, 4) == 2 && !virtio_read(&block, 0x104, 4));
-        disk_write(0x20, 32);
+        disk_write(0x20, write_through() ? 0 : rw ? 512 : 32);
         disk_write(0x24, 1);
         disk_write(0x20, 3);
         disk_write(0x38, 4);
@@ -299,6 +370,9 @@ static int disk_event(struct Sm8750GunyahEvent *e)
             {base + 256, 16, 1, 1}, {base + 512, id ? 8 : 128, out ? 1 : 3, 2},
             {base + 1024, id ? 12 : 384, out ? 1 : 3, 3}, {base + 300, 1, 2, 0}
         };
+        if ((flush && !IS("blk-rw-flush-data")) || IS("blk-rw-empty")) chain[0].next = 3;
+        if (IS("blk-rw-direction")) chain[2].flags = 3;
+        if (IS("blk-rw-status")) chain[3].len = 2;
         if (IS("blk-bounds")) chain[2].at = GUEST_RAM + ram - 1;
         if (IS("blk-gpa")) chain[0].at = UINT64_MAX;
         if (IS("blk-loop")) chain[2].next = 1;
@@ -306,21 +380,42 @@ static int disk_event(struct Sm8750GunyahEvent *e)
         if (IS("blk-direction")) chain[2].flags = 1;
         if (IS("blk-header")) chain[0].len = 15;
         if (IS("blk-large")) chain[2].len = 1 << 20;
-        if (IS("blk-unaligned")) --chain[2].len;
-        if (IS("blk-cross")) chain[2].len += 512;
+        if (unaligned) --chain[2].len;
+        if (cross) chain[2].len += 512;
         if (IS("blk-short")) assert(!truncate("short.img", 700));
         memcpy(p, chain, sizeof chain);
         p[66] = 1;
-        p[256] = id ? 8 : out ? 1 : 0;
-        uint64_t sector = IS("blk-wrap") ? UINT64_MAX : IS("blk-range") ? 2 : 1;
+        p[256] = flush ? 4 : id ? 8 : out ? 1 : 0;
+        uint64_t sector = flush ? 0 : wrap ? UINT64_MAX : range ? 2 : 1;
         memcpy(p + 264, &sector, 8);
         p[300] = 0xff;
         memset(p + 512, 0xcc, 1536);
+        if (rw && out)
+            for (unsigned i = 0; i < 512; ++i) p[i < 128 ? 512 + i : 896 + i] = (uint8_t)(i ^ 0xa5);
         *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventWrite, BLOCK_BASE + VIRTIO_NOTIFY, 4, 0};
         return 0;
     case 3:
         assert(!e->value && rings == 1 && lseek(disk, 0, SEEK_CUR) == 17);
-        if (success || id || error || out) {
+        if (rw) {
+            assert(write_calls == (IS("blk-rw-eintr") || IS("blk-rw-partial") ? 2 : wrote || write_error));
+            assert(sync_calls == request_syncs());
+            if (malformed) {
+                assert(block.pending == VIRTIO_INT_CONFIG && block.status & VIRTIO_NEEDS_RESET);
+                assert(p[300] == 0xff && !load(p + 130, 2));
+            } else {
+                assert(block.pending == VIRTIO_INT_USED && load(p + 130, 2) == 1 && load(p + 136, 4) == 1);
+                assert(p[300] == (error ? 1 : id ? 2 : 0));
+            }
+            if (wrote) {
+                uint8_t header[16] = {0}, first[200], second[312], status = 0xff;
+                header[8] = 1;
+                struct buffer readback[] = {{header, 16, false}, {first, 200, true},
+                                            {second, 312, true}, {&status, 1, true}};
+                assert(block_request(readback, 4, block.accepted) == 513 && status == 0);
+                for (unsigned i = 0; i < 512; ++i)
+                    assert((i < 200 ? first[i] : second[i - 200]) == (uint8_t)(i ^ 0xa5));
+            }
+        } else if (success || id || error || out) {
             assert(block.pending == VIRTIO_INT_USED && load(p + 130, 2) == 1);
             assert(load(p + 136, 4) == (error || out ? 1 : id ? 21 : 513));
             assert(p[300] == (error ? 1 : out ? 2 : 0));
@@ -333,12 +428,12 @@ static int disk_event(struct Sm8750GunyahEvent *e)
         if (success) {
             if (retry) assert(read_calls == 2);
             for (unsigned i = 0; i < 512; ++i) expected[i < 128 ? i : i + 384] = (uint8_t)i;
-        } else if (id) {
+        } else if (id && !rw) {
             const char serial[20] = "piano-gh-linux";
             memcpy(expected, serial, 8);
             memcpy(expected + 512, serial + 8, 12);
         }
-        assert(!memcmp(p + 512, expected, sizeof expected));
+        if (!rw) assert(!memcmp(p + 512, expected, sizeof expected));
         disk_write(0x70, 0);
         assert(!block.pending && !block.status && !block.queue[0].ready);
         *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventExit, 0, 0, kSm8750GunyahExitOff};
@@ -437,6 +532,9 @@ static int checked_launch(int argc, char **argv, int blocked)
         if (IS("bad") && !strcmp(argv[2], "missing")) assert(strstr(line, "open initramfs (0x2)"));
         if (IS("bad") && !strcmp(argv[2], "initrd") && !strcmp(argv[1], "Image"))
             assert(strstr(line, "Image header or initramfs size (0x16)"));
+        if (IS("blk-rw-denied")) assert(strstr(line, "open --disk-rw"));
+        if (IS("blk-conflict") || IS("blk-rw-conflict")) assert(strstr(line, "only one"));
+        if (IS("blk-rw-exit-error")) assert(strstr(line, "fsync disk"));
         if (IS("absent")) assert(strstr(line, "Open") && strstr(line, "0xffffffff"));
         if (IS("denied")) assert(strstr(line, "Open") && strstr(line, "0x1"));
         if (IS("collision")) assert(strstr(line, "Create (0xe00002bc)"));
@@ -469,12 +567,19 @@ int main(int argc, char **argv)
     }
     if (!strncmp(mode, "blk-", 4)) {
         assert(argc == 5);
-        char *args[] = {argv[0], argv[1], argv[2], "--disk", argv[4], "--console", NULL};
-        int bad = IS("blk-bad");
-        int cancelled = IS("blk-term") || IS("blk-int");
-        assert(checked_launch(IS("blk-both") ? 6 : 5, args, 0) == (bad || cancelled));
+        int rw = !strncmp(mode, "blk-rw-", 7);
+        int conflict = IS("blk-conflict") || IS("blk-rw-conflict");
+        char *args[] = {argv[0], argv[1], argv[2], rw ? "--disk-rw" : "--disk", argv[4],
+                        conflict ? (rw ? "--disk" : "--disk-rw") : "--console", argv[4], NULL};
+        int bad = conflict || IS("blk-bad") || IS("blk-rw-bad") || IS("blk-rw-denied");
+        int cancelled = IS("blk-term") || IS("blk-int") || IS("blk-rw-term") || IS("blk-rw-int");
+        assert(checked_launch(conflict ? 7 : IS("blk-both") ? 6 : 5, args, 0) ==
+               (conflict ? 2 : bad || cancelled || IS("blk-rw-exit-error")));
         assert(opens == !bad && creates == !bad && starts == !bad);
         assert(closes == !bad && unmaps == !bad && atomic_load(&stops) == !bad);
+        if (rw && !bad)
+            assert(sync_calls == request_syncs() + 1);
+        else assert(!sync_calls);
         if (!bad) assert(runs == (cancelled ? 1 : 3) && fcntl(disk, F_GETFD) == -1 && errno == EBADF);
         return 0;
     }
