@@ -3,6 +3,7 @@
 // the one Apple APFS partition named "macos" on LUN 0; that partition is also the only range NativeUfs writes. The GPT fixtures
 // use the tablet's LUN 0 geometry and an independent CRC32 and GUID encoder.
 #include <cassert>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -29,17 +30,19 @@ struct Read { uint8_t lun; uint64_t lba; uint32_t blocks; };
 std::map<uint64_t, std::vector<uint8_t>> gBlocks;
 std::vector<Read> gReads;
 FILE *gImage;
+void (*gTrace) (Read);
 uint64_t gFailLba = UINT64_MAX;
 
 IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
 {
+  gReads.push_back ({lun, lba, blocks});
+  if (gTrace) gTrace (gReads.back ());
   if (gImage) {
     assert (!lun);
     if (fseeko (gImage, lba * 4096, SEEK_SET) || fread (dst, 4096, blocks, gImage) != blocks)
       return kIOReturnIOError;
     return kIOReturnSuccess;
   }
-  gReads.push_back ({lun, lba, blocks});
   if (lba <= gFailLba && gFailLba < lba + blocks) return kIOReturnIOError;
   for (uint32_t i = 0; i < blocks; ++i) {
     auto block = gBlocks.find (lba + i);
@@ -363,15 +366,31 @@ void testGptEntryGeometry ()
 
 int main (int argc, char **argv)
 {
-  // The Python suite supplies a sparse full disk and the expected container bytes.
-  if (argc == 4 && !strcmp (argv[1], "--layout")) {
+  // Python supplies independent full-disk pins, including two absolute record LBAs.
+  if (argc >= 2 && !strcmp (argv[1], "--layout")) {
+    auto number = [] (const char *arg, auto &value, int radix = 10) {
+      auto end = arg + strlen (arg);
+      auto parsed = std::from_chars (arg, end, value, radix);
+      return parsed.ec == std::errc () && parsed.ptr == end;
+    };
+    EspNext::Pins pins = {};
+    uint32_t expected;
+    if (argc != 10 || !number (argv[3], expected) || !number (argv[4], pins.lastLba) ||
+        !number (argv[5], pins.espBase) || !number (argv[6], pins.espBlocks) ||
+        strlen (argv[7]) != 32 || !number (argv[8], pins.records[0]) || !number (argv[9], pins.records[1])) {
+      puts ("reject");
+      return 0;
+    }
+    for (unsigned i = 0; i < 16; ++i) {
+      char pair[] = {argv[7][2*i], argv[7][2*i+1], 0};
+      if (!number (pair, pins.uuid[i], 16)) return 1;
+    }
     gImage = fopen (argv[2], "rb");
     if (!gImage || fseeko (gImage, 0, SEEK_END)) return 1;
     auto bytes = ftello (gImage);
     if (bytes <= 0 || bytes % 4096) return 1;
-    static EspNext::Scratch scratch;
     EspNext::Range range;
-    auto error = EspNext::validate (scratch, bytes/4096-1, strtoul (argv[3], nullptr, 10), range);
+    auto error = scan (bytes/4096-1, pins, expected, range);
     fclose (gImage);
     if (error == EspNext::ReadError) return 1;
     if (error != EspNext::Ok) {

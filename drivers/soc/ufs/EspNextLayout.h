@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
-// Include after RootLayout.h. Caller supplies an immutable LUN0 snapshot via
+// Host tests only. Include after RootLayout.h. Caller supplies an immutable LUN0 snapshot via
 // hostRead4k and private off-stack scratch sized for piano's 1 GiB ESP.
 namespace EspNext {
 enum Error { Ok, ReadError, Primary, Backup, Tables, Bounds, Overlap, Guid, MissingEsp, DuplicateEsp,
              Bpb, Dirty, HardError, Mirrors, Name, Alias, CrossLink, Loop, Cluster, BadCluster,
-             Truncated, LongChain, Fragmented, Alignment, Size, MissingPath };
+             Truncated, LongChain, Fragmented, Alignment, Size, MissingPath, Snapshot, Records, RecordOverlap, RecordUsed };
+struct Pins {
+  uint64_t lastLba, espBase, espBlocks, records[2];
+  uint8_t uuid[16]; // canonical partition UUID from independent install evidence
+};
 struct Range { uint64_t startLba, blockCount; uint8_t uuid[16]; };
 struct Directory { uint32_t start, parent, level; };
 struct Scratch {
@@ -23,17 +27,22 @@ inline bool equal (const char *a, const char *b)
   }
   return *a == *b;
 }
-inline Error validate (Scratch &s, uint64_t lastLba, uint32_t expected, Range &out)
+// The host models exclusive ownership with a stable nonzero generation.
+template<class SnapshotId>
+inline Error validate (Scratch &s, uint64_t lastLba, const Pins &pins, SnapshotId snapshot,
+                       uint32_t expected, Range &out)
 {
   out = {};
   Range result = {};
-  auto read = [] (uint64_t lba, uint8_t *p, unsigned n = 1) {
-    return hostRead4k (0, lba, n, p) == kIOReturnSuccess;
+  auto generation = snapshot ();
+  if (!generation) return Snapshot;
+  auto read = [&] (uint64_t lba, uint8_t *p, unsigned n = 1) {
+    return snapshot () == generation && hostRead4k (0, lba, n, p) == kIOReturnSuccess;
   };
   auto p = s.block, q = s.other;
   uint64_t table;
   uint32_t count, size, crc;
-  if (lastLba < 11 || lastLba > UINT32_MAX) return Bounds;
+  if (lastLba != pins.lastLba || lastLba < 11 || lastLba > UINT32_MAX) return Bounds;
   if (!read (1, p) || !read (lastLba, q)) return ReadError;
   if (!ufsGptPartHeaderValid (p, &table, &count, &size, &crc) || le32 (p+12) != 92 ||
       le64 (p+32) != lastLba || size != 128 || count != 128) return Primary;
@@ -41,7 +50,8 @@ inline Error validate (Scratch &s, uint64_t lastLba, uint32_t expected, Range &o
   if (memcmp (p, q, 16) || le32 (q+20) || rootCrc32 (q, 92, true) != le32 (q+16) ||
       le64 (q+24) != lastLba || le64 (q+32) != 1 || memcmp (p+40, q+40, 32) || memcmp (p+80, q+80, 12))
     return Backup;
-  if (table+4 > first || first > last || last >= mirror || mirror > lastLba-4) return Bounds;
+  // Piano uses four 4 KiB entry blocks immediately inside each GPT header.
+  if (table != 2 || first != 6 || last != lastLba-5 || mirror != lastLba-4) return Bounds;
   if (!read (table, s.entries, 4)) return ReadError;
   if (rootCrc32 (s.entries, sizeof s.entries) != crc) return Tables;
   for (unsigned i = 0; i < 4; ++i) {
@@ -66,20 +76,36 @@ inline Error validate (Scratch &s, uint64_t lastLba, uint32_t expected, Range &o
     if (memcmp (e, esp, sizeof esp)) return Guid;
     base = lo;
     blocks = hi-lo+1;
-    memcpy (result.uuid, e+16, 16);
+    // DarwinEvidence.h reverses the first three mixed-endian GPT fields.
+    constexpr unsigned order[] = {3,2,1,0,5,4,7,6,8,9,10,11,12,13,14,15};
+    for (unsigned i = 0; i < 16; ++i) result.uuid[i] = e[16+order[i]];
   }
   if (!base) return MissingEsp;
+  if (base != pins.espBase || blocks != pins.espBlocks || blocks != (1U<<18)) return Bounds;
+  if (memcmp (result.uuid, pins.uuid, 16)) return Guid;
   if (!read (base, p)) return ReadError;
   unsigned spc = p[13], reserved = word (p+14), fats = le32 (p+36), root = le32 (p+44);
-  if ((word (p+48) >= reserved && word (p+48) != 0xffff) ||
-      (word (p+50) >= reserved && word (p+50) != 0xffff)) return Bpb;
+  unsigned info = word (p+48), backup = word (p+50);
+  if ((info >= reserved && info != 0xffff) || (backup >= reserved && backup != 0xffff)) return Bpb;
   if (word (p+510) != 0xaa55 || word (p+11) != 4096 || !spc || (spc & (spc-1)) ||
       !reserved || p[16] != 2 || word (p+17) || word (p+19) || word (p+22) || p[21] != 0xf8 ||
       le32 (p+32) != blocks || le32 (p+40) || !fats || fats > sizeof s.fat/4096 ||
-      reserved+2*fats >= blocks || blocks > (1U<<18)) return Bpb;
+      reserved+2*fats >= blocks) return Bpb;
   uint64_t data = base+reserved+2*fats;
   unsigned limit = 2+(blocks-reserved-2*fats)/spc;
   if (limit < 65525+2 || limit > fats*1024 || root < 2 || root >= limit) return Bpb;
+  // Initial provisioning only. Exclude both three-sector boot regions and FSInfo copies.
+  if (pins.records[0] == pins.records[1]) return Records;
+  for (auto record : pins.records) {
+    if (record < base) return RecordOverlap;
+    uint64_t index = record-base;
+    if (index < 3 || index >= reserved || index == info || index == backup+info ||
+        (index >= backup && index < backup+3)) return RecordOverlap;
+  }
+  for (auto record : pins.records) {
+    if (!read (record, q)) return ReadError;
+    for (auto byte : s.other) if (byte) return RecordUsed;
+  }
   for (unsigned i = 0; i < fats; ++i) {
     auto dest = s.fat+i*4096;
     if (!read (base+reserved+i, dest) || !read (base+reserved+fats+i, q)) return ReadError;
@@ -209,6 +235,7 @@ inline Error validate (Scratch &s, uint64_t lastLba, uint32_t expected, Range &o
   if (!found[2]) return MissingPath;
   for (unsigned c = 2; c < limit; ++c)
     if (!s.owner[c] && next (c) >= 2 && next (c) < limit && s.owner[next (c)]) return CrossLink;
+  if (snapshot () != generation) return Snapshot;
   out = result;
   return Ok;
 }

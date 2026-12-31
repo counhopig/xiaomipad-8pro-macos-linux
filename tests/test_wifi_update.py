@@ -12,6 +12,7 @@ import zlib
 import tempfile
 import unittest
 from unittest.mock import patch
+from uuid import UUID
 
 ROOT = Path(__file__).resolve().parents[1]
 HOST = ROOT / 'tools/piano-wifi-update'
@@ -498,23 +499,30 @@ class NextLayout(unittest.TestCase):
             for lba, offset, data in patches:
                 put(lba, data, offset)
 
+    def cpp_layout(self, uuid, size=12288, records=(46, 47)):
+        pins = [size, self.last, self.base, self.blocks, uuid, *records]
+        return subprocess.check_output([self.parser, '--layout', self.image, *map(str, pins)], text=True).strip()
+
     def check(self, error=None, size=12288, records=(46, 47), *, b2_only=False,
               uuid='000102030405060708090a0b0c0d0e0f', start=566):
-        cpp = subprocess.check_output([self.parser, '--layout', self.image, str(size)], text=True).strip()
+        # Offline JSON retains raw GPT bytes. Boot evidence and the C++ pin are canonical.
+        canonical = UUID(bytes_le=bytes.fromhex(uuid)).hex
+        cpp = self.cpp_layout(canonical, size, records)
         raw = self.verify(self.image, size, records)
         result = json.loads(raw)
-        # B2 additionally checks record pins, unused sectors and recovery credit.
-        expected = f'{uuid} {start} {size // 4096}'
+        # Offline planning additionally checks recovery aliases and space.
+        expected = f'{canonical} {start} {size // 4096}'
         if error:
             self.assertEqual(result, dict(verified=False, error=error))
             self.assertEqual(cpp, expected if b2_only else 'reject', error)
         else:
             self.assertTrue(result['verified'])
             self.assertEqual(raw, json.dumps(result, sort_keys=True, separators=(',', ':')))
-            self.assertEqual(result['record_lbas'], [46, 47])
+            self.assertEqual(result['record_lbas'], list(records))
             self.assertEqual(result['container_bytes'], size)
             self.assertEqual(cpp, expected)
-            self.assertEqual(cpp, f"{result['esp_partition_uuid']} {result['container_lba']} "
+            self.assertEqual(result['esp_partition_uuid'], uuid)
+            self.assertEqual(cpp, f"{canonical} {result['container_lba']} "
                                   f"{result['container_bytes'] // 4096}")
         return result
 
@@ -522,6 +530,18 @@ class NextLayout(unittest.TestCase):
         # Invalid API inputs and incomplete images have no shared range contract.
         raw = self.verify(self.image, size, [46, 47], standalone=standalone)
         self.assertEqual(json.loads(raw), dict(verified=False, error=error))
+
+    def test_canonical_pin(self):
+        self.build()
+        self.assertEqual(self.cpp_layout(self.uid.hex()), 'reject')
+        self.assertEqual(self.cpp_layout('00'*16), 'reject')
+        self.check(records=(19, 45))
+        self.table[16:32] = bytes.fromhex('33221100554477668899aabbccddeeff')
+        self.build()
+        self.assertEqual(self.cpp_layout(UUID(bytes_le=self.uid).hex), 'reject')
+        self.assertEqual(self.cpp_layout('00112233445566778899aabbccddeeff'),
+                         '00112233445566778899aabbccddeeff 566 3')
+        self.check(uuid=self.table[16:32].hex())
 
     def test_relocated(self):
         # Distinguish partition UUID from disk UUID and move NEXT to cluster 12.
@@ -559,17 +579,17 @@ class NextLayout(unittest.TestCase):
             self.check_input('Size', size)
         self.check_input('Alignment', 12289)
         for pins in ([46, 46], [46], [False, 47], [46.0, 47]):
-            self.check('Records', records=pins, b2_only=True)
+            self.check('Records', records=pins)
         for offset in (-1, 0, 1, 2, 6, 7, 8, 32, 288, 544, 550, self.blocks):
-            self.check('RecordOverlap', records=[self.base+offset, 47], b2_only=True)
+            self.check('RecordOverlap', records=[self.base+offset, 47])
         self.check_input('Image', standalone=0)
         self.bpb[48] = 10
         self.build()
         for offset in (10, 16):
-            self.check('RecordOverlap', records=[self.base+offset, 47], b2_only=True)
+            self.check('RecordOverlap', records=[self.base+offset, 47])
         for lba, offset in ((46, 0), (47, 4095)):
             self.build(patches=[(lba, offset, b'x')])
-            self.check('RecordUsed', b2_only=True)
+            self.check('RecordUsed')
         self.assertIn('"Image"', self.verify(self.image.parent, 4096, [1, 2]))
         self.image.write_bytes(b'x')
         self.check_input('Alignment')

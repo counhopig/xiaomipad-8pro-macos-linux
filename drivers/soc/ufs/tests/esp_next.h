@@ -74,6 +74,8 @@ void image ()
   put32 (b+32, 262144);
   put32 (b+36, 256);
   b[44] = 2;
+  b[48] = 1;
+  b[50] = 6;
   b[510] = 0x55;
   b[511] = 0xaa;
   fatEntry (0, 0xffffff8);
@@ -93,29 +95,98 @@ void image ()
   longFile (dir+128, "Boot.Next.Bin", "BOOTNE~1BIN", 8, 12288);
 }
 
+enum class Owner { Exclusive, Busy, Unknown };
+struct Source {
+  Owner owner = Owner::Exclusive;
+  uint64_t changeAt = UINT64_MAX;
+  unsigned operator() () const
+  {
+    if (owner != Owner::Exclusive) return 0;
+    return gReads.size () >= changeAt ? 2 : 1;
+  }
+};
+
+const EspNext::Pins *active;
+void traceRead (Read r)
+{
+  // Require the exact GPT prefix. Only the verified partition may follow.
+  auto last = active->lastLba;
+  const uint64_t gpt[] = {1, last, 2, last-4, last-3, last-2, last-1};
+  auto i = gReads.size ()-1;
+  assert (!r.lun && r.blocks == (i == 2 ? 4U : 1U));
+  if (i < 7) assert (r.lba == gpt[i]);
+  else assert (r.lba >= active->espBase && r.lba-active->espBase < active->espBlocks);
+}
+
+EspNext::Error scan (uint64_t last, const EspNext::Pins &pins, unsigned expected,
+                     EspNext::Range &range, Source source = {})
+{
+  static EspNext::Scratch scratch;
+  const auto before = gBlocks;
+  gReads.clear ();
+  active = &pins;
+  gTrace = traceRead;
+  range = {1, 1, {1}};
+  auto error = EspNext::validate (scratch, last, pins, source, expected, range);
+  gTrace = nullptr;
+  active = nullptr;
+  assert (before == gBlocks); // File fixtures are opened read-only.
+  if (error != EspNext::Ok) {
+    assert (!range.startLba && !range.blockCount);
+    for (auto byte : range.uuid) assert (!byte);
+  }
+  return error;
+}
+
 int testEspNext ()
 {
   using namespace EspNext;
-  static Scratch scratch;
+  const Pins normal = {backup, espBase, 262144, {espBase+30, espBase+31}, {0,0,0x10,4}};
+  Pins pins;
+  Source source;
   unsigned cases = 0;
   auto check = [&] (Error want, auto inject, unsigned expected = 12288) {
     image ();
+    pins = normal;
+    source = {};
     auto dir = sector (dataBase+2)+64;
     inject (dir);
-    Range range = {1, 1, {1}};
-    auto got = validate (scratch, backup, expected, range);
+    Range range;
+    auto got = scan (backup, pins, expected, range, source);
     ++cases;
     if (got != want) fprintf (stderr, "case %u got %d expected %d\n", cases, got, want);
     assert (got == want);
-    for (auto r : gReads) assert (!r.lun && r.lba+r.blocks <= backup+1);
-    uint8_t uuid[16] = {};
     if (want == Ok) {
-      put64 (uuid, 0x1004);
+      assert (!memcmp (range.uuid, normal.uuid, 16));
       assert (range.startLba == dataBase+6 && range.blockCount == 3);
-    } else assert (!range.startLba && !range.blockCount);
-    assert (!memcmp (range.uuid, uuid, 16));
+    }
   };
   check (Ok, [] (auto) {});
+  auto reads = gReads.size ();
+  for (auto owner : {Owner::Busy, Owner::Unknown}) {
+    check (Snapshot, [&] (auto) { source.owner = owner; });
+    assert (gReads.empty ());
+  }
+  check (ReadError, [&] (auto) { source.changeAt = 20; });
+  assert (gReads.size () == 20);
+  check (Snapshot, [&] (auto) { source.changeAt = reads; });
+  check (Bounds, [&] (auto) { --pins.lastLba; });
+  assert (gReads.empty ());
+  check (Bounds, [] (auto) {
+    put64 (sector (1)+40, 7);
+    put64 (sector (1)+72, 3);
+    mirrorGpt ();
+  });
+  assert (gReads.size () == 2);
+  check (Bounds, [&] (auto) { ++pins.espBase; });
+  assert (gReads.size () == 7);
+  check (Bounds, [&] (auto) { --pins.espBlocks; });
+  assert (gReads.size () == 7);
+  check (Guid, [&] (auto) { pins.uuid[15] ^= 1; });
+  assert (gReads.size () == 7);
+  check (Records, [&] (auto) { pins.records[1] = pins.records[0]; });
+  check (RecordOverlap, [] (auto) { sector (espBase)[48] = 31; });
+  check (RecordUsed, [] (auto) { sector (espBase+31)[4095] = 1; });
   check (Ok, [] (auto p) {
     // Continue a pending LFN across a nonadjacent directory cluster.
     fatEntry (4, 17);
@@ -182,7 +253,7 @@ int testEspNext ()
   check (Name, [] (auto p) { p[160+11] = 8; });
   check (Name, [] (auto p) { p[160+11] = 16; });
   check (MissingPath, [] (auto p) { p[128] = p[160] = 0xe5; });
-  for (unsigned lba : {1U, backup, backup-2, espBase, fatBase+256, dataBase+2})
+  for (unsigned lba : {1U, backup, backup-2, espBase, espBase+30, espBase+31, fatBase+256, dataBase+2})
     check (ReadError, [=] (auto) { gFailLba = lba; });
   printf ("ESP NEXT: %u cases passed\n", cases);
   return 0;
