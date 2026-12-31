@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Offline diagnostics only. Inputs must remain immutable throughout the call.
+"""Read-only diagnostics. Inputs must remain immutable throughout the call.
 
 Supply two captures (A1 status fields and raw mailbox_v1 under 'mailbox'),
 exact manifest, payload and receipt bytes, local detached signature and PEM
@@ -21,11 +21,12 @@ require = api['require']
 
 def diagnose(*, before, after, manifest, manifest_sig, release_key, payload,
              receipt, receipt_sig, installer_key, trusted_floor, pinned_uuid,
-             image, container_bytes, record_lbas, standalone=False):
+             image, container_bytes, record_lbas, standalone=False, reread=None):
     checks = {}
     report = dict(**api['PROVIDER'], can_stage=False, checks=checks,
                   provenance=dict(status='captured', evidence='mailbox_v1',
-                                  geometry='offline image', pins='caller',
+                                  geometry='offline image' if image is not None else 'absent',
+                                  pins='caller',
                                   candidate='release', installed='installer'))
 
     def check(name, action, ready=True, missing='missing input or failed prerequisite'):
@@ -114,7 +115,12 @@ def diagnose(*, before, after, manifest, manifest_sig, release_key, payload,
     # exists. Equal lengths alone cannot establish a structurally valid boot image.
     check('size', lambda: require(m['length'] == disk['container_bytes'], 'unresolved payload/container framing'),
           m and disk)
+    if reread is not None:
+        report['provenance']['status'] = 'pinned SSH'
+        after = reread()
     for name, capture in (('before', before), ('after', after)):
+        check(name + '_power', lambda: api['check_power'](capture), type(capture) is dict
+              and capture.get('battery') is not None and capture.get('pd') is not None)
         check(name, lambda: status(capture), m and r and type(capture) is dict
               and capture.get('battery') is not None and capture.get('pd') is not None,
               'missing capture, power or authenticated inputs')

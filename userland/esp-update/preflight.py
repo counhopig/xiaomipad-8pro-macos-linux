@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Install as /usr/local/libexec/piano-esp-update with Python 3.
 
-Read-only status or verify-stdin HEX_JSON. The host authenticates the manifest.
+Read-only status, snapshot or verify-stdin HEX_JSON. The host authenticates the manifest.
 Missing mailbox ota-status fields stay null and block verification.
 """
 import hashlib
@@ -103,7 +103,7 @@ def prev_evidence(p):
                 prev_reused_loaded=reused if valid else None)
 
 
-def status():
+def status(*, raw=False):
     # Live guard counters and boot observations cannot establish installation or recovery trust.
     snapshot = None
     keys = ('target', 'root_code_sha256', 'abi', 'generation', 'guard_healthy',
@@ -117,10 +117,17 @@ def status():
     try:
         guard = service('PianoBootMailbox')['ota-status']
         result.update({k: guard.get(k) for k in keys})
+        if raw:
+            result['mailbox'] = guard.copy()
+            for key in ('boot_evidence', 'prev_boot_evidence'):
+                record = guard[key]
+                require(type(record) is bytes, key)
+                result['mailbox'][key] = record.hex()
         snapshot = guard.get("boot_evidence")
         result.update(prev_evidence(guard.get('prev_boot_evidence')))
     except UNAVAILABLE:
-        pass
+        if raw:
+            raise
     try:
         power = service('AppleSmartBattery')
         current, maximum = power['CurrentCapacity'], power['MaxCapacity']
@@ -141,6 +148,10 @@ def check(s, m):
             'guard or recovery unavailable')
     require(type(s['attempts']) is int and s['attempts'] == 0 and s['trial'] is False, 'pending boot')
     require(type(s['generation']) is int and 0 <= s['generation'] < m['generation'], 'stale generation')
+    check_power(s)
+
+
+def check_power(s):
     # Adopt the installer 30% floor (docs/INSTALL.en.md) on reported pack charge.
     require(type(s['pd']) is bool and type(s['battery']) is int and 0 <= s['battery'] <= 100
             and (s['pd'] or s['battery'] >= 30), 'unsafe or unknown power')
@@ -152,6 +163,8 @@ def verdict(m):
 
 
 def main(args):
+    if args == ['snapshot']:
+        return status(raw=True)
     if args == ['status']:
         return status()
     require(len(args) == 2 and args[0] == 'verify-stdin', 'expected status or verify-stdin HEX_JSON')

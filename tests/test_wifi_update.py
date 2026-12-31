@@ -964,6 +964,130 @@ class Plan(unittest.TestCase):
         self.run_plan('layout')
 
 
+
+class LivePlan(unittest.TestCase):
+    setUpClass = Plan.__dict__['setUpClass']
+    sign = Plan.sign
+
+    def setUp(self):
+        Plan.setUp(self)
+        self.pin = self.path / 'hosts'
+        self.pin.write_text('pin')
+        self.host = 'user@example.invalid;touch executed'
+        self.calls = self.path / 'calls'
+        self.inputs = {'release': self.args['manifest'], 'receipt': self.proof.raw,
+                       'payload': self.args['payload']}
+        for name, data in self.inputs.items():
+            (self.path / name).write_bytes(data)
+        ssh = self.path / 'ssh'
+        ssh.write_text("""#!/usr/bin/env python3
+import json, sys, os
+from pathlib import Path
+with open('calls', 'a') as log:
+    print(json.dumps(sys.argv[1:]), file=log)
+assert not sys.stdin.buffer.read()
+index = len(Path('calls').read_text().splitlines())
+print(Path(['before', 'after'][index-1]).read_text())
+sys.exit(int(os.environ['EXIT']))
+""")
+        ssh.chmod(0o755)
+        self.state = json.loads(json.dumps(self.capture, default=bytes.hex))
+
+    def invoke(self, before=None, after=None, *, offline=False, image=True,
+               calls=2, ok=False, code=0):
+        self.calls.write_text('')
+        for name, data in [('before', before), ('after', after)]:
+            if data is None:
+                data = self.state
+            (self.path / name).write_text(data if type(data) is str else json.dumps(data))
+        args = (['plan', '--before', 'before', '--after', 'after'] if offline else
+                ['live-plan', '--host', self.host, '--known-hosts', self.pin])
+        args += ['--bundle', 'payload', '--manifest', 'release', '--release-key', 'other.pem',
+                 '--receipt', 'receipt', '--installer-key', 'installer.pem', '--trusted-floor', '6',
+                 '--pinned-uuid', self.disk.uid.hex()]
+        if image:
+            args += ['--image', self.disk.image, '--container-bytes', '12288', '--record-lbas', '46', '47']
+        env = dict(os.environ, PATH=str(self.path) + os.pathsep + os.environ['PATH'], EXIT=str(code))
+        original = {p: p.stat().st_mtime_ns for p in [*self.path.iterdir(), self.disk.image]
+                    if p != self.calls}
+        proc = subprocess.run([HOST, *args], cwd=self.path, env=env, capture_output=True,
+                              input=b'never forward stdin')
+        self.assertEqual([json.loads(line) for line in self.calls.read_text().splitlines()],
+                         [['-n', '-F', '/dev/null', '-T', '-o', 'BatchMode=yes',
+                           '-o', 'StrictHostKeyChecking=yes', '-o', 'GlobalKnownHostsFile=/dev/null',
+                           '-o', 'UpdateHostKeys=no', '-o', 'UserKnownHostsFile=' + str(self.pin.resolve()),
+                           '--', self.host, '/usr/local/libexec/piano-esp-update', 'snapshot']] * calls)
+        self.assertEqual(original, {p: p.stat().st_mtime_ns for p in [*self.path.iterdir(), self.disk.image]
+                                    if p != self.calls})
+        self.assertEqual(proc.returncode, 0 if ok else 1, (proc.stdout, proc.stderr))
+        result = json.loads(proc.stdout)
+        self.assertIs(result['can_stage'], False)
+        self.assertEqual(result['write_provider'], 'unsupported')
+        self.assertIs(result['diagnostics_passed'], ok)
+        return result
+
+    def test_transport(self):
+        live = self.invoke(ok=True)
+        self.assertEqual(live['provenance']['status'], 'pinned SSH')
+        self.assertEqual(live['installed'], self.proof.fields)
+        self.assertEqual(live['checks'], self.invoke(offline=True, calls=0, ok=True)['checks'])
+        self.assertEqual(self.invoke(image=False)['checks']['layout']['status'], 'unknown')
+        self.invoke(code=1, calls=1)
+
+    def test_pin(self):
+        self.pin.unlink()
+        self.invoke(calls=0)
+        self.pin.touch()
+        self.invoke(calls=0)
+
+    def test_invalid(self):
+        raw = json.dumps(self.state)
+        for bad in ('[]', '{', raw * 2, ' ' * 4096 + raw, '{"battery":30,' + raw[1:],
+                    raw.replace('"selector":', '"selector":0,"selector":'),
+                    dict(self.state, mailbox=dict(self.state['mailbox'], boot_evidence='zz' * 96)),
+                    dict(self.state, mailbox=dict(self.state['mailbox'], extra=True))):
+            with self.subTest(reply=str(bad)[:30]):
+                self.invoke(before=bad, calls=1)
+        self.invoke(after='{}')
+        self.invoke(after=dict(self.state, write_provider='enabled'))
+
+    def test_drift(self):
+        changed = self.state['mailbox'].copy()
+        changed['prev_boot_evidence'] = changed['prev_boot_evidence'][:-2] + '11'
+        for after in (dict(self.state, mailbox=changed), dict(self.state, battery=31)):
+            self.assertIn('stable', self.invoke(after=after)['blockers'])
+
+    def test_power(self):
+        for value in (None, True, 29):
+            state = dict(self.state, battery=value)
+            result = self.invoke(state, state)
+            for name in ('before_power', 'after_power'):
+                self.assertIn(name, result['blockers'])
+        state = dict(self.state, battery=1, pd=True)
+        self.invoke(state, state, ok=True)
+
+    def test_real_snapshot_shape(self):
+        guard = self.capture['mailbox']
+        power = dict(CurrentCapacity=4, MaxCapacity=10,
+                     PowerTelemetryData=dict(AppleRawExternalConnected=True),
+                     AdapterDetails=dict(Description='PD PPS'))
+        with patch('subprocess.check_output', side_effect=[plistlib.dumps([{'ota-status': guard}]),
+                                                         plistlib.dumps([power])]) as command, patch.object(
+                Path, 'read_text', return_value='2.4.0\ncommit=' + MANIFEST['commit']):
+            state = API['main'](['snapshot'])
+        self.assertEqual([c.args[0] for c in command.call_args_list],
+                         [['/usr/sbin/ioreg', '-arc', name, '-d', '1']
+                          for name in ('PianoBootMailbox', 'AppleSmartBattery')])
+        self.assertEqual(state['mailbox'], self.state['mailbox'])
+        self.assertEqual(state['battery'], 40)
+        self.assertIs(state['pd'], True)
+        self.assertIsNone(state['recovery_ready'])
+        checks = self.invoke(state, state)['checks']
+        for name in ('receipt', 'stable', 'before_power', 'after_power'):
+            self.assertEqual(checks[name]['status'], 'pass')
+        self.assertEqual(checks['before']['status'], 'fail')
+
+
 class Device(unittest.TestCase):
     def test_unknown(self):
         for key in STATUS:

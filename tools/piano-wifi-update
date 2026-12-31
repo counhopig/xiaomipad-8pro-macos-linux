@@ -1,6 +1,6 @@
 #!/usr/bin/env -S python3 -IB
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Authenticate a signed BOOT.BIN manifest and stream over pinned SSH for verification."""
+"""Verify BOOT.BIN or diagnose an update with offline or pinned SSH snapshots."""
 import argparse
 import json
 from pathlib import Path
@@ -12,27 +12,22 @@ api = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'userland/esp-upd
 require = api['require']
 
 
-def preflight():
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument('command', choices=['preflight'])
-    parser.add_argument('--host', required=True, help='[user@]hostname')
-    parser.add_argument('--known-hosts', required=True, type=Path)
-    parser.add_argument('--bundle', required=True, type=Path)
-    parser.add_argument('--manifest', required=True, type=Path,
-                        help='JSON with matching target, version, commit, root_code_sha256, abi and '
-                             'candidate length, sha256, generation. Detached SHA256 signature at FILE.sig')
-    parser.add_argument('--release-key', required=True, type=Path, help='trusted release public key (PEM)')
-    args = parser.parse_args()
+def transport(args):
     pin = args.known_hosts.resolve(strict=True)
     require(pin.is_file() and pin.stat().st_size and not any(c.isspace() or c in "%$\"'\\" for c in str(pin)),
             'invalid known-hosts')
+    options = ['-n'] if args.command == 'live-plan' else []
+    return ['ssh', *options, '-F', '/dev/null', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+            '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'UpdateHostKeys=no',
+            '-o', f'UserKnownHostsFile={pin}', '--', args.host, HELPER]
+
+
+def preflight(args):
+    ssh = transport(args)
     with args.manifest.open('rb') as source:
         raw = source.read(4097)
     m = api['manifest'](raw)
     api['verify_signature'](raw, args.release_key, str(args.manifest) + '.sig')
-    ssh = ['ssh', '-F', '/dev/null', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-           '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'UpdateHostKeys=no',
-           '-o', f'UserKnownHostsFile={pin}', '--', args.host, HELPER]
 
     def remote(command, stream):
         output = subprocess.check_output([*ssh, *command], stdin=stream)
@@ -48,5 +43,88 @@ def preflight():
         return expected
 
 
+def read(path, limit=4096):
+    require(path.is_file(), 'local file required')
+    with path.open('rb') as source:
+        return source.read(limit + 1)
+
+
+def plan(args):
+    planner = runpy.run_path(str(Path(api['__file__']).with_name('plan.py')))
+    binding = planner['binding']
+
+    def decode(data):
+        require(len(data) <= 4096, 'oversized snapshot')
+        capture = json.loads(data.decode('utf-8'), object_pairs_hook=api['unique'])
+        require(type(capture) is dict, 'snapshot object')
+        mailbox = capture['mailbox']
+        binding['mailbox_v1'](mailbox)
+        for key, size in (('boot_evidence', 96), ('prev_boot_evidence', 48)):
+            value = mailbox[key]
+            require(type(value) is str and len(value) == 2 * size, key)
+            mailbox[key] = bytes.fromhex(value)
+            require(mailbox[key].hex() == value, key)
+        return capture
+
+    if args.command == 'live-plan':
+        ssh = transport(args)
+
+        def snapshot():
+            with subprocess.Popen([*ssh, 'snapshot'], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE) as proc:
+                data = proc.stdout.read(4097)
+                if len(data) > 4096:
+                    proc.kill()
+                    raise ValueError('oversized snapshot')
+                require(proc.wait() == 0, 'snapshot SSH failed')
+                return decode(data)
+
+        before, after, reread = snapshot(), None, snapshot
+    else:
+        before, after, reread = decode(read(args.before)), decode(read(args.after)), None
+    return json.loads(planner['diagnose'](
+        before=before, after=after, reread=reread, manifest=read(args.manifest),
+        manifest_sig=str(args.manifest) + '.sig', release_key=args.release_key,
+        payload=read(args.bundle, 240 << 20), receipt=read(args.receipt),
+        receipt_sig=str(args.receipt) + '.sig', installer_key=args.installer_key,
+        trusted_floor=args.trusted_floor, pinned_uuid=args.pinned_uuid, image=args.image,
+        container_bytes=args.container_bytes, record_lbas=args.record_lbas))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    commands = parser.add_subparsers(dest='command', required=True)
+    for name in ('preflight', 'plan', 'live-plan'):
+        sub = commands.add_parser(name, allow_abbrev=False)
+        if name != 'plan':
+            sub.add_argument('--host', required=True, help='[user@]hostname')
+            sub.add_argument('--known-hosts', required=True, type=Path)
+        else:
+            for option in ('--before', '--after'):
+                sub.add_argument(option, type=Path, required=True, help='device snapshot JSON')
+        sub.add_argument('--bundle', required=True, type=Path)
+        sub.add_argument('--manifest', required=True, type=Path, help='signed JSON with FILE.sig')
+        sub.add_argument('--release-key', required=True, type=Path, help='trusted release public key (PEM)')
+        if name != 'preflight':
+            sub.add_argument('--receipt', required=True, type=Path, help='signed JSON with FILE.sig')
+            sub.add_argument('--installer-key', required=True, type=Path)
+            sub.add_argument('--trusted-floor', required=True, type=int)
+            sub.add_argument('--pinned-uuid', required=True, help='raw partition UUID in hex order')
+            sub.add_argument('--image', type=Path, help='immutable full disk image')
+            sub.add_argument('--container-bytes', type=int)
+            sub.add_argument('--record-lbas', type=int, nargs=2)
+    args = parser.parse_args()
+    if args.command == 'preflight':
+        api['report'](lambda: preflight(args))
+        return
+    try:
+        result = plan(args)
+    except api['UNAVAILABLE'] + (RecursionError, OverflowError) as exc:
+        result = dict(**api['PROVIDER'], can_stage=False, diagnostics_passed=False,
+                      blockers=[str(exc) if type(exc) is ValueError else type(exc).__name__])
+    print(json.dumps(result, allow_nan=False))
+    raise SystemExit(0 if result['diagnostics_passed'] else 1)
+
+
 if __name__ == '__main__':
-    api['report'](preflight)
+    main()
