@@ -1800,7 +1800,7 @@ void Sm8750Camera::serveLive(uint32_t sensor)
   if (fastFell) __atomic_store_n(&gFastFellBack, 1u, __ATOMIC_RELAXED);
   // A pixel-path stream that failed without ever producing a frame: this boot goes on with the RAW path (LiveMode answers 0 from
   // now on; the provider restarts itself to advertise the RAW formats).
-  const bool pixFell = result && result->pix && !result->ok && !gLiveStatus.produced && !gPixFailed;
+  const bool pixFell = result && shouldFallBackToRaw(*result, gLiveStatus.produced) && !gPixFailed;
   if (pixFell) gPixFailed = true;
   note("abi2 live stopped sensor=%u state=%u clean=%u guard=%u smmu=%#x frames=%llu drops=%llu paced=%llu ae=%u failedStep=%d",
        sensor, gLiveStatus.state, gLiveStatus.cleanOff, gLiveStatus.guardFault, gLiveStatus.smmuFault,

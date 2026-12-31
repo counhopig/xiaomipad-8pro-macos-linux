@@ -95,7 +95,7 @@ inline const char *failureName(Failure f)
   case Failure::gdsc: return "TITAN_TOP did not power up";
   case Failure::branch: return "a clock branch did not run";
   case Failure::rcg: return "a clock source did not update";
-  case Failure::pll: return "the MCLK PLL did not lock";
+  case Failure::pll: return "MCLK PLL configuration, lock or output check failed";
   case Failure::cci: return "the CCI controller did not reset";
   case Failure::bus: return "the bus is held low";
   case Failure::idMismatch: return "the chip ID is not the expected one";
@@ -626,32 +626,52 @@ class Session {
   }
 
   // ------------------------------------------------------------------------------------------------------------- MCLK
-  // The MCLK PLL (Rivian ELU): configured only when it is not running (CONFIG_CTL words, L 0x32, standby, RESET_N | BYPASSNL), then
-  // RESET_N, RUN, LOCK_DET within 1.5 ms, the outputs, OUTCTRL. A PLL found running is used only at L 0x32 (960 MHz).
+  // Linux drivers/clk/qcom/cambistmclkcc-sm8750.c sets up Rivian ELU at probe. clk-alpha-pll.c:
+  // clk_rivian_evo_pll_configure leaves RESET_N | BYPASSNL set, alpha_pll_lucid_5lpe_disable parks
+  // in standby and alpha_pll_lucid_5lpe_enable goes straight back to RUN with RESET_N already set.
   bool pllOn()
   {
-    const uint64_t p = kMclkCc + kMclkPll;
-    const uint32_t mode = ops.rd(p), opmode = ops.rd(p + 4);
+    constexpr uint64_t p = kMclkCc + kMclkPll;
+    // SM8750 cambistmclkcc-sm8750.c, cam_bist_mclk_cc_pll0_config.
+    constexpr uint32_t config = 0x12000000u, configU = 0x00890263u, configU1 = 0x1af04237u;
+    constexpr uint32_t standby = kPllResetN | kPllBypassNl;
+    const uint32_t mode = ops.rd(p), opmode = ops.rd(p + kPllOpmode);
     if (pllRunning(mode, opmode)) return ops.rd(p + kPllRivianL) == 0x32;
-    if (!(mode & kPllLockDet)) {
-      put(p + 0x1c, 0x12000000, "MCLK PLL0 CONFIG_CTL");
-      put(p + 0x20, 0x00890263, "MCLK PLL0 CONFIG_CTL_U");
-      put(p + 0x24, 0x1af04237, "MCLK PLL0 CONFIG_CTL_U1");
+    if (opmode || (mode & (kPllLockDet | kPllOutctrl))) return false;
+    const auto configured = [&]() {
+      return ops.rd(p + kPllRivianL) == 0x32 && !ops.rd(p + 0x18) && !ops.rd(p + 0x28) &&
+             ops.rd(p + 0x1c) == config && ops.rd(p + 0x20) == configU && ops.rd(p + 0x24) == configU1;
+    };
+    if ((mode & standby) != standby || !configured()) {
+      if (mode & standby) {
+        put(p, mode & ~standby, "MCLK PLL0 MODE: assert reset before configure");
+        if (ops.rd(p) & standby) return false;
+      }
+      put(p + 0x18, 0, "MCLK PLL0 USER_CTL_U");
+      put(p + 0x28, 0, "MCLK PLL0 CONFIG_CTL_U2");
+      put(p + 0x1c, config, "MCLK PLL0 CONFIG_CTL");
+      put(p + 0x20, configU, "MCLK PLL0 CONFIG_CTL_U");
+      put(p + 0x24, configU1, "MCLK PLL0 CONFIG_CTL_U1");
       put(p + kPllRivianL, 0x32, "MCLK PLL0 L_VAL: 0x32 (960 MHz)");
-      put(p + 4, 0, "MCLK PLL0 OPMODE: standby");
-      put(p, (ops.rd(p) & ~7u) | 6u, "MCLK PLL0 MODE: RESET_N | BYPASSNL");
-      if (ops.rd(p + 0x1c) != 0x12000000 || ops.rd(p + 0x20) != 0x00890263 || ops.rd(p + 0x24) != 0x1af04237 ||
-          ops.rd(p + kPllRivianL) != 0x32 || ops.rd(p + kPllOpmode) || (ops.rd(p) & 7u) != (kPllResetN | kPllBypassNl))
-        return false;
+      put(p + kPllOpmode, 0, "MCLK PLL0 OPMODE: standby");
+      put(p, ops.rd(p) | standby, "MCLK PLL0 MODE: RESET_N | BYPASSNL");
+      if (!configured() || ops.rd(p + kPllOpmode) || (ops.rd(p) & 7u) != standby) return false;
       u_.pllConfigured = true;
     }
     u_.pll = true;
-    put(p, ops.rd(p) | 4u, "MCLK PLL0 MODE: RESET_N");
-    put(p + 4, 1, "MCLK PLL0 OPMODE: run");
-    if (!poll(p, kPllLockDet, kPllLockDet, 1500)) return false;
-    put(p + kPllRivianUserCtl, ops.rd(p + kPllRivianUserCtl) | 7u, "MCLK PLL0 USER_CTL: outputs on");
-    return put(p, ops.rd(p) | kPllOutctrl, "MCLK PLL0 MODE: OUTCTRL") && pllRunning(ops.rd(p),ops.rd(p + kPllOpmode)) &&
-           (ops.rd(p + kPllRivianUserCtl) & kPllOutputs) == kPllOutputs;
+    put(p + kPllOpmode, 1, "MCLK PLL0 OPMODE: run");
+    if (!poll(p, kPllLockDet, kPllLockDet, kPllLockUs)) return false;
+    put(p + kPllRivianUserCtl, ops.rd(p + kPllRivianUserCtl) | kPllOutputs, "MCLK PLL0 USER_CTL: outputs on");
+    if (!put(p, ops.rd(p) | kPllOutctrl, "MCLK PLL0 MODE: OUTCTRL")) return false;
+    // LOCK_DET alone (e.g. c0000006) does not confirm the outputs. Bound their readback separately.
+    for (unsigned waited = 0;; ++waited) {
+      r_.lastValue = ops.rd(p);
+      if (pllRunning(r_.lastValue, ops.rd(p + kPllOpmode)) &&
+          (ops.rd(p + kPllRivianUserCtl) & kPllOutputs) == kPllOutputs) return true;
+      // Reuse clk-alpha-pll.c wait_for_pll's 1 us sampling interval for this local output check.
+      if (waited >= kPllLockUs) return false;
+      ops.udelay(1);
+    }
   }
   void pllOff()
   {
@@ -674,7 +694,12 @@ class Session {
     u_.mclkWords[2] = ops.rd(rcg + kRcgN);
     u_.mclkWords[3] = ops.rd(rcg + kRcgD);
     if (rear_ && opt.mclk24) {
-      if (!pllOn()) return fail(step, Failure::pll);
+      if (!pllOn()) {
+        const uint64_t p = kMclkCc + kMclkPll;
+        ops.note("MCLK PLL0 failed: mode %08x op %x L %#x user %08x", ops.rd(p), ops.rd(p + kPllOpmode),
+                 ops.rd(p + kPllRivianL), ops.rd(p + kPllRivianUserCtl));
+        return fail(step, Failure::pll);
+      }
       // 24 MHz = 960 MHz / 10 x 1/4: source 3, half divider 19, dual-edge M/N with M 1, N 4 (N reg ~(N - M), D reg ~clamp(N, M, 2 (N - M))).
       const uint32_t m = 1, nn = 4, mask = 0xff, nReg = ~(nn - m) & mask, dReg = ~nn & mask;
       u_.mclkRcg = true;

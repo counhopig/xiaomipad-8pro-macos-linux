@@ -347,7 +347,7 @@ struct StreamResult {
   uint32_t readExposure = 0, readGain = 0;
   SensorResult sensor;
   // The pixel path (CameraPix.h): what it found and where its controls ended.
-  bool pix = false;
+  bool pix = false, pixAttempted = false;
   uint32_t csidFullVersion = 0, tfeFullVersion = 0, pixErrFirst = 0;
   unsigned pixSlots = 0, pixNoSlot = 0, pixUnarmed = 0, pixUpdates = 0;
   uint32_t pixRed = pix::kGainUnity, pixBlue = pix::kGainUnity, pixDigital = pix::kGainUnity;
@@ -365,6 +365,12 @@ struct StreamResult {
   uint16_t burstReg = 0;            // the register a failed run started at, or the one that read back otherwise
   uint8_t burstWrote = 0, burstRead = 0;
 };
+
+inline bool shouldFallBackToRaw(const StreamResult &result, uint64_t produced)
+{
+  // Both the shared CAMCC PLL and the pixel-only TFE PLL report step 303.
+  return result.pixAttempted && !result.ok && !produced;
+}
 
 // The pixel path's branches in their enable order: the full CSID's two, the TFE's six (pix::TfeFacts), then the other two TFEs'
 // CAMNOC branches (the reference enables all three; ours are not waited on).
@@ -971,7 +977,10 @@ class Stream {
         return fail(kStepL3Clocks, StreamFailure::branch, kL3Branches[i].name);
     }
     if (stopHere(kStepL3Clocks)) return false;
-    if (pixOn() && !pixClocksOn()) return false;
+    if (pixOn()) {
+      r_.pixAttempted = true;
+      if (!pixClocksOn()) return false;
+    }
 
     ops.step(kStepL3Versions, "CSID-lite0 and TFE-lite0 HW_VERSION");
     r_.csidVersion = ops.rd(kCsidLite0);
