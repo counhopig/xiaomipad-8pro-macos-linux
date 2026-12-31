@@ -16,10 +16,13 @@ int main(void)
     while ((hi = getchar()) != EOF) {
         if ((lo = getchar()) == EOF) return 1;
         size_t n = hi * 256 + lo;
-        uint8_t *p = malloc(n ? n : 1);
+        int a = getchar(), b = getchar();
+        if (a == EOF || b == EOF) return 1;
+        size_t capacity = a * 256 + b;
+        uint8_t *p = malloc(capacity ? capacity : 1);
         if (!p || fread(p, 1, n, stdin) != n) return 1;
-        enum nat_result r = nat_frame(p, &n);
-        putchar(r == NAT_DROP ? 'D' : r == NAT_REPLY ? 'R' : r == NAT_DHCP ? 'H' : '?');
+        enum nat_result r = nat_frame(p, &n, capacity);
+        putchar(r == NAT_DROP ? 'D' : r == NAT_REPLY ? 'R' : '?');
         putchar(n >> 8);
         putchar(n & 255);
         if (fwrite(p, 1, n, stdout) != n) return 1;
@@ -116,13 +119,95 @@ for length in (0, 19, 20, 27, 32, 65535):
 for flags in (1, 0x2000, 0x8000, 0x1fff):
     drop(ipv4(body, flags=flags))
 
-boot = b"\x01\x01\x06" + bytes(25) + GUEST + bytes(202) + bytes.fromhex("63825363350101ff")
-udp = pack("!HHHH", 68, 67, 8 + len(boot), 0) + boot
-pseudo = ZERO + BCAST[:4] + pack("!HH", 17, len(udp))
-for packet in (udp, replace(udp, 6, checksum(pseudo + udp))):
-    discover = ipv4(packet, ZERO, BCAST[:4], proto=17, eth=BCAST + GUEST)
-    cases.append((discover, b"H", discover))
-    drop(ipv4(packet, OTHER, RIP, proto=17), ipv4(packet, ZERO, OTHER, proto=17))
+ALL = BCAST[:4]
+COOKIE = bytes.fromhex("63825363")
+XID = 0x89abcdef
+
+
+def option(code, data):
+    return bytes([code, len(data)]) + data
+
+
+def message(kind):
+    return option(53, bytes([kind]))
+
+
+def bootp(opts, xid=XID, flags=0, ci=ZERO, yi=ZERO, si=ZERO, op=1):
+    return (pack("!BBBBIHH", op, 1, 6, 0, xid, 0, flags) + ci + yi + si + ZERO
+            + GUEST + bytes(202) + COOKIE + opts)
+
+
+def datagram(payload, src, dst, reply=False, checked=True):
+    ports = (67, 68) if reply else (68, 67)
+    udp = pack("!HHHH", *ports, len(payload) + 8, 0) + payload
+    pseudo = src + dst + pack("!HH", 17, len(udp))
+    value = checksum(pseudo + udp)
+    return replace(udp, 6, b"\xff\xff" if value == bytes(2) else value) if checked else udp
+
+
+def client(opts, xid=XID, flags=0, ci=ZERO, dst=ALL, checked=True):
+    udp = datagram(bootp(opts, xid, flags, ci), ci, dst, checked=checked)
+    return ipv4(udp, ci, dst, proto=17, eth=(BCAST if dst == ALL else ROUTER) + GUEST)
+
+
+server = option(54, RIP)
+address = option(50, GIP)
+discover = message(1) + b"\xff"
+request = message(3)
+lease = (option(51, pack("!I", 3600)) + option(1, bytes([255, 255, 255, 0]))
+         + option(3, RIP) + option(6, RIP))
+
+
+def expect(frame, kind, dst, xid=XID, flags=0, ci=ZERO):
+    opts = message(kind) + server + (b"" if kind == 6 else lease) + b"\xff"
+    yi, si = (ZERO, ZERO) if kind == 6 else (GIP, RIP)
+    payload = bootp(opts, xid, flags, ci, yi, si, 2).ljust(300, b"\0")
+    udp = datagram(payload, RIP, dst, reply=True)
+    eth = (BCAST if dst == ALL else GUEST) + ROUTER
+    cases.append((frame, b"R", ipv4(udp, RIP, dst, ttl=64, proto=17, eth=eth)))
+
+
+expect(client(discover), 2, GIP)
+# This xid yields a zero UDP checksum, encoded as all ones (RFC 768).
+expect(client(discover, 0xa84f), 2, GIP, 0xa84f)
+assert cases[-1][2][40:42] == b"\xff\xff"
+expect(client(discover, checked=False), 2, GIP)
+expect(client(discover, 42, 0x8000), 2, ALL, 42, 0x8000)
+expect(client(b"\0" + message(1) + option(55, b"\x01\x03\x06") + b"\0\xff" + bytes(80)), 2, GIP)
+expect(client(discover.ljust(1232, b"\0")), 2, GIP)
+drop(client(discover.ljust(1233, b"\0")))
+drop(client(message(1) + server + b"\xff"))
+expect(client(request + server + address + b"\xff", flags=0x8000), 5, ALL, flags=0x8000)
+expect(client(request + address + b"\xff"), 5, GIP)
+for dst in (RIP, ALL):
+    expect(client(request + b"\xff", ci=GIP, dst=dst), 5, GIP, ci=GIP)
+expect(client(request + b"\xff", flags=0x8000, ci=GIP), 5, GIP, flags=0x8000, ci=GIP)
+expect(client(request + option(50, OTHER) + server + b"\xff"), 6, ALL)
+expect(client(request + option(50, OTHER) + b"\xff"), 6, ALL)
+# Keep a valid source while exercising an incorrect renewal ciaddr.
+bad = bootp(request + b"\xff", ci=OTHER)
+expect(ipv4(datagram(bad, GIP, RIP), proto=17), 6, ALL)
+for ip in (GIP, OTHER):
+    drop(client(request + option(50, ip) + option(54, OTHER) + b"\xff"))
+
+valid = request + address + server + b"\xff"
+for i in range(len(valid)):
+    drop(client(valid[:i]), client(valid[:i]) + valid[i:])
+for opts in (b"\xff", b"\0\0", b"\x35\0\xff", b"\x35\x02\x01\0\xff",
+             message(1) + discover, request + address + valid[3:], request + server + valid[3:],
+             request + b"\xff", request + server + b"\xff", message(1) + b"\x37\xff\xff",
+             message(1) + option(52, b"\x01") + b"\xff"):
+    drop(client(opts))
+for kind in (0, 2, 4, 5, 6, 7, 8, 255):
+    drop(client(message(kind) + b"\xff"))
+for size in (1, 3, 5, 255):
+    for code in (50, 54):
+        data = (GIP if code == 50 else RIP).ljust(size, b"\0")[:size]
+        drop(client(request + (address if code == 54 else b"") + option(code, data) + b"\xff"))
+drop(client(valid, ci=GIP), client(discover, ci=GIP))
+udp = datagram(bootp(discover), ZERO, ALL, checked=False)
+drop(ipv4(udp, OTHER, RIP, proto=17), ipv4(udp, ZERO, OTHER, proto=17),
+     ipv4(replace(udp, 32, OTHER), ZERO, RIP, proto=17))
 # Leave the UDP checksum zero to isolate BOOTP op, htype and hlen.
 for offset, value in ((8, 2), (9, 2), (10, 5)):
     drop(ipv4(replace(udp, offset, bytes([value])), ZERO, RIP, proto=17))
@@ -135,9 +220,18 @@ with TemporaryDirectory() as tmp:
     src = Path(__file__).resolve().parents[1] / "gunyah"
     exe = Path(tmp) / "nat"
     run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-         "-fno-sanitize-recover=all", "-I", src, src / "frame.c", "-x", "c", "-", "-o", exe],
+         "-fno-sanitize-recover=all", "-I", src, src / "frame.c", src / "dhcp.c", "-x", "c", "-", "-o", exe],
         input=DRIVER.encode(), check=True)
-    stream = b"".join(pack("!H", len(frame)) + frame for frame, _, _ in cases)
+    # Exercise drops with both exact ASan bounds and ample reply space.
+    roomy = [(frame, status, expected) for frame, status, expected in cases
+             if status == b"D" and len(frame) < 342 and frame[23:24] == b"\x11"]
+    stream = b"".join(pack("!HH", len(frame), max(len(frame), len(expected))) + frame
+                      for frame, _, expected in cases)
+    stream += b"".join(pack("!HH", len(frame), 342) + frame for frame, _, _ in roomy)
+    cases.extend(roomy)
+    short = client(discover)
+    stream += pack("!HH", len(short), 341) + short
+    drop(short)
     output = check_output([exe], input=stream, timeout=15)
 
 for i, (frame, status, expected) in enumerate(cases):
@@ -146,7 +240,12 @@ for i, (frame, status, expected) in enumerate(cases):
         raise AssertionError(f"case {i}, input {frame.hex()}, expected {record.hex()}, "
                              f"got {output[:len(record)].hex()}")
     if status == b"R" and expected[12:14] == b"\x08\x00":
-        assert checksum(output[17:37]) == checksum(output[37:len(record)]) == bytes(2)
+        assert checksum(output[17:37]) == bytes(2)
+        body = output[37:len(record)]
+        if output[26] == 17:
+            assert body[6:8] != bytes(2)
+            body = output[29:37] + pack("!HH", 17, len(body)) + body
+        assert checksum(body) == bytes(2)
     output = output[len(record):]
 assert not output
 print(f"gh-nat passed {len(cases)} wire cases")
