@@ -271,9 +271,15 @@ LOOP = r"""
 #include <unistd.h>
 
 static int control, ports[4];
-static unsigned char tick;
+static unsigned tick, millis;
 
 static int stream_fd = -1, blocked_sends;
+
+static int writes_blocked(void)
+{
+    return tick == 162 || millis == 166300 || tick == 167 ||
+           millis == 172000 || millis == 173000;
+}
 
 ssize_t test_send(int fd, const void *data, size_t size, int flags)
 {
@@ -282,9 +288,9 @@ ssize_t test_send(int fd, const void *data, size_t size, int flags)
 #ifdef __linux__
         assert(flags & MSG_NOSIGNAL);
 #endif
-        if (tick == 162 || tick == 164) {
+        if (writes_blocked() || tick == 164) {
             if (tick == 162) blocked_sends++;
-            errno = tick == 162 ? EAGAIN : EPIPE;
+            errno = tick == 164 ? EPIPE : EAGAIN;
             return -1;
         }
         if (tick == 163) {
@@ -305,15 +311,19 @@ ssize_t test_recv(int fd, void *data, size_t size, int flags)
         errno = reads++ ? EAGAIN : EINTR;
         return -1;
     }
-    if (fd == stream_fd && tick == 167) {
+    if (fd == stream_fd && millis == 166100) {
         errno = ECONNRESET;
         return -1;
     }
-    return recv(fd, data, size, flags);
+    ssize_t n = recv(fd, data, size, flags);
+    if (fd == stream_fd && writes_blocked() && !n) assert(write(control, "E", 1) == 1);
+    return n;
 }
 
 int test_poll(struct pollfd *fds, nfds_t n, int timeout)
 {
+    assert(timeout >= 0 && timeout <= 100);
+    if (!millis) assert(timeout == 100);  // No TCP deadlines yet.
     static int interrupted;
     if (!interrupted) {
         interrupted = 1;
@@ -324,14 +334,25 @@ int test_poll(struct pollfd *fds, nfds_t n, int timeout)
         if (fds[i].fd < 0) continue;
         int flags = fcntl(fds[i].fd, F_GETFL);
         assert(flags >= 0 && (flags & O_NONBLOCK));
-        if (fds[i].fd == stream_fd && tick == 162)
+        if (fds[i].fd == stream_fd && tick == 3911 && fds[i].events == POLLIN) {
+            fds[i].revents = POLLHUP;
+            return 1;
+        }
+        if (fds[i].fd == stream_fd && writes_blocked())
             fds[i].events &= ~POLLOUT;
         if (fds[i].events == POLLOUT && tick >= 150 && tick <= 160)
             fds[i].fd = -1;
     }
-    int ready = poll(fds, n, timeout);
+    if (millis == 168249) assert(timeout == 1);
+    // Let control datagrams advance the fake clock without real sleeps.
+    struct pollfd watched[2 + UDP_SLOTS + TCP_SLOTS];
+    assert(n + 1 == sizeof watched / sizeof *watched);
+    memcpy(watched, fds, n * sizeof *fds);
+    watched[n] = (struct pollfd){control, POLLIN, 0};
+    int ready = poll(watched, n + 1, timeout);
+    memcpy(fds, watched, n * sizeof *fds);
     for (nfds_t i = 1; i < n; i++) {
-        if (fds[i].fd == stream_fd && tick == 168 && (fds[i].revents & POLLIN))
+        if (fds[i].fd == stream_fd && millis == 166200 && (fds[i].revents & POLLIN))
             fds[i].revents = POLLHUP;
         if (fds[i].events != POLLOUT || !fds[i].revents) continue;
         // Require SO_ERROR even if poll reports only writability on refusal.
@@ -363,7 +384,7 @@ int test_connect(int fd, const struct sockaddr *addr, socklen_t len)
 int test_clock(clockid_t id, struct timespec *t)
 {
     if (id != CLOCK_MONOTONIC) abort();
-    *t = (struct timespec){.tv_sec = tick};
+    *t = (struct timespec){.tv_sec = tick, .tv_nsec = (millis % 1000) * 1000000};
     return 0;
 }
 
@@ -400,13 +421,14 @@ static int stop(void)
         assert(blocked_sends == 1);
         blocked_sends = 0;
     }
-    if (read(control, &tick, 1) != 1 || tick == 255) return 1;
+    if (read(control, &millis, sizeof millis) != sizeof millis) return 1;
+    tick = millis / 1000;
     unsigned char n = count();
     if (write(control, &n, 1) != 1) abort();
     return 0;
 }
 
-// Inspect retained retransmit bytes, which are not yet exposed on the wire.
+// Inspect retained bytes and deadline rounding after a partial ACK.
 static void partial_ack(int guest)
 {
     static const uint8_t frame[] = {PARTIAL_ACK};
@@ -422,6 +444,9 @@ static void partial_ack(int guest)
     tcp_out(flows, frame, sizeof frame, 0, guest);
     assert(f->snd_una == 0 && f->snd_nxt == 2 && f->peer_win == 4096);
     assert(!memcmp(f->flight, "45", 2));
+    assert(tcp_timeout(f, 0, 100) == 100);
+    assert(tcp_timeout(f, 210999999, 100) == 40);
+    assert(tcp_timeout(f, 250000000, 100) == 0);
     assert(tcp_interest(f) == 0);
     f->queued = 1;
     assert(tcp_interest(f) == POLLOUT);
@@ -473,7 +498,7 @@ def segment(flags, seq=0xffffffff, ack=0, sport=4100, dst=PUBLIC, port=7009,
     return ipv4(replace(body, 16, check), src, dst, proto=6, **kwargs)
 
 
-def tcp(stack, guest, server, tick, barrier, base):
+def tcp(stack, guest, server, ctrl, tick, barrier, base):
     def expect(flags, seq=0, ack=0, **kwargs):
         assert guest.recv(2048) == segment(flags, seq, ack, reply=True, **kwargs)
 
@@ -525,8 +550,16 @@ def tcp(stack, guest, server, tick, barrier, base):
     guest.send(segment(16, seq=0, ack=1200))
     guest.send(segment(16, seq=1, ack=1461, sport=4101))
     barrier()
-    tick(145)
+    tick(136.249)
     barrier()
+    tick(136.250)
+    retries = {
+        segment(18, isn, 0, sport=port, reply=True, opts=bytes.fromhex("020405b4"))
+        for isn, port in [(1200, 4100), (1460, 4101)]}
+    assert {guest.recv(2048) for _ in range(2)} == retries
+    barrier()
+    tick(145)
+    assert {guest.recv(2048) for _ in range(2)} == retries
     assert tick(145) == base + 2
     tick(146)
     assert {guest.recv(2048) for _ in range(2)} == {
@@ -596,7 +629,9 @@ def tcp(stack, guest, server, tick, barrier, base):
     expect(24, 2, data=b"67890")
     guest.send(segment(16, 0, 7))
     peer.shutdown(socket.SHUT_WR)
-    expect(20, 7)
+    expect(17, 7)
+    guest.send(segment(4, 0))
+    barrier()
     assert tick(161) == base
 
     # Echo a nonperiodic byte stream over many MSS-sized segments. Compare
@@ -633,7 +668,7 @@ def tcp(stack, guest, server, tick, barrier, base):
     tick(162)
     for pos in range(0, 16385, 1024):
         data = stream[pos:pos + 1024] if pos != 15360 else stream[pos:pos + 1100]
-        guest.send(segment(24, pos, data=data))
+        guest.send(segment(25 if pos == 15360 else 24, pos, data=data))
         nxt = min(16384, pos + len(data))
         expect(16, ack=nxt, window=16384 - nxt)
     assert not select([peer], [], [], 0)[0]
@@ -672,14 +707,205 @@ def tcp(stack, guest, server, tick, barrier, base):
     assert tick(166) == base
 
     # Exercise fatal recv and HUP alone without relying on POLLERR.
-    for fault in (167, 168):
+    for fault in (166.100, 166.200):
         peer = start()
         guest.send(segment(16, 0))
         barrier()
         tick(fault)
         peer.sendall(b"x")
-        expect(20)
+        if fault == 166.100:
+            expect(20)
+        else:
+            expect(24, data=b"x")  # HUP alone still delivers readable data.
+            guest.send(segment(4, 0))
+            barrier()
         assert tick(fault) == base
+
+    # Guest FIN with queued payload. Force EAGAIN until both sides close.
+    for block, drain, persist in ((166.300, 166.301, False), (167, 168, True)):
+        peer = start()
+        guest.send(segment(16, 0))
+        barrier()
+        tick(block)
+        guest.send(segment(17, 0, data=b"tail"))
+        expect(16, ack=5, window=16380)
+        assert not select([peer], [], [], 0)[0]
+        peer.sendall(b"reply")
+        expect(24, ack=5, data=b"reply", window=16380)
+        peer.shutdown(socket.SHUT_WR)
+        guest.send(segment(16, 5, 5))
+        assert ctrl.recv(1) == b"E"  # NAT saw EOF while writes were still blocked.
+        if persist:
+            guest.send(segment(16, 5, 5, window=0))
+        barrier()
+        tick(drain)
+        assert read_exact(peer, 4) == b"tail" and peer.recv(1) == b""
+        if persist:
+            expect(16, 4, 5, window=16380)  # Persist probe before POLLOUT.
+            expect(16, 5, 5)  # Drain reopens our window, but FIN still needs credit.
+            barrier()
+            guest.send(segment(16, 5, 5, window=1))
+        expect(17, 5, 5)
+        guest.send(segment(16, 5, 6))
+        barrier()
+        assert tick(drain) == base
+        guest.send(segment(16, 5, 6))
+        expect(4, 6)
+
+    # A gap cannot close the stream. Duplicate FIN consumes no extra byte.
+    peer = start(initial=0xfffffffe)
+    guest.send(segment(16))
+    guest.send(segment(17, 1))
+    expect(16, ack=0xffffffff)
+    for _ in range(2):
+        guest.send(segment(17))
+        expect(16)
+    assert peer.recv(1) == b""
+    peer.sendall(b"remaining")
+    expect(24, data=b"remaining")
+    peer.close()
+    barrier()
+    tick(168.249)
+    barrier()
+    tick(168.250)
+    expect(24, data=b"remaining")
+    guest.send(segment(16, 0, 3))
+    barrier()
+    tick(168.500)
+    expect(24, 3, data=b"aining")
+    tick(168.999)
+    barrier()
+    tick(169)
+    expect(24, 3, data=b"aining")
+    guest.send(segment(16, 0, 9))
+    expect(17, 9)
+    tick(169.250)
+    expect(17, 9)
+    guest.send(segment(16, 0, 10))
+    barrier()
+    assert tick(169.500) == base
+
+    # Host half-close, lost FIN, then more guest data after FIN_WAIT_2.
+    peer = start()
+    guest.send(segment(16, 0))
+    peer.shutdown(socket.SHUT_WR)
+    expect(17)
+    tick(169.750)
+    expect(17)
+    guest.send(segment(16, 0, 1))
+    barrier()
+    tick(170)
+    guest.send(segment(24, 0, 1, data=b"last"))
+    expect(16, 1, 4)
+    assert read_exact(peer, 4) == b"last"
+    final = segment(17, 4, 1)
+    guest.send(final)
+    expect(16, 1, 5)
+    assert peer.recv(1) == b""
+    guest.send(segment(17, 3, 1))  # Wrong FIN end sequence in TIME_WAIT.
+    barrier()
+    guest.send(segment(4, 5))
+    guest.send(syn)
+    guest.send(segment(16, 5, 1))
+    barrier()
+    assert not select([server], [], [], 0)[0]
+    tick(171)
+    guest.send(final)
+    expect(16, 1, 5)
+
+    # Crossed FINs retain the local FIN until acknowledged.
+    peer = start(4101)
+    guest.send(segment(16, 0, sport=4101))
+    peer.shutdown(socket.SHUT_WR)
+    expect(17, sport=4101)
+    guest.send(segment(17, 0, sport=4101))
+    expect(16, 1, 1, sport=4101)
+    assert peer.recv(1) == b""
+    tick(171.250)
+    expect(17, 0, 1, sport=4101)
+    guest.send(segment(16, 1, 1, sport=4101))
+    barrier()
+    # Hold the final payload across TIME_WAIT (ACK 1) and CLOSING (ACK 0).
+    for when, port, ack in ((172, 4102, 1), (173, 4103, 0)):
+        before = tick(when - 0.001)
+        peer = start(port)
+        guest.send(segment(16, 0, sport=port))
+        peer.shutdown(socket.SHUT_WR)
+        expect(17, sport=port)
+        tick(when)
+        guest.send(segment(17, 0, ack, sport=port, data=b"end"))
+        expect(16, 1, 4, sport=port, window=16381)
+        barrier()
+        assert not select([peer], [], [], 0)[0]
+        assert tick(when) == before + 1
+        tick(when + 0.001)
+        expect(16, 1, 4, sport=port)
+        assert read_exact(peer, 3) == b"end" and peer.recv(1) == b""
+        if not ack:
+            guest.send(segment(16, 4, 1, sport=port))
+        barrier()
+        assert tick(when + 0.001) == before
+
+    tick(230.999)
+    guest.send(syn)
+    guest.send(segment(17, 0, 1, sport=4101))
+    expect(16, 1, 1, sport=4101)
+    barrier()
+    tick(231)
+    guest.send(final)
+    expect(4, 1)
+    tick(290.999)
+    guest.send(segment(17, 0, 1, sport=4101))
+    expect(4, 1, sport=4101)
+    barrier()
+    base -= 64  # All UDP mappings have expired.
+    assert tick(291) == base
+
+    peer = start()
+    guest.send(segment(16, 0, window=0))
+    peer.sendall(b"lost")
+    barrier()
+    tick(291.250)
+    expect(16, 0xffffffff)
+    guest.send(segment(16, 0))
+    expect(24, data=b"lost")
+    now = 291.250
+    for delay in (0.250, 0.500, 1, 2, 4, 4):
+        now += delay
+        tick(now - 0.001)
+        guest.send(segment(16, 0))  # Duplicate ACK must not defer retry.
+        barrier()
+        tick(now)
+        expect(24, data=b"lost")
+    tick(now + 3.999)
+    barrier()
+    tick(now + 4)
+    expect(20, 4)
+    assert peer.recv(1) == b""
+    assert tick(310) == base
+
+    peer = start()
+    guest.send(segment(16, 0))
+    barrier()
+    tick(2109.999)
+    guest.send(segment(24, 0, data=b"x"))
+    expect(16, ack=1)
+    assert peer.recv(1) == b"x"
+    tick(3909.998)
+    barrier()
+    tick(3909.999)
+    expect(20, ack=1)
+    assert peer.recv(1) == b""
+    assert tick(3910) == base
+
+    # A persistent HUP without readable data or EOF must not spin.
+    peer = start()
+    guest.send(segment(16, 0))
+    barrier()
+    tick(3911)
+    expect(20)
+    assert peer.recv(1) == b""
+    assert tick(3912) == base
 
     peer = start(opts=bytes.fromhex("020404b0"), isn=1200)
     alt = socket.inet_aton("93.184.216.35")
@@ -690,19 +916,44 @@ def tcp(stack, guest, server, tick, barrier, base):
     guest.send(segment(16, seq=0, ack=1201))
     guest.send(segment(18, seq=0, dst=alt))
     barrier()
-    tick(178)
+    tick(3922)
     expect(20, dst=alt)
     assert second.recv(1) == b""
     guest.send(segment(4, seq=0))
     assert peer.recv(1) == b""
-    assert tick(178) == base
+    assert tick(3922) == base
+
+    # Only host traffic refreshes this flow before its original idle deadline.
+    peer = start()
+    guest.send(segment(16, 0))
+    barrier()
+    tick(5721)
+    peer.sendall(b"host")
+    expect(24, data=b"host")
+    tick(5722)
+    expect(24, data=b"host")
+    guest.send(segment(4, 0))
+    assert peer.recv(1) == b""
+    assert tick(5722) == base
+
+    # Persist cannot exhaust retries, but a silent peer still expires.
+    peer = start()
+    guest.send(segment(16, 0, window=0))
+    barrier()
+    for delay in (0.250, 0.750, 1.750, 3.750, 7.750, 11.750, 15.750):
+        tick(5722 + delay)
+        expect(16, 0xffffffff)
+    tick(7522)
+    expect(20)
+    assert peer.recv(1) == b""
+    assert tick(7522) == base
 
     for i in range(64):
         start(4200 + i)
     guest.send(syn)
     barrier()
     assert not select([server], [], [], 0)[0]
-    assert tick(178) == base + 64
+    assert tick(7522) == base + 64
 
 
 def relay(stack, exe, guest, child, ctrl, command, a, b, server, refused):
@@ -716,7 +967,7 @@ def relay(stack, exe, guest, child, ctrl, command, a, b, server, refused):
                  pass_fds=fds)
 
     def tick(t):
-        ctrl.send(bytes([t]))
+        ctrl.send(pack("=I", round(t * 1000)))
         return ctrl.recv(1)[0]
 
     def barrier():
@@ -873,7 +1124,7 @@ def relay(stack, exe, guest, child, ctrl, command, a, b, server, refused):
         barrier()
         assert tick(125) == base + 64
         tick(126)
-        tcp(stack, guest, server, tick, barrier, base + 64)
+        tcp(stack, guest, server, ctrl, tick, barrier, base + 64)
         ask(query)  # Stop with a pending request. Helper checks all fds on exit.
         ctrl.send(b"\xff")
         assert proc.wait(timeout=3) == 0
@@ -900,3 +1151,4 @@ print("gh-nat passed connected UDP relay, filtering, expiry, capacity and teardo
 print("gh-nat passed DNS local records, relay, filtering, truncation and expiry")
 print("gh-nat passed TCP handshake, refusal, reset, filtering, expiry and capacity")
 print("gh-nat passed TCP streams, wrap, overlap, ACK bounds, flow control and abort")
+print("gh-nat passed TCP retransmission, persist, FIN, TIME_WAIT and idle expiry")

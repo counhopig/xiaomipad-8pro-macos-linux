@@ -75,6 +75,7 @@ static void release(struct flow *f)
 {
     if (f->fd >= 0) close(f->fd);
     f->fd = -1;
+    f->state = CLOSED;
 }
 
 static void refuse(struct flow *f, int guest)
@@ -83,12 +84,60 @@ static void refuse(struct flow *f, int guest)
     release(f);
 }
 
+// Stage 13g policy. One segment in flight, 250 ms to 4 s, six retries.
+#define MS 1000000ULL
+#define IDLE (1800000 * MS)
+#define LINGER (60000 * MS)
+
+int tcp_timeout(const struct flow *f, uint64_t now, int limit)
+{
+    if (f->state == CLOSED) return limit;
+    uint64_t next = f->expires;
+    if (f->retry && f->retry < next) next = f->retry;
+    if (next <= now) return 0;
+    uint64_t delay = (next - now + MS - 1) / MS;
+    return delay < (unsigned)limit ? (int)delay : limit;
+}
+
+static int receiving(const struct flow *f)
+{
+    return f->state == ESTABLISHED || f->state == CLOSE_WAIT;
+}
+
+static void arm(struct flow *f, uint64_t now)
+{
+    f->attempts = 0;
+    f->retry = f->snd_nxt != f->snd_una || (receiving(f) && !f->peer_win)
+               ? now + 250 * MS : 0;
+}
+
+static void retransmit(struct flow *f, int guest, uint64_t now)
+{
+    uint32_t seq = f->snd_una;
+    size_t len = f->snd_nxt - seq;
+    int flags = ACK;
+    if (!len) {
+        // Probe for a lost window update without consuming sequence space.
+        seq--;
+    } else {
+        if (f->attempts == 6) {
+            refuse(f, guest);
+            return;
+        }
+        flags |= f->state == SYN_RCVD ? SYN : receiving(f) ? PSH : FIN;
+        if (!(flags & PSH)) len = 0;
+    }
+    emit(guest, f->tuple, flags, seq, f->rcv_nxt, TCP_QUEUE - f->queued, f->flight, len);
+    if (f->attempts < 6) f->attempts++;
+    f->retry = now + ((250 * MS) << (f->attempts < 4 ? f->attempts : 4));
+}
+
 int tcp_interest(const struct flow *f)
 {
     if (f->state == CONNECTING) return POLLOUT;
-    if (f->state != ESTABLISHED) return 0;
+    if (f->state == CLOSED) return 0;
     // Keep one segment outstanding until its last byte is acknowledged.
-    int can_read = f->peer_win && f->snd_nxt == f->snd_una;
+    int can_read = receiving(f) && !f->eof && f->peer_win && f->snd_nxt == f->snd_una;
     return (can_read ? POLLIN : 0) | (f->queued ? POLLOUT : 0);
 }
 
@@ -120,52 +169,111 @@ static int flush(struct flow *f)
     return 1;
 }
 
-static void stream_event(struct flow *f, int events, int guest)
+static void drained(struct flow *f)
 {
-    // Stage 13f resets on EOF. FIN, half-close and retransmission are 13g.
+    shutdown(f->fd, SHUT_WR);
+    if (f->state == TIME_WAIT) {
+        close(f->fd);
+        f->fd = -1;
+    }
+}
+
+static void time_wait(struct flow *f, uint64_t now)
+{
+    f->state = TIME_WAIT;
+    f->expires = now + LINGER;
+    f->retry = 0;
+    if (!f->queued) {
+        close(f->fd);
+        f->fd = -1;
+    }
+}
+
+static int send_fin(struct flow *f, int guest, uint64_t now)
+{
+    // FIN consumes window credit. In LAST_ACK its ACK can discard queued writes.
+    if (!f->eof || !receiving(f) || !f->peer_win) return 0;
+    if (f->state == CLOSE_WAIT && f->queued) return 0;
+    f->state = f->state == CLOSE_WAIT ? LAST_ACK : FIN_WAIT_1;
+    emit(guest, f->tuple, FIN | ACK, f->snd_nxt++, f->rcv_nxt,
+         TCP_QUEUE - f->queued, NULL, 0);
+    f->expires = now + IDLE;
+    arm(f, now);
+    return 1;
+}
+
+static void stream_event(struct flow *f, int events, int guest, uint64_t now)
+{
     if (events & (POLLERR | POLLNVAL)) {
         refuse(f, guest);
         return;
     }
     unsigned queued = f->queued;
-    if ((events & POLLOUT) && queued && !flush(f)) {
+    if ((events & (POLLOUT | POLLHUP)) && queued && !flush(f)) {
         refuse(f, guest);
         return;
     }
-    if (events & POLLIN) {
+    if (queued && !f->queued && (f->state == CLOSE_WAIT || f->state == CLOSING ||
+                                 f->state == TIME_WAIT))
+        drained(f);
+    if ((events & (POLLIN | POLLHUP)) && (tcp_interest(f) & POLLIN)) {
         size_t limit = f->peer_win < f->mss ? f->peer_win : f->mss;
         ssize_t n = recv(f->fd, f->flight, limit, 0);
         if (n > 0) {
             reply(f, guest, n);
+            f->expires = now + IDLE;
+            arm(f, now);
             return;
         }
-        if (!n || !transient()) {
+        if (!n) f->eof = 1;
+        else if (!transient()) {
             refuse(f, guest);
             return;
         }
     }
-    if (events & POLLHUP) refuse(f, guest);
-    else if (queued != f->queued) reply(f, guest, 0); // Reopen receive window.
+    if (send_fin(f, guest, now)) return;
+    if (queued != f->queued) reply(f, guest, 0); // Reopen receive window.
+    else if (events & POLLHUP) refuse(f, guest); // Persistent hangup without progress.
 }
 
 static void stream_input(struct flow *f, int guest, const uint8_t *data, size_t len,
-                         uint32_t seq, uint32_t ack, uint16_t win)
+                         uint32_t seq, uint32_t ack, uint16_t win, int fin, uint64_t now)
 {
     // A gap or a wholly duplicate segment cannot update the peer window.
     // The unsigned distance for a future sequence exceeds any MTU.
     uint32_t skip = f->rcv_nxt - seq;
-    if (skip && skip >= len) {
-        if (len) reply(f, guest, 0);
+    if (skip && skip >= len + fin) {
+        if (len || fin) reply(f, guest, 0);
         return;
     }
     if (before(ack, f->snd_una) || before(f->snd_nxt, ack)) return;
-    size_t consumed = ack - f->snd_una;
-    if (consumed)
-        memmove(f->flight, f->flight + consumed, f->snd_nxt - ack);
-    f->snd_una = ack;
+    uint32_t consumed = ack - f->snd_una;
+    f->expires = now + IDLE;
+    if (consumed) {
+        f->snd_una = ack;
+        if (f->state == LAST_ACK) {
+            release(f);
+            return;
+        }
+        if (f->state == CLOSING) {
+            time_wait(f, now);
+            return;
+        }
+        if (f->state == FIN_WAIT_1) f->state = FIN_WAIT_2;
+        else if (ack != f->snd_nxt)
+            memmove(f->flight, f->flight + consumed, f->snd_nxt - ack);
+    }
+    int window_changed = (win == 0) != (f->peer_win == 0);
     f->peer_win = win;
-    if (!len) return;
+    if (consumed || (window_changed && f->snd_nxt == ack)) arm(f, now);
+    if (window_changed && send_fin(f, guest, now)) return;
+    if (!len && !fin) return;
+    if (f->state == CLOSE_WAIT || f->state == LAST_ACK || f->state == CLOSING) {
+        reply(f, guest, 0);
+        return;
+    }
 
+    uint32_t end = seq + len;
     size_t room = TCP_QUEUE - f->queued;
     len -= skip;
     if (len > room) len = room;
@@ -173,19 +281,30 @@ static void stream_input(struct flow *f, int guest, const uint8_t *data, size_t 
     f->queued += len;
     f->rcv_nxt += len;
     // A previously blocked send waits for POLLOUT, even if more data arrives.
-    if (room == TCP_QUEUE && !flush(f)) refuse(f, guest);
-    else reply(f, guest, 0);
+    if (len && room == TCP_QUEUE && !flush(f)) {
+        refuse(f, guest);
+        return;
+    }
+    if (fin && end == f->rcv_nxt) {
+        f->rcv_nxt++;
+        if (!f->queued) drained(f);
+        if (f->state == FIN_WAIT_2) time_wait(f, now);
+        else f->state = f->state == FIN_WAIT_1 ? CLOSING : CLOSE_WAIT;
+    }
+    reply(f, guest, 0);
 }
 
 void tcp_event(struct flow *f, int events, uint64_t now, int guest)
 {
-    if (f->fd < 0) return;
-    if (f->state == ESTABLISHED) {
-        if (events) stream_event(f, events, guest);
+    if (f->state == CLOSED) return;
+    if (now >= f->expires) {
+        if (f->state == TIME_WAIT) release(f);
+        else refuse(f, guest);
         return;
     }
-    if (now - f->start >= 10000000000ULL) {
-        refuse(f, guest);
+    if (f->retry && now >= f->retry) retransmit(f, guest, now);
+    if (f->state >= ESTABLISHED) {
+        if (events) stream_event(f, events, guest, now);
         return;
     }
     if (f->state != CONNECTING || !events) return;
@@ -204,6 +323,7 @@ void tcp_event(struct flow *f, int events, uint64_t now, int guest)
 #endif
     f->snd_nxt = f->snd_una + 1;
     f->state = SYN_RCVD;
+    arm(f, now);
     emit(guest, f->tuple, SYN | ACK, f->snd_una, f->rcv_nxt, TCP_QUEUE, NULL, 0);
 }
 
@@ -227,22 +347,28 @@ void tcp_out(struct flow *flows, const uint8_t *frame, size_t len, uint64_t now,
     struct flow *slot = NULL;
     for (int i = 0; i < TCP_SLOTS; i++) {
         struct flow *f = flows + i;
-        if (f->fd < 0) {
+        if (f->state == CLOSED) {
             slot = f;
             continue;
         }
         if (memcmp(f->tuple, key, 8)) continue;
+        if (f->state == TIME_WAIT) {
+            if ((flags & (SYN | RST | FIN)) == FIN && (uint32_t)(seq + n - h + 1) == f->rcv_nxt) {
+                reply(f, guest, 0);
+                f->expires = now + LINGER;
+            }
+            return;
+        }
         if (flags & RST) {
             if (seq == f->rcv_nxt) release(f);
             return;
         }
-        if ((flags & (ACK | SYN | FIN)) != ACK) return;
+        if ((flags & (ACK | SYN)) != ACK) return;
         if (f->state == SYN_RCVD && seq == f->rcv_nxt && ack == f->snd_nxt) {
-            f->snd_una = ack; // SYN is outside the stream buffer.
             f->state = ESTABLISHED;
         }
-        if (f->state == ESTABLISHED)
-            stream_input(f, guest, t + h, n - h, seq, ack, get16(t + 14));
+        if (f->state >= ESTABLISHED)
+            stream_input(f, guest, t + h, n - h, seq, ack, get16(t + 14), flags & FIN, now);
         return;
     }
     // RFC 9293 section 3.10.7.1. Never reset a reset.
@@ -258,7 +384,7 @@ void tcp_out(struct flow *flows, const uint8_t *frame, size_t len, uint64_t now,
     if (!slot) return;
     struct sockaddr_in peer = nat_peer(key);
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-    *slot = (struct flow){.fd = fd, .start = now, .state = CONNECTING,
+    *slot = (struct flow){.fd = fd, .expires = now + 10000 * MS, .state = CONNECTING,
                           .rcv_nxt = seq + 1, .mss = mss, .peer_win = get16(t + 14)};
     memcpy(slot->tuple, key, 8);
     if (fd < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) ||

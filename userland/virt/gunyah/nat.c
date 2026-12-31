@@ -38,22 +38,26 @@ int nat_loop(int guest, int (*stop)(void))
             status = 0;
             break;
         }
+        struct timespec ts;
+        if (clock_gettime(CLOCK_MONOTONIC, &ts)) break;
+        uint64_t now = (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+        // Keep the 100 ms child lifetime check from commit 05e06056.
+        int timeout = 100;
         for (int i = 0; i < UDP_SLOTS; i++)
             p[i + 1] = (struct pollfd){.fd = map[i].fd, .events = POLLIN};
         for (int i = 0; i < TCP_SLOTS; i++) {
-            // Keep established fds visible for POLLERR even at zero credit.
-            int fd = flows[i].state == SYN_RCVD ? -1 : flows[i].fd;
-            p[1 + UDP_SLOTS + i] = (struct pollfd){.fd = fd, .events = tcp_interest(&flows[i])};
+            int events = tcp_interest(&flows[i]);
+            // An inactive socket can report POLLHUP indefinitely.
+            p[1 + UDP_SLOTS + i] = (struct pollfd){events ? flows[i].fd : -1, events, 0};
+            timeout = tcp_timeout(&flows[i], now, timeout);
         }
-        // Recheck child lifetime within 100 ms even on a silent link.
-        if (poll(p, 1 + UDP_SLOTS + TCP_SLOTS, 100) < 0) {
+        if (poll(p, 1 + UDP_SLOTS + TCP_SLOTS, timeout) < 0) {
             if (errno == EINTR) continue;
             break;
         }
         if (p[0].revents & (POLLERR | POLLHUP | POLLNVAL)) break;
-        struct timespec ts;
         if (clock_gettime(CLOCK_MONOTONIC, &ts)) break;
-        uint64_t now = (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+        now = (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
         // One datagram per endpoint. Consume old events before reusing slots.
         for (int i = 0; i < UDP_SLOTS; i++) {
             struct mapping *m = &map[i];
