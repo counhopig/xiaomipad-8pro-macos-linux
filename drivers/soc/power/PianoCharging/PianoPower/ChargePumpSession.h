@@ -107,7 +107,8 @@ typedef struct {
     uint8_t buck_pending;    /* an input or charge current write of the buck not answered yet */
     uint8_t buck_ibus_valid;
     int32_t buck_ibus_ma;
-    uint8_t buck_readback;   /* measured ICL at or below 500 mA after the buck writes */
+    uint8_t buck_readback;   /* low ICL (<=500 mA), possibly from a write ACK */
+    uint8_t buck_zero_verified; /* 0/500 ACKs followed by independent zero ICL and valid bus current */
     uint8_t safety_stop;     /* a charging prohibition, or missing live safety evidence */
     uint8_t source_loan;     /* G3: a reverse-VBUS source loan is admitted or live: the pump stands down cleanly
                               * (a clean stop, never a fault strike or latch; restart only once the loan is gone) */
@@ -146,7 +147,8 @@ typedef struct {
     uint32_t hold_icl_ma, hold_fcc_ma;   /* the buck's input row taken over at START; kept in SET_START until the word is ACKed */
     int32_t qc_pulses_want;
     uint8_t qc_stalls, buck_step;
-    uint8_t parallel_managed;
+    uint8_t parallel_managed, cv_pullback_sent;
+    uint64_t cv_deadline_ms;         /* nonzero while unloading the parallel buck in CC */
     uint32_t ibat_target_ma, ibus_target_ma, derate_ma;
     PianoChargeCpState curve;
     uint32_t sessions;

@@ -26,6 +26,7 @@ static int32_t dc_ceil(int32_t dc) {return dc >= 0 ? (dc + 9) / 10 : -(-dc / 10)
 #define CC_MS 700u
 #define CC_MCA_MS 500u             /* OWNER-0450: faster CC regulation under cp-mca */
 #define CV_MS 500u
+#define CV_UNLOAD_MS PIANO_CPS_PPS_REFRESH_MS  /* bound all four gears to one renewal interval */
 #define REG_STEP_MV 20u
 #define REG_DOWN_MAX_MV 200u
 #define REG_BAND_BELOW_MA 200      /* the bus held within 200 mA below the target */
@@ -535,6 +536,7 @@ static void finish(Ctx *x)
     const unsigned latch = x->c->latch_faults && x->c->latch_faults != PIANO_CPS_LATCH_DEFAULT ? x->c->latch_faults :
                            (x->c->mca ? LATCH_MCA_DEFAULT : PIANO_CPS_LATCH_DEFAULT);
     s->req_word = 0; s->prev_req_word = 0; s->req_mv = 0; s->req_ma = 0; s->qc_pulses_want = 0; s->taper_polls = 0;
+    s->cv_deadline_ms = s->cv_pullback_sent = 0;
     s->active_src = PIANO_CPS_SRC_NONE;
     s->mca_authority = s->parallel_managed = s->buck_step = 0;
     s->start_sent = 0; s->busocp_set = 0; s->busocp_ma = 0; s->tries = 0; s->start_tries = 0; s->start_comps = 0; s->ocp_strikes = 0;
@@ -923,6 +925,83 @@ static void request_error(Ctx *x)
 static uint32_t stop_buck_icl(const PianoCpState *s, uint64_t now)
 {
     return now >= s->stop_ms + BUCK_PAUSE_TIMEOUT_MS ? 500u : 0u;
+}
+
+/* Stay in CC so the worker retains each vote. Only voluntary unloading may wait.
+ * stop_reason() runs first on every poll. Stop rather than defer a required cut. */
+static int unload_for_cv(Ctx *x)
+{
+    PianoCpState *s = x->s;
+    const PianoCpSys *y = x->sys;
+    const struct piano_cp_in *d = x->drv;
+    if (!s->cv_deadline_ms) s->cv_deadline_ms = x->now + CV_UNLOAD_MS;
+    if (y->vbat_max_mv >= cv_mv(x->c, s) - CV_HOLD_MV) {
+        begin_exit(x, PIANO_CPS_EXIT_TAPER, 0);
+        return 0;
+    }
+    const uint32_t target = piano_cp_ibat_target(x->c, y, d, s, 1, s->req_mv);
+    const uint32_t pump = (uint32_t)d->adc.ibus_ma;
+    const int32_t share = (int32_t)(target / 2u) + CELL_SOFT_MARGIN_MA;
+    const int64_t floor_mv = 2LL * (d->adc.vout_mv > y->vbat_max_mv ? d->adc.vout_mv : y->vbat_max_mv) + CC_LOW_MARGIN_MV;
+    if (x->now >= s->cv_deadline_ms || !d->ctrl2_valid || !adc_has(d, PIANO_CP_ADC_VOUT) ||
+        d->adc.vout_mv < PIANO_CPS_VBAT_MIN_MV || y->vbat_min_mv < PIANO_CPS_VBAT_MIN_MV ||
+        d->adc.vbus_mv < floor_mv || y->vbat_max_mv < y->vbat_min_mv ||
+        d->adc.vbus_mv > 2 * y->vbat_max_mv + VBUS_STAGE_MARGIN_MV ||
+        dc_ceil(d->adc.tdie_dc) >= PIANO_CPS_TDIE_DERATE || target < s->ibat_target_ma ||
+        target <= PIANO_CPS_EXIT_IBAT_MA || y->ibat_a_ma + y->ibat_b_ma > (int32_t)target ||
+        iabs(y->ibat_a_ma) > share || iabs(y->ibat_b_ma) > share ||
+        pump < PARALLEL_RETREAT_IBUS_MA || pump > umin(target / 2u, stage_ibus_cap(x->c)) ||
+        pump + SOURCE_HEADROOM_MA > s->req_ma ||
+        s->req_ma > source_ibus_budget(y, d, s->req_mv) || y->src_kind != PIANO_CPS_SRC_PPS ||
+        y->buck_icl_set_ma < kBuckIcl[s->buck_step] || y->buck_fcc_set_ma < kBuckFcc[s->buck_step] ||
+        (y->mca_blocked && !y->volt_pending && !y->buck_pending)) goto unsafe;
+
+    /* As in parallel_target(), reserve the acknowledged limits without live current.
+     * During unloading they bound the requested row from above (checked above). */
+    const int final_row = !s->buck_step && !y->buck_icl_set_ma && y->buck_fcc_set_ma == kBuckFcc[0];
+    if (final_row) {
+        /* OS4 cannot read FCC. Require a new ICL/current pair and budget
+         * the full measured load even if it exceeds the requested floor. */
+        if (!y->buck_zero_verified || !y->buck_ibus_valid || y->buck_ibus_ma < 0) return 0;
+        const uint32_t total = pump + (uint32_t)y->buck_ibus_ma;
+        if (total + SOURCE_HEADROOM_MA > s->req_ma || total > target / 2u) return 0;
+    } else {
+        if (y->buck_ibus_valid && y->buck_ibus_ma < 0) goto unsafe;
+        const uint32_t buck = y->buck_ibus_valid ? (uint32_t)y->buck_ibus_ma : y->buck_icl_set_ma;
+        const uint32_t fcc = y->buck_ibus_valid ? umin(2u * buck, y->buck_fcc_set_ma) :
+                             (y->buck_icl_set_ma ? y->buck_fcc_set_ma : 0);
+        if (pump + buck + SOURCE_HEADROOM_MA > s->req_ma || 2u * pump + fcc > target) goto unsafe;
+    }
+
+    /* A low ICL write ACK cannot prove the final row. Workers without an
+     * independent observation stay in CC until the absolute safety deadline. */
+    if (y->buck_pending || y->volt_pending || y->mca_blocked ||
+        y->buck_icl_set_ma != kBuckIcl[s->buck_step] || y->buck_fcc_set_ma != kBuckFcc[s->buck_step] ||
+        (s->buck_step <= 1 && !y->buck_readback) || !y->buck_ibus_valid ||
+        !up_confirmed(x) || y->pps_ack_ms < s->pps_sent_ms || y->pps_bus_ms <= y->pps_ack_ms ||
+        y->pps_bus_ms > x->now || d->now_ms != x->now) return 0;
+    if (!s->buck_step) {
+        s->cv_deadline_ms = 0;
+        return 1;
+    }
+    if (!s->cv_pullback_sent) {
+        if (x->now < s->next_ms) return 0;
+        if (d->adc.vbus_mv < floor_mv + REG_STEP_MV || s->req_mv < floor_mv + REG_STEP_MV ||
+            !ask_pps(x, s->req_mv - REG_STEP_MV, s->req_ma)) goto unsafe;
+        s->cv_pullback_sent = 1;
+        s->next_ms = x->now + CC_MCA_MS;
+    } else {
+        /* Do not count a queued BUSOCP increase as protection for this transfer. */
+        const uint32_t risk = (uint32_t)buck_risk_ma(x, kBuckIcl[s->buck_step - 1]);
+        if (pump + risk > stage_ibus_cap(x->c) ||
+            pump + risk + busocp_margin(x) > umin(d->busocp_ma, PIANO_CP_BUSOCP_MAX_MA)) goto unsafe;
+        s->buck_step--;
+        s->cv_pullback_sent = 0;
+    }
+    return 0;
+unsafe:
+    begin_exit(x, PIANO_CPS_EXIT_SAFETY, 0);
+    return 0;
 }
 
 static int regulate(Ctx *x, int cv)
@@ -1322,16 +1401,23 @@ void piano_cp_decide(const PianoCpConfig *c, const PianoCpSys *sys, const struct
         s->tries++;
         s->next_ms = now + OPEN_STEP_MS;
         break;
-    case PIANO_CPS_CC:
-        if (now < s->next_ms) break;
-        s->next_ms = now + (c->mca ? CC_MCA_MS : CC_MS);
-        if (sys->vbat_max_mv >= cv_mv(c, s) - CV_ENTER_MV) {
+    case PIANO_CPS_CC: {
+        const int enter = s->cv_deadline_ms || sys->vbat_max_mv >= cv_mv(c, s) - CV_ENTER_MV;
+        if (enter && (s->cv_deadline_ms || (start_mca_fast(&x) && s->parallel_managed &&
+                                            s->buck_step && s->active_src == PIANO_CPS_SRC_PPS))) {
+            if (!unload_for_cv(&x)) break;
+        } else if (now < s->next_ms) break;
+        if (enter) {
             s->buck_step = 0;
             set_state(&x, PIANO_CPS_CV);
             s->next_ms = now + CV_MS;
             p->events |= PIANO_CPS_EV_CV;
-        } else (void)regulate(&x, 0);
+        } else {
+            s->next_ms = now + (c->mca ? CC_MCA_MS : CC_MS);
+            (void)regulate(&x, 0);
+        }
         break;
+    }
     case PIANO_CPS_CV:
         if (s->parallel_managed && (sys->buck_pending || !sys->buck_readback || sys->buck_icl_set_ma || sys->buck_fcc_set_ma != 500)) {
             if (now >= s->state_ms + BUCK_HOLD_MS) begin_exit(&x, PIANO_CPS_EXIT_BUCK, 0);
@@ -1388,7 +1474,7 @@ void piano_cp_decide(const PianoCpConfig *c, const PianoCpSys *sys, const struct
     /* A regulation request also renews PPS. On-band, resend the exact word after four seconds.
      * An unconfirmed request gets a bounded retry and cannot extend the MCA response lease. */
     if (c->mca && s->active_src == PIANO_CPS_SRC_PPS && (s->state == PIANO_CPS_CC || s->state == PIANO_CPS_CV) &&
-        !(p->out.req_valid & PIANO_CP_REQ_PPS) && now >= s->pps_sent_ms + VOLT_PENDING_MS) {
+        !s->cv_deadline_ms && !(p->out.req_valid & PIANO_CP_REQ_PPS) && now >= s->pps_sent_ms + VOLT_PENDING_MS) {
         const uint64_t ack = s->pps_confirmed_ms;
         if (ack < s->pps_sent_ms || now >= ack + PIANO_CPS_PPS_REFRESH_MS) {
             /* If the last request remained unconfirmed while VBUS is alive well above 5 V and 2*VBAT,

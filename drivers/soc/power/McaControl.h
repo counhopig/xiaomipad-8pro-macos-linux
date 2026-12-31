@@ -226,6 +226,8 @@ struct McaPumpOffer {
 struct McaPumpBus {
     uint32_t service, generation, rdo;
     bool pd, live, reading;
+    // Final staged buck writes belong to this service and contract only.
+    bool zeroIclAck, floorFccAck;
     uint64_t voltageAfter, currentAfter, voltageAt, currentAt;
     uint64_t classAt;
     uint32_t type;

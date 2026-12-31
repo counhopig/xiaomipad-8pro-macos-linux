@@ -108,12 +108,57 @@ struct Session {
         if (initialTick) tick();
     }
     bool in(const char *state) const { return strcmp(pump.stateName(), state) == 0; }
+    enum Readback { Match, TrueZero, Missing, StuckIcl, Invalid, Excess, Stale, ChangedIcl, Pending,
+                    NoIclAck, NoFccAck, Service, Contract };
+    Readback readback = Missing;
+    unsigned iclReads = 0, currentReads = 0;
+    McaInput input{};
+    void readLimit(uint32_t prop) {
+        assert(!icl && fcc == 500 && in("cc"));
+        if (prop == kPropIcl) ++iclReads;
+        else {
+            assert(prop == 0x20004u); // OS4 never needs an FCC read.
+            ++currentReads;
+            assert(currentReads == iclReads);
+            if (readback == Pending) return; // No reply before the session deadline.
+        }
+        McaControl ctl{};
+        assert(ctl.startPumpOp(prop, 0, false));
+        uint8_t reply[280]{};
+        ctl.send(input, now, [&](const uint8_t *p, unsigned n) {
+            assert(n == 276 && pbat_le32(p+8) == 1 && pbat_le32(p+12) == prop);
+            memcpy(reply, p, 16);
+            pbat_put32(reply+20, pbat_le32(p+16));
+            return 0;
+        });
+        // Simulate ADSP telemetry independently of the acknowledged writes.
+        pbat_put32(reply+16, prop == 0x20004u && readback == Missing);
+        const uint32_t ua = readback == Invalid ? 0xffffffffu : readback == Excess ? 5000000u :
+                            readback == Match ? 122000u : 0u;
+        pbat_put32(reply+24, prop == kPropIcl ? (readback == StuckIcl ? 500 : 0) : ua);
+        assert(McaInput::accepts(reply, sizeof reply, true) || McaControl::answer(reply, sizeof reply));
+        assert(ctl.receive(reply, sizeof reply, now, true));
+        uint32_t got, value;
+        bool write, ok;
+        uint64_t at;
+        assert(ctl.takePumpOpDone(got, value, write, ok, at) && got == prop && !write);
+        pump.onMcaOpDone(got, value, write, ok, at);
+    }
     void drain() {
         for (int i = 0; i < 12; ++i) {
             uint32_t prop, value;
             bool write;
             uint8_t blob[16]{}, size = 0;
             if (!pump.nextMcaOp(now, prop, value, write, blob, size)) return;
+            if (!write && (prop == kPropIcl || prop == kPropFcc || prop == 0x20004u)) {
+                readLimit(prop);
+                continue;
+            }
+            if (write && in("cc") && ((prop == kPropIcl && !value && readback == NoIclAck) ||
+                          (prop == kPropFcc && value == 500 && readback == NoFccAck))) {
+                pump.onMcaOpDone(prop, value, true, false, now);
+                continue;
+            }
             if (write && prop == kPropIcl) { rises += value > icl; icl = value; }
             if (write && prop == kPropFcc) { rises += value > fcc; fcc = value; }
             if (write && prop == kPropPps) {
@@ -2490,7 +2535,80 @@ static void testCtrl2Glitches() {
     }
 }
 
+static void stagedCv(Session::Readback mode) {
+    InitialPd s;
+    s.probe(InitialPd::Success);
+    s.source.stage_pdos = 3;
+    s.source.stage_pdo[2] = (12u << 28) | (110u << 17) | (50u << 8) | 120u;
+    sm8750_contract_publish(&s.source, s.now);
+    s.sample.type = PIANO_CHG_T_PPS;
+    s.pauseReads = false;
+    auto pack = [&](unsigned mv) {
+        for (auto &p : s.packs.pack) p.voltageMv = mv;
+        Bus::adc(PIANO_CP_ADC_VBAT, mv * 4 / 5);
+        Bus::adc(PIANO_CP_ADC_VOUT, mv * 4 / 5);
+    };
+    pack(4250);
+    s.reach("cc");
+    Bus::adc(PIANO_CP_ADC_IBUS, 1280);
+    s.sample.ua = 122000;
+    for (int i = 0; i < 10; ++i) s.tick();
+    pack(4350);
+    for (int i = 0; i < 8; ++i) s.tick();
+    assert(s.in("cc") && s.icl == 2000 && s.fcc == 3000 && !s.iclReads);
+    pack(4433);
+    s.readback = mode;
+    const uint64_t deadline = s.now + 250 + PIANO_CPS_PPS_REFRESH_MS;
+    for (unsigned next : {1500u, 500u, 0u}) {
+        const unsigned mv = s.field("ReqMv"), before = s.icl;
+        s.tick();
+        assert(s.in("cc") && s.icl == before && s.field("ReqMv") == mv - 20);
+        s.tick();
+        assert(s.in("cc") && s.icl == (!next && mode == Session::NoIclAck ? 500 : next) && s.field("ReqMv") == mv - 20);
+    }
+    if (mode == Session::NoIclAck || mode == Session::NoFccAck) assert(!s.iclReads);
+    else assert(s.fcc == 500 && s.iclReads == 1);
+    s.sample.ua = 0; // No later full review to substitute for the independent current read.
+    s.sample.icl = 0;
+    if (mode == Session::Match || mode == Session::TrueZero) {
+        s.tick();
+        assert(s.currentReads == 1 && s.in("cv") && Bus::on() && s.now < deadline);
+        return;
+    }
+    if (mode == Session::Service || mode == Session::Contract) {
+        if (mode == Session::Service) s.pump.setBoardGeneration(s.service + 1);
+        else ++s.source.generation;
+        s.tick();
+        assert(!s.in("cv") && s.iclReads == 1);
+        return;
+    }
+    if (mode == Session::Missing || mode == Session::Invalid || mode == Session::Excess)
+        assert(s.currentReads == 1);
+    if (mode == Session::StuckIcl) assert(!s.currentReads);
+    if (mode == Session::Stale) {
+        s.readback = Session::Missing;
+        s.tick(1000);
+    }
+    if (mode == Session::ChangedIcl) {
+        s.sample.ua = 122000;
+        s.sample.icl = 500;
+        s.readback = Session::Missing;
+    }
+    while (s.now < deadline) {
+        assert(s.in("cc") && Bus::on());
+        s.tick();
+    }
+    assert(s.now == deadline && s.in("stopping") && !strcmp(s.pump.exitName(), "safety"));
+    if (mode == Session::Pending) s.pump.onMcaOpDone(0x20004u, 0, false, true, s.now);
+    s.tick(PIANO_CP_GUARD_MS);
+    assert(!Bus::on() && s.returns == 1);
+}
+
 int main() {
+    for (auto mode : {Session::Match, Session::Missing, Session::StuckIcl, Session::TrueZero,
+                      Session::Invalid, Session::Excess, Session::NoIclAck, Session::NoFccAck, Session::Service, Session::Contract,
+                      Session::Stale, Session::ChangedIcl, Session::Pending})
+        stagedCv(mode);
     testCtrl2Glitches();
     worker::assertionLifetime();
     worker::offlineBoardWriteTimeout();

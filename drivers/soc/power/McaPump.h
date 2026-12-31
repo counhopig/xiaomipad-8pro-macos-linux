@@ -519,6 +519,18 @@ class McaPump {
     uint32_t wantIcl_ = 0xffffffffu, wantFcc_ = 0xffffffffu;
     uint32_t setIcl_ = 100, setFcc_ = 500;
     bool buckReadbackOk_ = false;
+    enum class ZeroCheck { Idle, ReadIcl, ReadCurrent, Verified };
+    ZeroCheck zeroCheck_ = ZeroCheck::Idle;
+    static constexpr uint32_t kPropIbus = 0x20004u; // PianoMca.h, microamps
+    uint64_t zeroReadAt_ = 0, zeroCurrentAt_ = 0;
+    uint32_t zeroUa_ = 0;
+    static constexpr uint64_t kZeroReadMs = 1000; // xiaomi_mca.c MCA_REQUEST_TIMEOUT = HZ, one timeout for both reads
+
+    bool checkingZero() const {
+        return st_.state == PIANO_CPS_CC && st_.cv_deadline_ms && !st_.buck_step &&
+               bus_.zeroIclAck && bus_.floorFccAck && !setIcl_ && setFcc_ == 500 && !correcting();
+    }
+
     uint32_t ppsPendingWord_ = 0, ppsTakenWord_ = 0;
     uint64_t ppsAckMs_ = 0;
     uint8_t qcPendingPulse_ = 0;
@@ -857,7 +869,11 @@ public:
     uint8_t boardDone() const { return boardCfg_.done; }
     uint8_t boardTries() const { return boardCfg_.tries; }
     void setBoardGeneration(uint32_t serviceGen) {
-        if (serviceGen != boardCfg_.gen) mayStartCached_ = false;
+        if (serviceGen != boardCfg_.gen) {
+            mayStartCached_ = false;
+            bus_.zeroIclAck = bus_.floorFccAck = false;
+            zeroCheck_ = ZeroCheck::Idle;
+        }
         boardCfg_.setGeneration(serviceGen);
     }
     void setHostHvMv(unsigned mv) { hostHvMv_ = mv; }
@@ -934,6 +950,7 @@ public:
         bus_.observe(now, serviceGen, c);
         if (m && issued <= now && !c.notify_pending) {
             bus_.pair(issued, *m);
+            if (m->icl && issued >= zeroReadAt_ && checkingZero()) zeroCheck_ = ZeroCheck::Idle;
             if (inheritedType_ && ownsVolt() && m->type != inheritedType_) {
                 uncertain_ = true;
                 revokeRaises();
@@ -1166,6 +1183,15 @@ public:
             opInFlight_ = true; opProp_ = prop;
             return true;
         }
+        if (checkingZero() && now < st_.cv_deadline_ms &&
+            (zeroCheck_ == ZeroCheck::ReadIcl || zeroCheck_ == ZeroCheck::ReadCurrent)) {
+            prop = zeroCheck_ == ZeroCheck::ReadIcl ? kPropIcl : kPropIbus;
+            if (prop == kPropIcl) zeroReadAt_ = now;
+            else zeroCurrentAt_ = now;
+            val = 0; isWrite = false;
+            opInFlight_ = true; opProp_ = prop;
+            return true;
+        }
         if (ppsPendingWord_) {
             sending_ = voltGrant_;
             prop = 0x21018u; val = ppsPendingWord_; isWrite = true;
@@ -1183,6 +1209,7 @@ public:
 
     void onMcaOpDone(uint32_t prop, uint32_t val, bool isWrite, bool ok, uint64_t now,
                      const uint8_t *data = nullptr, uint8_t dataLen = 0, bool unknown = false) {
+        const bool matched = opInFlight_ && opProp_ == prop;
         const bool same = sameOpService(boardCfg_.gen);
         opInFlight_ = false;
         opProp_ = 0;
@@ -1219,7 +1246,25 @@ public:
             bus_.direct(now, ok, val);
             return;
         }
-        if (isWrite) bus_.written(now, prop);
+        // OS4 FCC reads return zero. Verify requested ICL and actual bus
+        // current independently after both writes, even when ICL is zero.
+        const bool valid = matched && ok && !unknown && !suppressReadback_ && bus_.live;
+        if (!isWrite && (prop == kPropIcl || prop == kPropIbus)) {
+            if (valid && checkingZero() && prop == kPropIcl && zeroCheck_ == ZeroCheck::ReadIcl && !val)
+                zeroCheck_ = ZeroCheck::ReadCurrent;
+            else if (valid && checkingZero() && prop == kPropIbus && zeroCheck_ == ZeroCheck::ReadCurrent &&
+                     int32_t(val) >= 0) {
+                zeroUa_ = val;
+                zeroCheck_ = ZeroCheck::Verified;
+            } else zeroCheck_ = ZeroCheck::Idle;
+            return;
+        }
+        if (isWrite) {
+            bus_.written(now, prop);
+            zeroCheck_ = ZeroCheck::Idle;
+            if (prop == kPropIcl) bus_.zeroIclAck = valid && !val && wantIcl_ == val;
+            if (prop == kPropFcc) bus_.floorFccAck = valid && val == 500 && wantFcc_ == val;
+        }
         const bool voltage = prop == kPropPps || prop == kPropQcPulse;
         if (isWrite && (ok || unknown) && (voltage || (prop == kPropIcl && val > 100) ||
                                           (prop == kPropFcc && val > 500))) {
@@ -1258,12 +1303,14 @@ public:
             if (unknown && !val && (!sleepHandover_ || disconnected_)) needRestoreIcl100_ = true;
             if (ok && !plan_.owns_volt && val != 100 && (!sleepHandover_ || disconnected_)) needRestoreIcl100_ = true;
             wantIcl_ = 0xffffffffu;
+            if (checkingZero()) zeroCheck_ = ZeroCheck::ReadIcl;
             return;
         }
         if (isWrite && prop == 0x2005u) {
             if (ok) { setFcc_ = val; }
             if (ok && val == 500) oweFcc500_ = false;
             wantFcc_ = 0xffffffffu;
+            if (ok && checkingZero()) zeroCheck_ = ZeroCheck::ReadIcl;
             return;
         }
         if (isWrite && prop == 0x21018u) {
@@ -1490,7 +1537,19 @@ public:
         y.buck_fcc_set_ma = setFcc_;
         y.buck_pending = opInFlight_ || correcting();
         y.buck_readback = buckReadbackOk_ ? 1 : 0;
-        if (ua >= 1000) {
+        y.buck_zero_verified = checkingZero() && zeroCheck_ == ZeroCheck::Verified &&
+                               zeroCurrentAt_ >= zeroReadAt_ && now >= zeroCurrentAt_ &&
+                               now - zeroReadAt_ < kZeroReadMs;
+        // Consume once. Retry failed or stale pairs at most once per protection tick.
+        if (!checkingZero()) zeroCheck_ = ZeroCheck::Idle;
+        else if (!opInFlight_ && zeroCheck_ != ZeroCheck::ReadCurrent) zeroCheck_ = ZeroCheck::ReadIcl;
+        if (y.buck_zero_verified) {
+            // A later full review can increase the reserve, never erase it.
+            if (bus_.currentAt >= zeroCurrentAt_ && bus_.ua < 0) y.buck_zero_verified = 0;
+            if (bus_.currentAt >= zeroCurrentAt_ && bus_.ua > int32_t(zeroUa_)) zeroUa_ = bus_.ua;
+            y.buck_ibus_valid = y.buck_zero_verified;
+            y.buck_ibus_ma = (zeroUa_ + 999u) / 1000u;
+        } else if (ua >= 1000) {
             y.buck_ibus_valid = 1;
             y.buck_ibus_ma = ua / 1000;
         }

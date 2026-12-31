@@ -20,6 +20,7 @@ struct Bench {
   PianoCpPlan p{};
   uint64_t now = 1000000;
   bool autoAck = true, autoBuck = true, pumpObeys = true, contractLive = true;
+  bool staleAdc = false;
   bool busLag = false;   // charge/mipps2: the firmware takes the word but the bus does not follow (the step stays unconfirmed)
   int32_t busDroopMv = 60;
   int32_t pumpOffsetMv = 280;
@@ -55,6 +56,7 @@ struct Bench {
   }
   void run() {
     y.now_ms = now;
+    if (!staleAdc) d.now_ms = now;
     model();
     piano_cp_decide(&c, &y, &d, &s, &p);
     d.faults = 0;
@@ -1273,6 +1275,204 @@ static Bench parallelCc(int live, int mv = 3900, bool verified67w = false) {
   return b;
 }
 
+// #248 Run 2. Drive the source, pump ADC and buck replies independently.
+static Bench cvEntry() {
+  Bench b = parallelCc(1500, 3900, true);
+  b.y.buck_ibus_ma = 122;
+  b.s.buck_step = 3;
+  b.y.buck_icl_set_ma = 2000; b.y.buck_fcc_set_ma = 3000;
+  b.s.ibat_target_ma = 9040; b.s.ibus_target_ma = 4398;
+  b.y.vbat_max_mv = 4433; b.y.vbat_min_mv = 4423;
+  b.y.ibat_a_ma = b.y.ibat_b_ma = 4100;
+  b.d.adc.valid |= 1u << PIANO_CP_ADC_VOUT;
+  b.d.adc.vout_mv = 4570; b.d.adc.ibus_ma = 4282;
+  b.d.adc.vbus_mv = b.y.vbus_mv = 9528;
+  b.busDroopMv = 472;
+  b.s.req_mv = b.lastReqMv = 10000; b.s.req_ma = 5500; // below the 6 A cap
+  b.y.pps_taken_word = b.s.req_word = (500u << 16) | 110u;
+  b.s.pps_sent_ms = b.now - 100;
+  b.s.pps_confirmed_ms = b.y.pps_ack_ms = b.now - 90;
+  b.y.pps_bus_ms = b.now - 80;
+  b.s.next_ms = b.now;
+  return b;
+}
+
+static void cvMissingBuck() {
+  Bench b = cvEntry();
+  b.y.buck_ibus_valid = 0; b.y.buck_ibus_ma = 0;
+  for (int pump : {4282, 3021, 3020}) {
+    Bench t = b;
+    t.d.adc.ibus_ma = pump; // (9040 - 3000) / 2 = 3020 mA with no live buck sample
+    t.tick(1);
+    if (pump > 3020) {
+      CHECK(t.s.state == PIANO_CPS_STOPPING && t.p.exit_reason == PIANO_CPS_EXIT_SAFETY);
+      CHECK(t.p.out.action == PIANO_CP_ACT_STOP && t.p.owns_volt && !t.p.handback);
+    } else CHECK(t.s.state == PIANO_CPS_CC && t.s.buck_step == 3);
+    CHECK(!(t.p.out.req_valid & PIANO_CP_REQ_PPS));
+  }
+  b.d.adc.ibus_ma = 3000;
+  b.s.req_ma = 5150; // battery reserve fits, but 3000 + 2000 + 200 exceeds PPS
+  b.y.pps_taken_word = b.s.req_word = (500u << 16) | 103u;
+  b.tick(1);
+  CHECK(b.p.out.action == PIANO_CP_ACT_STOP && b.p.exit_reason == PIANO_CPS_EXIT_SAFETY);
+}
+
+static void cvFinalAckOnly() {
+  Bench b = cvEntry();
+  b.s.buck_step = 1; b.y.buck_icl_set_ma = 500; b.y.buck_fcc_set_ma = 1000;
+  b.y.buck_readback = 1;
+  b.tick(1);
+  CHECK(b.p.out.pps_mv == 9980 && !finishVotes(b));
+  b.tick(250);
+  CHECK(!b.s.buck_step && !b.p.out.buck_icl_ma && b.p.out.buck_fcc_ma == 500);
+  CHECK(finishVotes(b) == 2 && b.y.buck_readback && b.y.pps_bus_ms < b.now);
+  // McaPump sets the low-row flag on write success and suppresses buckUa at zero ICL.
+  b.y.buck_ibus_valid = 0; b.y.buck_ibus_ma = 0;
+  b.tick(250);
+  CHECK(b.s.state == PIANO_CPS_CC && !(b.p.events & PIANO_CPS_EV_CV));
+  b.y.pps_bus_ms = b.now; // later VBUS is still not a buck measurement
+  b.tick(250);
+  CHECK(b.s.state == PIANO_CPS_CC && b.s.cv_deadline_ms);
+  b.tick(3250);
+  CHECK(b.p.out.action == PIANO_CP_ACT_STOP && b.p.exit_reason == PIANO_CPS_EXIT_SAFETY);
+}
+
+static void stagedCv() {
+  const Bench entry = cvEntry();
+  Bench b = entry;
+  const unsigned icl[] = {0, 500, 1500, 2000}, fcc[] = {500, 1000, 2000, 3000};
+  for (int gear = 3; gear; --gear) {
+    b.tick(500);
+    CHECK(b.s.state == PIANO_CPS_CC && b.s.buck_step == gear);
+    CHECK(b.p.out.buck_icl_ma == icl[gear] && b.p.out.buck_fcc_ma == fcc[gear]);
+    CHECK((b.p.out.req_valid & PIANO_CP_REQ_PPS) && b.p.out.pps_mv == 10000u - 20u * (4 - gear));
+    CHECK(b.p.out.pps_ma == 5500 && b.p.out.action == PIANO_CP_ACT_NONE);
+    const auto word = b.p.pps_word;
+    b.y.vbat_max_mv = 4429; // intent survives a dip below entry
+    b.y.volt_pending = 0;
+    b.y.pps_ack_ms = b.now + 1; b.y.pps_bus_ms = b.now + 2;
+    b.tick(25); // previous word with new timestamps cannot authorize unloading
+    CHECK(b.s.buck_step == gear && !(b.p.out.req_valid & PIANO_CP_REQ_PPS));
+    b.y.pps_taken_word = word;
+    b.y.pps_ack_ms = b.now + 1;
+    b.tick(25); // no post-ACK bus sample
+    CHECK(b.s.buck_step == gear);
+    b.y.pps_bus_ms = b.now;
+    b.d.adc.vbus_mv = b.y.vbus_mv -= 20;
+    b.d.adc.ibus_ma -= 140;
+    b.tick(50);
+    CHECK(b.s.state == PIANO_CPS_CC && b.s.buck_step == gear - 1);
+    CHECK(b.p.out.buck_icl_ma == icl[gear - 1] && b.p.out.buck_fcc_ma == fcc[gear - 1]);
+    CHECK(!(b.p.out.req_valid & PIANO_CP_REQ_PPS) && !(b.p.events & PIANO_CPS_EV_CV));
+    b.tick(500); // buck still at old row
+    CHECK(b.s.state == PIANO_CPS_CC && !(b.p.out.req_valid & PIANO_CP_REQ_PPS));
+    CHECK(finishVotes(b) == 2);
+  }
+  b.tick(50); // even the previous row's valid current cannot prove the new limits
+  CHECK(b.s.state == PIANO_CPS_CC);
+  b.y.buck_zero_verified = 1; // post-write ICL and current
+  b.y.buck_readback = 0;
+  b.tick(50);
+  CHECK(b.s.state == PIANO_CPS_CC);
+  b.y.buck_readback = 1; b.y.buck_ibus_valid = 0;
+  b.tick(50);
+  CHECK(b.s.state == PIANO_CPS_CC);
+  b.y.buck_ibus_valid = 1;
+  for (int ma : {-1, 5000, 122}) {
+    Bench t = b;
+    t.y.buck_ibus_ma = ma;
+    t.tick(50);
+    CHECK(t.s.state == (ma == 122 ? PIANO_CPS_CV : PIANO_CPS_CC));
+  }
+  b.y.buck_ibus_ma = 0;
+  b.tick(50);
+  CHECK(b.s.state == PIANO_CPS_CV && (b.p.events & PIANO_CPS_EV_CV) && b.s.req_mv == 9940);
+  CHECK(!b.s.cv_deadline_ms && !b.s.buck_step && !b.p.out.buck_icl_ma && b.p.out.buck_fcc_ma == 500);
+
+  for (int mode : {0, 1}) {
+    Bench t = entry;
+    if (mode) {t.c.parity = 1; t.y.vbat_max_mv = 4500;}
+    else t.s.buck_step = 0;
+    t.tick(1);
+    CHECK(t.s.state == PIANO_CPS_CV && !t.s.cv_deadline_ms && !(t.p.out.req_valid & PIANO_CP_REQ_PPS));
+  }
+
+  Bench early = entry;
+  early.s.next_ms = early.now + 500;
+  early.tick(1);
+  CHECK(early.s.cv_deadline_ms && early.s.buck_step == 3 && !(early.p.out.req_valid & PIANO_CP_REQ_PPS));
+  early.y.vbat_max_mv = 4200; early.y.vbat_min_mv = 4190; // normal CC would seek gear four
+  early.d.adc.ibus_ma = 3000;
+  early.y.ibat_a_ma = early.y.ibat_b_ma = 2800;
+  early.tick(500);
+  CHECK(early.s.buck_step == 3 && early.p.out.pps_mv == 9980 && early.p.out.pps_ma == 5500);
+
+  Bench pending = entry;
+  pending.tick(1);
+  const auto start = pending.now;
+  CHECK(pending.y.volt_pending && pending.s.buck_step == 3);
+  for (int stall : {0, 1, 2, 3, 4, 5}) {
+    Bench t = pending;
+    if (stall) {
+      CHECK(!finishVotes(t));
+      if (stall == 1) t.y.pps_bus_ms = t.y.pps_ack_ms - 1;
+      if (stall == 2) {t.y.buck_ibus_valid = 0; t.d.adc.ibus_ma = 3000;}
+      if (stall == 4) t.staleAdc = true;
+      if (stall == 5) t.y.pps_taken_word = entry.s.req_word;
+      if (stall == 3) {
+        t.tick(2600); // late progress must not restart the deadline
+        CHECK(t.s.buck_step == 2);
+        t.y.buck_pending = 1;
+      }
+    }
+    t.tick(start + 3999 - t.now);
+    CHECK(t.s.state == PIANO_CPS_CC && t.s.buck_step == (stall == 3 ? 2 : 3));
+    CHECK(!(t.p.out.req_valid & PIANO_CP_REQ_PPS));
+    t.tick(1);
+    CHECK(t.s.state == PIANO_CPS_STOPPING && t.p.exit_reason == PIANO_CPS_EXIT_SAFETY);
+    CHECK(t.p.out.action == PIANO_CP_ACT_STOP && t.p.owns_volt && !t.p.handback);
+  }
+
+  auto stop = [](Bench t, int reason) {
+    t.tick(1);
+    CHECK(t.s.state == PIANO_CPS_STOPPING && t.p.exit_reason == reason);
+    CHECK(t.p.out.action == PIANO_CP_ACT_STOP && !(t.p.out.req_valid & PIANO_CP_REQ_PPS));
+    CHECK(!t.p.handback && !t.p.sleep_ready && t.p.owns_volt);
+    return t;
+  };
+  auto t = pending; t.y.t_warm_dc = 450; stop(t, PIANO_CPS_EXIT_TBAT);
+  t = pending; t.y.t_warm_dc = 420; stop(t, PIANO_CPS_EXIT_SAFETY);
+  t = pending; t.d.adc.tdie_dc = 1200; stop(t, PIANO_CPS_EXIT_SAFETY);
+  t = pending; t.y.attached = 0; stop(t, PIANO_CPS_EXIT_DETACH);
+  t = pending; t.y.sleep_pending = 1; stop(t, PIANO_CPS_EXIT_SLEEP);
+  t = pending; t.y.vbat_max_mv = 4463; stop(t, PIANO_CPS_EXIT_TAPER);
+  t = pending; t.y.ibat_a_ma = 7000; stop(t, PIANO_CPS_EXIT_CELL_OCP);
+  t = pending; t.d.adc.valid &= ~(1u << PIANO_CP_ADC_IBUS); stop(t, PIANO_CPS_EXIT_GAUGE);
+  t = pending; t.d.adc.valid &= ~(1u << PIANO_CP_ADC_VOUT); stop(t, PIANO_CPS_EXIT_SAFETY);
+  t = pending; t.d.ctrl2_valid = 0; stop(t, PIANO_CPS_EXIT_SAFETY);
+  t = pending; t.d.adc.ibus_ma = 4900; stop(t, PIANO_CPS_EXIT_SAFETY);
+  t = pending; t.y.buck_ibus_valid = 0; t.d.adc.ibus_ma = 4550; stop(t, PIANO_CPS_EXIT_SAFETY);
+  t = pending; t.y.buck_ibus_ma = 1600; stop(t, PIANO_CPS_EXIT_SAFETY);
+  t = pending; t.d.post_start_verified = 0; stop(t, PIANO_CPS_EXIT_SAFETY);
+  t = entry; t.y.apdo_min_mv = 10000; stop(t, PIANO_CPS_EXIT_SAFETY);
+  t = entry; t.d.adc.vout_mv = 4630; stop(t, PIANO_CPS_EXIT_SAFETY);
+  t = entry; t.y.mca_blocked = 1; stop(t, PIANO_CPS_EXIT_SAFETY);
+  t = entry; t.y.buck_icl_set_ma = 500; stop(t, PIANO_CPS_EXIT_SAFETY);
+  t = pending; CHECK(!finishVotes(t)); t.now += 2; t.d.busocp_ma = 6000; stop(t, PIANO_CPS_EXIT_SAFETY);
+  t = pending; CHECK(!finishVotes(t)); t.now += 2;
+  t.s.buck_step = 1; t.y.buck_icl_set_ma = 500; t.y.buck_fcc_set_ma = 1000; t.y.buck_readback = 1;
+  t.d.busocp_ma = 6250; t.d.adc.ibus_ma = 4100; t.y.buck_ibus_ma = 410;
+  stop(t, PIANO_CPS_EXIT_SAFETY); // 4100 + 410 + 1750 > programmed OCP
+  t = pending; t.d.faults = PIANO_CP_FAULT_HW;
+  t = stop(t, PIANO_CPS_EXIT_PUMP_FAULT);
+  t.d.switching = 0; t.y.volt_pending = 0;
+  CHECK(finishVotes(t) == 2);
+  t.tick(PIANO_CP_GUARD_MS);
+  CHECK(t.s.state == PIANO_CPS_STOPPING && !t.p.handback);
+  t.d.stop_proven = 1; t.tick(1);
+  CHECK(t.s.state == PIANO_CPS_LATCHED && t.p.handback);
+}
+
 static void singlePumpPriority() {
   // 1. High-SOC standard 5 A PPS (vbat=4380 mV, target=7230 mA): no phantom Buck FCC deduction,
   //    and BUSOCP keeps >= 1750 mA transient headroom (rounded up to 5500 mA, never slashed to 4500 mA).
@@ -1295,16 +1495,9 @@ static void singlePumpPriority() {
    b.ticks(100);
    CHECK(b.s.state == PIANO_CPS_CC && b.s.buck_step == 0);
    CHECK(b.s.ibat_target_ma == 6000u && b.s.ibus_target_ma == 2800u);}
-  // 3. Verified 67 W MiPPS (> 5 A, target=12000 mA) engages parallel buck and respects live current;
-  //    CV transition still drops parallel buck cleanly back to 0/500.
-  {(void)parallelCc(0, 3900, true);
-   (void)parallelCc(1500, 3900, true);
-   Bench b = parallelCc(2000, 3900, true);
-   b.y.vbat_max_mv = 4440; b.y.vbat_min_mv = 4430;
-   b.tick(500);
-   CHECK(b.s.state == PIANO_CPS_CV && !b.p.out.buck_icl_ma);
-   CHECK(finishVotes(b) == 2 && b.y.buck_readback && !b.y.volt_pending);
-   CHECK(b.y.buck_icl_set_ma == 0 && b.y.buck_fcc_set_ma == 500);}
+  // 3. Verified 67 W MiPPS engages parallel buck and respects live current.
+  (void)parallelCc(0, 3900, true);
+  (void)parallelCc(1500, 3900, true);
   // 4. Verified 67 W MiPPS crossing 4300 mV (12000 -> 9040 mA) while already in parallel mode
   //    steps buck down smoothly (4 -> 3) instead of slamming to 0 and chattering.
   {Bench b = parallelCc(2000, 3900, true);
@@ -1684,6 +1877,9 @@ int main() {
   wakePps();
   regulationHeadroom();
   downshiftBusocpGuard();
+  cvMissingBuck();
+  cvFinalAckOnly();
+  stagedCv();
   singlePumpPriority();
   startDiagnostics();
   phase3Cap50W();
