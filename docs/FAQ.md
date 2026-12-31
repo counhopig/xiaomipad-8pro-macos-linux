@@ -16,6 +16,10 @@
 
 仅修改启动参数无法启用认证。还需[单独配置所有者环境](../userland/fingerprint/README.md)，包括安装代理服务、准备私有资源、选择 `sudo` 选项安装 PAM、录入指纹并由所有者启用 `sudo-on`。打开 PianoStatus 时会检查驱动 ABI 和代理服务连通性，不会扫描指纹。“代理服务可连接”仅表示这两项检查通过，无法确认录入情况、PAM 策略或指纹匹配结果。
 
+请准备来自同一设备和固件的 16 个私有文件。如果已备好完整 TA（`firmware/gfpia.mdt`）和 `persist/data/fingerprint_version`，还需 14 个文件，包括 4 个 `init/payload-{1000,1001,1005,1014}.bin`、6 个 `init/payload-1113-{asp,palm}-{0,1,2}.bin` 和 4 个 `data/vendor_de/0/fpdata/{gf_calibration,gf_fdt_base,gf_module_info_0,gf_otp_info}.so`。运行 `perl userland/fingerprint/validate-assets.pl --report /path/to/assets` 可离线只读检查全部 16 个路径。
+
+安装器仅接受 `none` 或 `sudo`，无法启用指纹解锁屏幕。每次录入、重命名、删除指纹或更改策略时，代理服务都会通过 OpenDirectory 验证本机所有者的密码。
+
 ## 会清空数据吗，能装回 Android 吗
 
 主机 `tools/install install` 新装和重装只在 RAM 里预览，不重分区、不擦除、也不生成完整备份。平板 `installer.img` 在最终确认页长按 2 秒后能写盘，全新安装清空 Android 用户数据，重装清空 macOS 数据。恢复原厂同样擦除数据。先另存个人文件和可独立恢复的原厂 GPT、A 槽启动三件套，再按[准备](INSTALL.md#准备)及[平板安装](INSTALL.md#在平板上安装)核对设备和布局。实测仅在 BOE 样机启动 RAM 安装器、使用 THP 触控、同步 RTC、扫描 Wi-Fi 和采集固件，另更新 ESP 并启动无密钥 macOS。未在真机执行上述擦盘操作或在 FAT 重命名时断电。

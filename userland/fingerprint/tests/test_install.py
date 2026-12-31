@@ -19,10 +19,16 @@ def write(path, data):
 
 
 def fixtures(root):
+    paths = []
+
+    def asset(name, data):
+        write(root / name, data)
+        paths.append(name)
+
     image = bytearray(4096)
     struct.pack_into('<7s9xHHI8xQ12xHHH', image, 0, b'\x7fELF\2\1\1', 3, 183, 1, 64, 64, 56, 1)
     struct.pack_into('<IIQQQQQQ', image, 64, 1, 5, 128, 0, 0, 256, 256, 8)
-    write(root / TA, image)
+    asset(TA, image)
     names = ['1000', '1001'] + [f'1113-{m}-{i}' for m in ('asp', 'palm') for i in range(3)]
     names += ['1005', '1014']
     for i, name in enumerate(names):
@@ -34,10 +40,11 @@ def fixtures(root):
             struct.pack_into('<III', data, 0x7d008, (i - 2) % 3, 0x124ff4, 1111)
         if i == 9:
             struct.pack_into('25s', data, 0x70, b'/data/vendor_de/0/fpdata')
-        write(root / f'init/payload-{name}.bin', data)
+        asset(f'init/payload-{name}.bin', data)
     for name in ('calibration', 'fdt_base', 'module_info_0', 'otp_info'):
-        write(root / f'data/vendor_de/0/fpdata/gf_{name}.so', b'x')
-    write(root / VERSION, bytes(4))
+        asset(f'data/vendor_de/0/fpdata/gf_{name}.so', b'x')
+    asset(VERSION, bytes(4))
+    return paths
 
 
 def sandbox(work):
@@ -109,6 +116,88 @@ def snapshot(root):
             for p in root.rglob('*')}
 
 
+def check_corruptions(assets, check):
+    for name, offset in [(TA, i) for i in (0, 4, 5, 6, 16, 18, 20, 32, 52, 54, 56, 64, 73, 97, 103)] + [
+            ('init/payload-1000.bin', 0x278), ('init/payload-1001.bin', 0x44),
+            ('init/payload-1113-palm-2.bin', 0x7d008), ('init/payload-1113-asp-0.bin', 0x7d00c),
+            ('init/payload-1113-asp-1.bin', 0x7d010), ('init/payload-1014.bin', 0x6c),
+            ('init/payload-1014.bin', 0x70), ('init/payload-1014.bin', 0x88)]:
+        path = assets / name
+        original = path.read_bytes()
+        data = bytearray(original)
+        data[offset] ^= 255
+        path.write_bytes(data)
+        check(name)
+        path.write_bytes(original)
+
+
+def test_report(work):
+    assets = work / 'assets'
+    paths = fixtures(assets)
+    command = ['perl', SOURCE / 'validate-assets.pl']
+    assert subprocess.check_output([*command, assets], text=True).splitlines() == paths
+    assert len(set(paths)) == len(paths) == 16
+    assert set(paths) == {str(p.relative_to(assets)) for p in assets.rglob('*') if p.is_file()}
+
+    def report(invalid, root=assets):
+        before = snapshot(work)
+        result = subprocess.run([*command, '--report', f'{root}/'], cwd=work,
+                                capture_output=True)
+        assert result.returncode == int(bool(invalid)), result
+        assert not result.stderr, result
+        assert result.stdout == ''.join(
+            ('INVALID ' if path in invalid else 'OK ') + path + '\n' for path in paths).encode()
+        assert snapshot(work) == before
+
+    empty = work / 'empty'
+    empty.mkdir()
+    report(paths, empty)
+    strict = subprocess.run([*command, empty], capture_output=True, text=True)
+    assert strict.returncode and not strict.stdout
+    assert strict.stderr == f'Invalid or missing asset: {TA}\n'
+    report(set())
+    link = work / 'link'
+    link.symlink_to(assets)
+    report(paths, link)
+    (assets / VERSION).write_bytes(b'12345')
+    report({VERSION})
+    (assets / VERSION).unlink()
+    report({VERSION})
+    (assets / TA).unlink()
+    report({TA, VERSION})
+    fixtures(assets)
+    for path in paths:
+        if path not in (TA, VERSION):
+            (assets / path).unlink()
+    report(set(paths) - {TA, VERSION})
+    fixtures(assets)
+
+    (assets / TA).write_bytes(bytes(4096))
+    report({TA})
+    fixtures(assets)
+    short = 'init/payload-1005.bin'
+    (assets / short).write_bytes((assets / short).read_bytes() + b'x')
+    report({short})
+    fixtures(assets)
+    (assets / CAL).write_bytes(b'')
+    report({CAL})
+    fixtures(assets)
+    check_corruptions(assets, lambda name: report({name}))
+
+    first, second = [f'init/payload-1113-{mode}-0.bin' for mode in ('asp', 'palm')]
+    a, b = assets / first, assets / second
+    original = a.read_bytes()
+    a.write_bytes(b.read_bytes())
+    b.write_bytes(original)
+    (assets / short).write_bytes(b'private payload')
+    (assets / TA).write_bytes((assets / TA).read_bytes()[:120])
+    (assets / CAL).rename(work / 'cal')
+    (assets / CAL).symlink_to(work / 'cal')
+    (assets / 'persist').rename(work / 'persist')
+    (assets / 'persist').symlink_to(work / 'persist')
+    report({TA, first, second, short, CAL, VERSION})
+
+
 def test(work, recovery=False):
     root = work / 'root'
     assets = work / 'assets'
@@ -152,18 +241,7 @@ def test(work, recovery=False):
     assert len(set(check.splitlines())) == 16
     run(mode='lock')
     run(mode='both')
-    for name, offset in [(TA, i) for i in (0, 4, 5, 6, 16, 18, 20, 32, 52, 54, 56, 64, 73, 97, 103)] + [
-            ('init/payload-1000.bin', 0x278), ('init/payload-1001.bin', 0x44),
-            ('init/payload-1113-palm-2.bin', 0x7d008), ('init/payload-1113-asp-0.bin', 0x7d00c),
-            ('init/payload-1113-asp-1.bin', 0x7d010), ('init/payload-1014.bin', 0x6c),
-            ('init/payload-1014.bin', 0x70), ('init/payload-1014.bin', 0x88)]:
-        path = assets / name
-        original = path.read_bytes()
-        data = bytearray(original)
-        data[offset] ^= 255
-        path.write_bytes(data)
-        run()
-        path.write_bytes(original)
+    check_corruptions(assets, lambda _: run())
     for name in (CAL, VERSION, 'init/payload-1005.bin', TA):
         path = assets / name
         original = path.read_bytes()
@@ -207,6 +285,7 @@ def test(work, recovery=False):
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as directory:
+        test_report(Path(directory) / 'report')
         test(Path(directory))
         recovery = Path(directory) / 'recovery'
         recovery.mkdir()

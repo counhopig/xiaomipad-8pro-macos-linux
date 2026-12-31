@@ -16,6 +16,10 @@ Experimental Route B here covers only local `sudo` in the owner's graphical sess
 
 The boot option alone cannot enable authentication. The [separate owner setup](../userland/fingerprint/README.md) requires the broker, private assets, PAM installation with the `sudo` option, enrollment and owner opt-in (`sudo-on`). Opening PianoStatus checks the driver ABI and pings the broker without scanning. “Broker reachable” confirms only those checks. It cannot confirm enrollment, PAM policy or a successful match.
 
+Stage 16 private files from the same device and firmware. If the complete TA (`firmware/gfpia.mdt`) and `persist/data/fingerprint_version` are already staged, 14 remain. These are four `init/payload-{1000,1001,1005,1014}.bin`, six `init/payload-1113-{asp,palm}-{0,1,2}.bin` and four `data/vendor_de/0/fpdata/{gf_calibration,gf_fdt_base,gf_module_info_0,gf_otp_info}.so` files. Run `perl userland/fingerprint/validate-assets.pl --report /path/to/assets` for a read-only offline check of all 16 paths.
+
+The installer accepts only `none` or `sudo`. Fingerprint screen unlock cannot be enabled. The broker verifies the local owner's password through OpenDirectory for each enrollment, rename, deletion or policy change.
+
 ## Will it erase my data, and can I go back to Android
 
 Host `tools/install install` boots RAM for fresh and reinstall previews without repartitioning, erasing or making full backups. On the tablet, holding for 2 seconds on the final `installer.img` confirmation page permits writes. Clean installation erases Android user data. Reinstallation erases macOS data. Stock restore also erases data. Save personal files and independent stock GPT and slot A triplet copies first. Check [Preparation](INSTALL.en.md#preparation) and [tablet installation](INSTALL.en.md#install-on-the-tablet). The BOE test covered RAM startup, THP touch, RTC sync, Wi-Fi scanning and firmware collection. A separate ESP update booted keyless macOS. The erases described here and power loss during a FAT rename remain untested on hardware.

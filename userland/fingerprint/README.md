@@ -18,16 +18,16 @@ before locking. It exits successfully for other users. It reports lock state
 and requests lock before sleep and again after wake when password-on-wake is
 enabled. This depends on the login framework's SACLockScreenImmediate symbol.
 Keep macOS password-on-wake enabled. There is no HUD or synthetic keyboard.
-Screen unlock requires macOS to invoke a configured screensaver PAM service in
-a local graphical session. Touch alone cannot start that service.
+Fingerprint screen unlock is disabled.
 
 Trust extends to the kernel, root broker, console session and owner-extracted
 Goodix gfpia QTEE TA. A match must carry a fresh 64-bit operation challenge,
 a known finger ID and valid HAT fields. KeyMint MAC verification is unavailable
 and the TA may return a zero MAC. There is no Apple SEP attestation, ACM or
 KeyStore integration, Find My or FileVault bypass, or account password storage.
-No Apple executable is modified. Any process in the unlocked owner's local GUI
-session can manage enrollment and toggles. Use only on a trusted prototype.
+No Apple executable is modified. For each enrollment, rename, deletion or
+policy change, the broker verifies the local console owner's password through
+OpenDirectory (`authenticate()` in `piano_fpd.c`). Use only on a trusted prototype.
 
 Root-only `metadata.v1` stores version, UID, flags, finger IDs and names. TA
 storage under `qtee-storage` is separate and can contain encrypted templates.
@@ -49,14 +49,18 @@ does not establish publisher trust.
 
 Prepare a private asset tree extracted from your own matching tablet firmware
 and calibration data. Use the complete TA image and the ten matching Goodix
-initialization buffers in the order and sizes in piano_gfpia.c. Required paths
-relative to the asset directory are
+initialization buffers in the order and sizes in piano_gfpia.c. Stage all 16 files
+relative to the asset directory.
 
 - `firmware/gfpia.mdt`
 - `init/payload-{1000,1001,1005,1014}.bin`
 - `init/payload-1113-{asp,palm}-{0,1,2}.bin`
 - `data/vendor_de/0/fpdata/{gf_calibration,gf_fdt_base,gf_module_info_0,gf_otp_info}.so`
 - `persist/data/fingerprint_version` (4 bytes)
+
+If the complete TA and version file are already staged, the remaining 14
+files are the ten initialization buffers and four owner data files. Split
+fragments do not count toward the 16.
 
 For split PIL files from your own firmware, create the destination directory
 first and run the following offline from this directory. Keep the adjacent
@@ -68,15 +72,19 @@ first and run the following offline from this directory. Keep the adjacent
 ./assemble-mdt.py /path/to/split/gfpia.mdt /path/to/assets/firmware/gfpia.mdt
 ```
 
-Run `perl validate-assets.pl /path/to/assets` offline. It prints the 16 relative
-paths after structural checks. Confirm device and firmware provenance separately.
+Run `perl validate-assets.pl --report /path/to/assets` offline for a read-only
+check. Each relative path gets `OK` or `INVALID` (missing or invalid). Exit
+status is zero only if all 16 pass. Without `--report`, validation stops at
+the first error and prints the path list only on success. Confirm device and
+firmware provenance separately.
 Keep staging private and immutable throughout installation. Reinstall requires
 the complete staging set and either zero retained assets or all 16 identical
 files. The installer never fills gaps in a retained set.
 
 Keep a working root shell and a backup of sudo_local. As the local console owner
-choose `none` or `sudo`. Lock-screen PAM remains experimental and unavailable
-for installation. Both biometric toggles initially default to off.
+choose `none` or `sudo`. The installer accepts only these modes. Both biometric
+toggles default to off. The broker rejects lock enablement and retains
+`lock-off` for legacy configurations.
 
 ```sh
 sudo ./install.sh "$(id -un)" /path/to/output /path/to/assets sudo
@@ -110,9 +118,9 @@ services changed and whether it created sudo_local. Uninstall preserves
 subsequent unrelated lines, private assets and biometric state. Remove
 `piano-fp=1` in the boot configuration separately.
 
-For manual recovery remove only the following line from the selected files
-under /etc/pam.d (sudo_local, screensaver and/or screensaver_new), then rerun
-uninstall. Leave the system password rules intact.
+For manual recovery, remove only the following line from sudo_local and
+any legacy screensaver or screensaver_new entries under /etc/pam.d.
+Then rerun uninstall. Leave the system password rules intact.
 
 ```text
 auth sufficient /private/var/piano/fingerprint/bin/pam_piano_fp.so
