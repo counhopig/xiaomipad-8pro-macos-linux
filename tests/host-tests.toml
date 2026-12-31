@@ -2731,9 +2731,11 @@ run = '''
 "$RUSTC" --edition=2021 --crate-type=lib --emit=obj -Cpanic=abort -O -Dwarnings userland/virt/gunyah/lib.rs -o "$OUT/lib.o"
 cc -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -pthread \
     userland/virt/tests/named_host.c "$OUT/lib.o" -o "$OUT/named"
+cc -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -pthread userland/virt/tests/tty_host.c -lutil -o "$OUT/tty"
 cd "$OUT"
 python3 -c 'open("Image","wb").write(bytes(16)+(4096).to_bytes(8,"little")+bytes(32)+b"ARMd"+bytes(4))'
 printf hello >initrd
+for mode in bytes off default partial reader eof term hup int job full shared nonblock background split pipe; do timeout 5 ./tty "$mode" || exit 1; done
 # All 32 padded legacy trees (1/2 CPUs, eight slot masks, RM then Linux) from ce4791b5.
 timeout 10 ./named Image initrd legacy >legacy.bin
 echo "2bd90debef55b44e5c5e6c17c67a0d3eb2739c9309666d2ee9c5aadcc8f6f1be  legacy.bin" | sha256sum -c -

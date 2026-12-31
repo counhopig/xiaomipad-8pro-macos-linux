@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <pthread.h>
 #include <signal.h>
+#include <termios.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <time.h>
@@ -33,6 +34,7 @@ static unsigned requested = 1;
 static pthread_t waiter;
 static atomic_int finished;
 static sigset_t signals;
+static int raw_console;
 static int hvc, disk = -1, net_fd = -1;
 static uint64_t sectors;
 static int termination_signal;
@@ -43,7 +45,7 @@ static int report(const char *step, unsigned long long code)
 {
     static atomic_flag sent = ATOMIC_FLAG_INIT;
     if (atomic_flag_test_and_set(&sent)) return 1;
-    char line[160];
+    char line[192];
     int n = snprintf(line, sizeof line, "gh-linux: %s (%#llx)\n", step, code);
     int flags = fcntl(STDERR_FILENO, F_GETFL);
     if (flags < 0 || fcntl(STDERR_FILENO, F_SETFL, flags | O_NONBLOCK)) return 1;
@@ -123,6 +125,7 @@ static int transmit(const uint8_t *data, size_t bytes)
     return 1;
 }
 
+static void finish(int ok);
 #include "console.h"
 #include "blk.h"
 #include "net.h"
@@ -237,9 +240,41 @@ static int serve(uint8_t *mem, int flags)
     if (connected) {
         close(kick[0]);
         close(kick[1]);
-        if (SYS(fcntl(STDIN_FILENO, F_SETFL, flags))) ok = 0;
+        if (!raw_console && SYS(fcntl(STDIN_FILENO, F_SETFL, flags))) ok = 0;
     }
     return ok && !failed;
+}
+
+static int foreground(void)
+{
+    struct stat in, out;
+    return !fstat(STDIN_FILENO, &in) && !fstat(STDOUT_FILENO, &out) &&
+           S_ISCHR(in.st_mode) && S_ISCHR(out.st_mode) && in.st_rdev == out.st_rdev &&
+           tcgetpgrp(STDIN_FILENO) == getpgrp() && tcgetpgrp(STDOUT_FILENO) == getpgrp();
+}
+
+static int set_terminal(const struct termios *state)
+{
+    while (tcsetattr(STDIN_FILENO, TCSANOW, state))
+        if (errno != EINTR) return !report("tcsetattr", errno);
+    return 1;
+}
+
+static int enter_raw(struct termios *saved, int *restore)
+{
+    if (!foreground()) return !report("lost foreground terminal", ENOTTY);
+    if (SYS(tcgetattr(STDIN_FILENO, saved))) return 0;
+    *restore = 1; // tcsetattr can apply only part of the request.
+    struct termios mode = *saved;
+    cfmakeraw(&mode);
+    mode.c_iflag &= ~(IXOFF | INPCK | IGNPAR);
+    mode.c_cc[VMIN] = 1;
+    mode.c_cc[VTIME] = 0;
+    if (!set_terminal(&mode) || SYS(tcgetattr(STDIN_FILENO, &mode))) return 0;
+    if ((mode.c_lflag & (ECHO | ICANON | ISIG | IEXTEN)) || (mode.c_oflag & OPOST) ||
+        (mode.c_iflag & (IXON | IXOFF | ICRNL | INLCR | IGNCR | ISTRIP | PARMRK)) ||
+        mode.c_cc[VMIN] != 1 || mode.c_cc[VTIME]) return !report("raw terminal", EIO);
+    return 1;
 }
 
 static int boot(int image, int archive)
@@ -258,6 +293,14 @@ static int boot(int image, int archive)
     sigaddset(&signals, SIGINT);
     sigaddset(&signals, SIGTERM);
     sigaddset(&signals, SIGUSR1);
+    if (raw_console) {
+        // Treat job control as shutdown. Never suspend with echo disabled.
+        sigaddset(&signals, SIGHUP);
+        sigaddset(&signals, SIGQUIT);
+        sigaddset(&signals, SIGTSTP);
+        sigaddset(&signals, SIGTTIN);
+        sigaddset(&signals, SIGTTOU);
+    }
     if (check("pthread_sigmask signals", pthread_sigmask(SIG_BLOCK, &signals, NULL))) return 1;
     if (ram_bytes > SIZE_MAX - unit) return report("RAM length", EOVERFLOW);
     size_t span = (size_t)ram_bytes + unit;
@@ -283,11 +326,17 @@ static int boot(int image, int archive)
             LOAD(archive, mem + initrd, n) && (prepare(mem, n) || !report("build_tree", EINVAL)) &&
             !check("Start", gh_start(client, parcel, sizeof parcel, &cpus)) && (cpus == requested || !report("Start CPUs", cpus)) &&
             !SYS(pipe(wakeup)) && !check("pthread_create waiter", pthread_create(&waiter, NULL, wait_stop, NULL))) {
-            if (!SYS(fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK)))
+            struct termios saved;
+            int restore = 0;
+            int ready = !raw_console || enter_raw(&saved, &restore);
+            if (ready && !SYS(fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK)))
                 ok = serve(mem, in);
             else finish(0);
             if (check("pthread_join waiter", pthread_join(waiter, NULL)) || !stopped) ok = 0;
             else if (check("termination signal", termination_signal)) ok = 0;
+            // Restore after all writers, including diagnostics on a shared fd.
+            if (raw_console && SYS(fcntl(STDIN_FILENO, F_SETFL, in))) ok = 0;
+            if (restore && !set_terminal(&saved)) ok = 0;
             if (SYS(fcntl(STDOUT_FILENO, F_SETFL, flags))) ok = 0;
         } else {
             if (wakeup[1] >= 0) close(wakeup[1]);
@@ -326,7 +375,6 @@ static int parse_memory(const char *value)
 
 static int launch_guest(int argc, char **argv)
 {
-    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) return report("signal SIGPIPE", errno);
     const char *path = NULL;
     if (argc >= 3 && !strcmp(argv[1], "--net-fd")) {
         if (!net_endpoint(argv[2])) return 2;
@@ -336,7 +384,10 @@ static int launch_guest(int argc, char **argv)
     int i = 3, seen_cpus = 0, seen_memory = 0;
     for (; i < argc; ++i) {
         if (!hvc && !strcmp(argv[i], "--console")) hvc = 1;
-        else if (!strcmp(argv[i], "--mem-mb")) {
+        else if (!hvc && !strcmp(argv[i], "--raw-console")) {
+            raw_console = hvc = 1;
+            if (!foreground()) return report("--raw-console needs one foreground terminal", ENOTTY);
+        } else if (!strcmp(argv[i], "--mem-mb")) {
             if (seen_memory || ++i == argc || !parse_memory(argv[i])) {
                 report("specify --mem-mb once with an even decimal value from 512 to 2048", EINVAL);
                 return 2;
@@ -362,7 +413,7 @@ static int launch_guest(int argc, char **argv)
         } else break;
     }
     if (i != argc) {
-        report("Usage: gh-linux [--net-fd N] Image initramfs [--mem-mb N] [--cpus 1|2|4] [--console] [--disk|--disk-rw FILE] (or --net-fd N last)",
+        report("Usage: gh-linux [--net-fd N] Image initramfs [--mem-mb N] [--cpus 1|2|4] [--console|--raw-console] [--disk|--disk-rw FILE] (or --net-fd N last)",
                EINVAL);
         return 2;
     }
@@ -390,7 +441,14 @@ static int launch_guest(int argc, char **argv)
 
 int main(int argc, char **argv)
 {
+    sigset_t mask;
+    if (check("save signals", pthread_sigmask(SIG_BLOCK, NULL, &mask))) return 1;
+    struct sigaction ignore = {.sa_handler = SIG_IGN}, previous;
+    sigemptyset(&ignore.sa_mask);
+    if (sigaction(SIGPIPE, &ignore, &previous)) return report("signal SIGPIPE", errno);
     int rc = launch_guest(argc, argv);
+    if (raw_console && SYS(sigaction(SIGPIPE, &previous, NULL))) rc = 1;
     if (net_fd >= 0) close(net_fd);
+    if (raw_console && check("restore signals", pthread_sigmask(SIG_SETMASK, &mask, NULL))) rc = 1;
     return rc;
 }

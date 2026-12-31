@@ -32,6 +32,8 @@ bash "$guest/alpine-vm.sh" --minirootfs alpine.tar.gz --sha256 "$ALPINE_SHA256" 
   --cpus 2 --mem-mb 2048 --console --disk-rw alpine.ext4
 ~~~
 
+仅当标准输入和输出共用同一前台终端时，才可将 `--console` 换成 `--raw-console`。此时 Ctrl-C 传给来宾。要从外部停止虚拟机，可向 `gh-linux` 发送 SIGTERM。挂断、输入结束和作业控制信号也会停止虚拟机。SIGSTOP 和 SIGKILL 会阻止清理，必要时运行 `stty sane`。
+
 - `--cpus` 可选 1、2 或 4（默认 1）。`--mem-mb` 接受 512 至 2048 之间的偶数 MiB（默认 512）。
 - `gh-linux` 自动写入设备树的 `/chosen/rng-seed`（32 字节随机数）和 `/chosen/piano,utc-seconds`（宿主机 Unix 时间）。早期用户空间用有效时间校时，将 `/dev/vda` 挂为可写 ext4，再用 `switch_root` 让 Alpine 的 `/sbin/init` 接管 PID 1。只读的 `--disk` 无法启动此镜像。
 

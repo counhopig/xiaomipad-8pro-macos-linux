@@ -32,6 +32,8 @@ Copy `kernel/arch/arm64/boot/Image`, `vm/initramfs-switchroot.gz` and `vm/alpine
   --cpus 2 --mem-mb 2048 --console --disk-rw alpine.ext4
 ~~~
 
+Replace `--console` with `--raw-console` only when stdin and stdout share the same foreground terminal. Ctrl-C goes to the guest. To stop the VM externally, send SIGTERM to `gh-linux`. Hangup, EOF and job-control signals also stop it. SIGSTOP and SIGKILL prevent cleanup. Run `stty sane` if needed.
+
 - `--cpus` accepts 1, 2 or 4 (default 1). `--mem-mb` accepts even values from 512 through 2048 MiB (default 512).
 - `gh-linux` sets the device tree properties `/chosen/rng-seed` (32 random bytes) and `/chosen/piano,utc-seconds` (host Unix time) automatically. Early userspace sets the clock from a valid timestamp, mounts `/dev/vda` as writable ext4 and uses `switch_root` to hand PID 1 to Alpine’s `/sbin/init`. Read-only `--disk` cannot boot this image.
 

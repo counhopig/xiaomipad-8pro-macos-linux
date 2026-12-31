@@ -85,7 +85,10 @@ static void *receive(void *unused)
         }
         uint8_t chunk[sizeof input];
         ssize_t n = read(STDIN_FILENO, chunk, sizeof chunk);
-        if (!n) return NULL;
+        if (!n) {
+            if (raw_console) finish(0);
+            return NULL;
+        }
         if (n < 0) {
             if (errno == EAGAIN) continue;
             break;
