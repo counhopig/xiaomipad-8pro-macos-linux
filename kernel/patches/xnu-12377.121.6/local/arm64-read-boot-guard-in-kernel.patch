@@ -1,0 +1,17 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: counhopig <counhopig@163.com>
+Date: Thu, 31 Dec 2026 12:05:55 +0800
+Subject: [PATCH] arm64: allow kernel reads of the piano boot guard
+
+PianoBootMailbox samples this read-only string during serialization.
+Without CTLFLAG_KERN, sysctl_root returns EPERM before the handler runs.
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -193,4 +193,4 @@
+ SYSCTL_PROC(_machdep, OID_AUTO, piano_boot_guard,
+-    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
+     0, 0, sysctl_piano_boot_guard, "A",
+     "piano-boot-guard: armed/healthy, the restart reason, the watchdog and its pings");

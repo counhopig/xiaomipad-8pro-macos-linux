@@ -96,6 +96,26 @@ int main(int argc, char **argv)
 
 
 class BootSwitchTests(unittest.TestCase):
+    def test_ota_guard_kernel_read(self):
+        # Replay the guard registration without downloading XNU. sysctl_root
+        # returns EPERM to kernel_sysctlbyname for OIDs without CTLFLAG_KERN.
+        root = REPO / "kernel/patches/xnu-12377.121.6"
+        source = self.work / "bsd/dev/arm64/sysctl.c"
+        source.parent.mkdir(parents=True)
+        for name in (root / "series").read_text().splitlines():
+            if not name.endswith(".patch"):
+                continue
+            patch = root / name
+            if name.startswith("sm8750/k27/0063-"):
+                hunk = patch.read_text().split("+++ b/bsd/dev/arm64/sysctl.c\n")[1].split("diff --git")[0]
+                source.write_text("".join(line[1:] for line in hunk.splitlines(True) if line.startswith("+")))
+            elif name == "local/arm64-read-boot-guard-in-kernel.patch":
+                subprocess.run(["git", "apply", "--include=bsd/dev/arm64/sysctl.c", patch],
+                               cwd=self.work, check=True)
+        kind = source.read_text().split("SYSCTL_PROC(_machdep, OID_AUTO, piano_boot_guard,")[1].split(",")[0]
+        self.assertEqual({flag.strip() for flag in kind.split("|")},
+                         {"CTLTYPE_STRING", "CTLFLAG_RD", "CTLFLAG_LOCKED", "CTLFLAG_KERN"})
+
     def test_macos_ota_status(self):
         # Compile the Darwin command path on Linux. Any attempt to use the
         # existing write API aborts, including for malformed command lines.
