@@ -5,6 +5,33 @@
 
 > `counhopig/xiaomipad-8pro-macos-linux` uses independent versioning starting at **`1.0.0`** for Xiaomi Pad 8 Pro (`piano`); section `0.11.0` and earlier are preserved verbatim from upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro.
 
+## 2.4.2
+
+2026-12-31 · **Stable release** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)
+
+### On-screen keyboard
+
+- Switch between docked, floating and split layouts with one tap. Drag the bottom grip to move the compact floating keyboard. It remembers its relative position and stays within the visible area after rotation. (#184)
+
+### Sleep, wake and peripherals
+
+- More than 45 seconds after sleep entry, fresh power button, lid-open or physical keyboard input can still trigger a full wake if the system is in stable DarkWake when the input arrives. (#183, follow-up to #180)
+- `Sm8750UsbHost` reports the first SPI 133 interrupt storm and coalesces Apple xHCI state changes. If clocks are off, it defers register sampling until resume or reports the sample as unavailable at final drain. (#182)
+- Avoid busy retries when the Bluetooth H4 receive buffer cannot fit the pending FIFO data. Count `RX_LAST_VALID` values 5–7 as four bytes when checking space. This transport scheduling change alone does not establish that A2DP audio dropouts are resolved. (#188)
+- When the magnetic keyboard cover physically detaches, `PianoKeyboard` clears the `touchSeen_` flag in `CoverPower.h` so mouse fallback is available again on reconnection. (#195)
+
+### Read-only Wi-Fi OTA preflight
+
+- `UniXNU.efi` records the SHA-256 of the selected Darwin bundle in `/chosen/piano-ota-v1`. It adds the partition UUID only when it confirms that the identified volume is `macos_esp`. (#191)
+- `PianoBootMailbox` publishes optional `boot_evidence`. Both `userland/esp-update/preflight.py` (#192) and `boot-switch --ota-status` (#193) decode it into fields such as `loaded_sha256`.
+- `drivers/soc/ufs/EspNextLayout.h` checks the GPT and FAT32 layout of `macos_esp` without writing to it and verifies that `BOOT.NEXT.BIN` occupies a contiguous extent. Remote verification still fails closed and ESP writes remain unsupported (`write_provider: unsupported`). (#196)
+
+### Standalone Gunyah tools (excluded from the default bundle)
+
+- In `gh-linux`, attach a read-only disk image with `--disk` (#186) or enable writes with `--disk-rw` (#187). Writes fall back to write-through if the guest does not negotiate `FLUSH`.
+- Use `--net-fd` to enable `virtio-net` over an inherited Unix datagram socket (#190). Select one vCPU or two-vCPU SMP with `--cpus 1|2`. The default remains one vCPU. (#194)
+- `gh-nat` adds initial Ethernet, ARP, IPv4 and ICMP framing. It does not yet forward traffic. (#197)
+
 ## 2.4.1
 
 2026-12-31 · **Stable release** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)

@@ -5,6 +5,33 @@
 
 > 本仓采用独立版本号（自 **`1.0.0`** 起），记录 `counhopig/xiaomipad-8pro-macos-linux` 在小米平板 8 Pro（`piano`）上的演进；下方 `0.11.0` 及更早版本为上游 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 的历史记录（原样保留）。小米平板 8 Pro 的实际支持情况以[本仓硬件状态](README.md#硬件支持状态)为准。
 
+## 2.4.2
+
+2026-12-31 · **正式版** · 小米平板 8 Pro（`piano`）· macOS 27.3（`26C62`）
+
+### 屏幕键盘
+
+- 一键切换停靠、悬浮和分体布局。拖动紧凑悬浮键盘底部的把手即可移动键盘。系统会记住相对位置，旋转屏幕后自动将键盘限制在可见区域内。（#184）
+
+### 睡眠、唤醒与外设
+
+- 从进入睡眠起算，超过 45 秒后，若新的电源键、开盖或实体键盘输入到达时系统处于稳定的 DarkWake 状态，仍可触发完整唤醒。（#183，跟进 #180）
+- `Sm8750UsbHost` 报告首次 SPI 133 中断风暴，并合并记录 Apple xHCI 状态变化。时钟关闭时，寄存器采样推迟到恢复后，若最终仍无法采样，则标记为不可用。（#182）
+- 蓝牙 H4 接收缓冲区放不下 FIFO 中的待收数据时，避免 CPU 忙等重试。计算所需空间时，`RX_LAST_VALID` 为 5–7 按 4 字节处理。此项调整仅涉及传输调度，A2DP 音频断续问题仍待验证。（#188）
+- 物理拆下磁吸键盘保护套时，`PianoKeyboard` 清除 `CoverPower.h` 中的 `touchSeen_` 标志，让重新连接的键盘可以再次回退到鼠标模式。（#195）
+
+### Wi-Fi OTA 只读预检
+
+- `UniXNU.efi` 将所选 Darwin 启动包的 SHA-256 记录到 `/chosen/piano-ota-v1`。仅在确认已识别的卷为 `macos_esp` 时，才一并记录其分区 UUID。（#191）
+- `PianoBootMailbox` 发布可选的 `boot_evidence`。`userland/esp-update/preflight.py`（#192）和 `boot-switch --ota-status`（#193）将其解码为 `loaded_sha256` 等字段。
+- `drivers/soc/ufs/EspNextLayout.h` 只读检查 `macos_esp` 的 GPT 和 FAT32 布局，验证 `BOOT.NEXT.BIN` 是否占用连续区间。远程验证仍默认拒绝通过，仍不支持写入 ESP（`write_provider: unsupported`）。（#196）
+
+### 独立 Gunyah 用户空间工具（默认安装包不含）
+
+- `gh-linux` 可用 `--disk` 挂接只读磁盘镜像（#186），或用 `--disk-rw` 启用写入（#187）。若客体未协商 `FLUSH`，则采用直写模式。
+- 可用 `--net-fd` 通过继承的 Unix 数据报套接字启用 `virtio-net`（#190），用 `--cpus 1|2` 选择单核或双核 SMP，默认仍为单核（#194）。
+- `gh-nat` 新增以太网、ARP、IPv4 和 ICMP 的基础报文处理，尚不转发流量。（#197）
+
 ## 2.4.1
 
 2026-12-31 · **正式版** · 小米平板 8 Pro（`piano`）· macOS 27.3（`26C62`）
