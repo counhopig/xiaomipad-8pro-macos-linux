@@ -3,6 +3,7 @@
 import base64
 import gzip
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -180,6 +181,9 @@ with TemporaryDirectory() as tmp:
     reject(tree + key, b"--busybox")
     Path("absent").rename("bb")
     reject(key, b"--rootfs-dir")
+    for flags in (["--docker", "--docker"], ["--size-mib", "--docker"], ["--docker=yes"], ["--docker", "off"],
+                  ["--docker", "--minirootfs", "bb"]):
+        reject(tree + key + flags, b"--docker")
     reject(key + ["--minirootfs", "bb", "--sha256", "bad",
                   "--apk-cache", "bb", "--apk-sha256", "bad"], b"digest")
     for size in ("0", "-5", "1G", "20", "31", "10000000", "1+1", "9" * 100):
@@ -313,3 +317,144 @@ echo "$*" >"$RECORD/apk"
     assert "iface eth0 inet dhcp" in inspect("cat /etc/network/interfaces")
     for name in ("networking", "chronyd", "sshd"):
         assert "/etc/init.d/" + name in inspect("stat /etc/runlevels/default/" + name)
+
+    helper = "/usr/local/bin/piano-docker-check"
+    daemon = "/etc/docker/daemon.json"
+    sysctls = "/etc/sysctl.d/90-piano-docker.conf"
+    services = ("/etc/runlevels/boot/cgroups", "/etc/runlevels/default/docker")
+
+    def check_default(rc_conf):
+        for path in (daemon, helper, sysctls, *services):
+            assert not inspect("stat " + path), path
+        assert inspect("cat /etc/rc.conf") == rc_conf
+
+    def check_services():
+        for path in services:
+            stat = inspect("stat " + path)
+            assert "Type: symlink" in stat, stat
+            assert f'Fast link dest: "/etc/init.d/{Path(path).name}"' in stat.splitlines(), stat
+
+    check_default("")
+    shutil.rmtree("out")
+
+    pins = ("docker=28.3.3-r5 docker-cli=28.3.3-r5 docker-openrc=28.3.3-r5 "
+            "containerd=2.1.5-r2 runc=1.3.7-r0 iptables=1.8.11-r1 nftables=1.1.3-r0").split()
+    db = Path("root/lib/apk/db/installed")
+    db.parent.mkdir(parents=True)
+    records = "".join("P:" + pin.replace("=", "\nV:") + "\n\n" for pin in pins)
+    services_dir = Path("root/etc/init.d")
+    services_dir.mkdir(parents=True)
+    (services_dir / "cgroups").touch(mode=0o755)
+    build = prefix + cmd + tree + key + ["--size-mib", "64", "--docker"]
+
+    def reject_build(message):
+        result = run(build, capture_output=True)
+        assert result.returncode and message in result.stderr, result.stderr
+        shutil.rmtree("out")
+
+    db.write_text(records.replace("1.3.7-r0", "1.3.7-r1"))
+    reject_build(b"need runc=")
+    db.write_text(records)
+    reject_build(b"missing service default/docker")
+    docker_service = services_dir / "docker"
+    docker_service.touch(mode=0o644)
+    reject_build(b"missing service default/docker")
+    docker_service.chmod(0o755)
+    Path("root/etc/rc.conf").write_text('rc_cgroup_mode="hybrid"')
+    run(build, check=True)
+    assert json.loads(inspect("cat " + daemon)) == {
+        "storage-driver": "overlay2", "exec-opts": ["native.cgroupdriver=cgroupfs"],
+        "bip": "172.18.0.1/16", "hosts": ["unix:///var/run/docker.sock"]}
+    assert inspect("cat /etc/rc.conf").splitlines() == [
+        'rc_cgroup_mode="hybrid"', 'rc_cgroup_mode="unified"']
+    assert inspect("cat " + sysctls).splitlines() == [
+        "net.ipv4.ip_forward=1", "net.bridge.bridge-nf-call-iptables=1",
+        "net.bridge.bridge-nf-call-ip6tables=1"]
+    check_services()
+    assert "0755" in inspect("stat " + helper).split()
+    script = inspect("cat " + helper)
+    run(["sh", "-n"], input=script, text=True, check=True)
+    # Run the installed check against synthetic proc/sys trees and CLI output.
+    fixture = Path("fixture")
+    for name, value in {
+        "proc/mounts": "cgroup2 fixture/sys/fs/cgroup cgroup2 rw 0 0",
+        "proc/filesystems": "nodev overlay",
+        "sys/fs/cgroup/cgroup.controllers": "cpu memory pids",
+        "sys/fs/cgroup/cgroup.subtree_control": "cpu memory pids",
+        "proc/sys/net/ipv4/ip_forward": "1",
+        "proc/sys/net/bridge/bridge-nf-call-iptables": "1",
+        "proc/sys/net/bridge/bridge-nf-call-ip6tables": "1",
+    }.items():
+        path = fixture / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_text(value + "\n")
+    probe = script.replace("/proc/", "fixture/proc/").replace("/sys/fs/", "fixture/sys/fs/")
+    mocks = r"""
+iptables() { printf '%s\n' "$@" >iptables.args; echo "$frontend_mock"; return "$iptables_rc"; }
+docker() { printf '%s\n' "$@" >docker.args; echo "$info_mock"; return "$docker_rc"; }
+"""
+    info = '28.3.3 overlay2 cgroupfs 2 ["name=seccomp,profile=builtin"]'
+
+    def check_probe(error=None, frontend="(nf_tables)", output=info, iptables_rc="0", docker_rc="0"):
+        result = run(["sh", "-c", mocks + probe], capture_output=True, text=True,
+                     env=dict(os.environ, frontend_mock=frontend, info_mock=output,
+                              iptables_rc=iptables_rc, docker_rc=docker_rc))
+        if error is None:
+            assert result.returncode == 0, result.stderr
+        else:
+            assert result.returncode == 1 and result.stderr.strip() == (
+                "piano-docker-check: " + error), (error, result)
+
+    check_probe()
+    assert Path("iptables.args").read_text().splitlines() == ["-V"]
+    assert Path("docker.args").read_text().splitlines() == [
+        "-H", "unix:///var/run/docker.sock", "info", "--format",
+        "{{.ServerVersion}} {{.Driver}} {{.CgroupDriver}} {{.CgroupVersion}} {{json .SecurityOptions}}"]
+    check_probe("iptables", iptables_rc="1")
+    check_probe("docker info (see /var/log/docker.log)", docker_rc="1")
+    check_probe("(legacy)", frontend="(legacy)")
+    for field, invalid in (("overlay2", "vfs"), ("seccomp", "none")):
+        check_probe("unexpected Docker configuration", output=info.replace(field, invalid))
+
+    def reject_fixture(name, value, error):
+        path = fixture / name
+        original = path.read_text()
+        try:
+            path.write_text(value + "\n")
+            check_probe(error)
+        finally:
+            path.write_text(original)
+
+    reject_fixture("proc/mounts", "cgroup2 fixture/sys/fs/cgroup cgroup rw 0 0", "cgroup2")
+    reject_fixture("proc/filesystems", "nodev tmpfs", "overlay")
+    controllers = ("cpu", "memory", "pids")
+    for file in ("cgroup.controllers", "cgroup.subtree_control"):
+        for missing in controllers:
+            remaining = " ".join(c for c in controllers if c != missing)
+            reject_fixture("sys/fs/cgroup/" + file, remaining, f"{missing} in {file}")
+    for setting in ("ipv4/ip_forward", "bridge/bridge-nf-call-iptables", "bridge/bridge-nf-call-ip6tables"):
+        reject_fixture("proc/sys/net/" + setting, "0", setting)
+    assert inspect("cat " + ssh + "/authorized_keys").strip() == public.decode()
+    shutil.rmtree("out")
+
+    # Capture offline APK arguments without executing arm64 binaries.
+    run(["tar", "-czf", "snapshot", "-C", "root", "."], check=True)
+    digest = hashlib.sha256(Path("snapshot").read_bytes()).hexdigest()
+    Path("chroot").write_text('#!/bin/sh\nprintf "%s\\n" "$@" >args\n')
+    Path("chroot").chmod(0o755)
+    base_args = ("/sbin/apk --no-network --repositories-file /packages/repos add "
+                 "alpine-base openrc openssh openssh-server-common-openrc ca-certificates curl "
+                 "chrony chrony-openrc python3 build-base iproute2 rsync").split()
+    for flags in ([], ["--docker"]):
+        run(prefix + cmd + flags + key + [
+            "--minirootfs", "snapshot", "--sha256", digest, "--apk-cache", "snapshot",
+            "--apk-sha256", digest, "--size-mib", "64"], check=True,
+            env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]))
+        args = Path("args").read_text().splitlines()
+        assert args[1:] == base_args + (pins if flags else []), args
+        Path("args").unlink()
+        if flags:
+            check_services()
+        else:
+            check_default('rc_cgroup_mode="hybrid"')
+        shutil.rmtree("out")

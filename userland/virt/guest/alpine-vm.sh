@@ -9,12 +9,23 @@ export LC_ALL=C
 umask 022
 die() { echo "alpine-vm: $*" >&2; exit 1; }
 usage() {
-    die 'use --busybox FILE --ssh-pubkey FILE --out NEW_DIR [--size-mib N]
+    die 'use --busybox FILE --ssh-pubkey FILE --out NEW_DIR [--size-mib N] [--docker]
     --rootfs-dir DIR or --minirootfs FILE --sha256 HEX --apk-cache FILE --apk-sha256 HEX'
 }
 tree= tarball= digest= cache= lock= bb= key= out= size=2048
+docker=
+packages=()
 while (($#)); do
-    [[ -n ${2:-} ]] || usage
+    if [[ $1 == --docker ]]; then
+        [[ -z $docker ]] || usage
+        docker=yes
+        # Alpine 3.22 aarch64 ships iptables-nft as the default in iptables.
+        packages=(docker=28.3.3-r5 docker-cli=28.3.3-r5 docker-openrc=28.3.3-r5
+                  containerd=2.1.5-r2 runc=1.3.7-r0 iptables=1.8.11-r1 nftables=1.1.3-r0)
+        shift
+        continue
+    fi
+    [[ -n ${2:-} && $2 != --docker ]] || usage
     case $1 in
         --rootfs-dir) tree=$2 ;;
         --minirootfs) tarball=$2 ;;
@@ -79,7 +90,7 @@ else
     printf '/packages/%s\n' main community >"$r/packages/repos"
     chroot "$r" /sbin/apk --no-network --repositories-file /packages/repos add \
         alpine-base openrc openssh openssh-server-common-openrc ca-certificates curl \
-        chrony chrony-openrc python3 build-base iproute2 rsync
+        chrony chrony-openrc python3 build-base iproute2 rsync "${packages[@]}"
     rm -rf "$r/packages"
 fi
 cd "$r"
@@ -131,6 +142,62 @@ for service in sysinit/{devfs,dmesg,mdev,hwdrivers} boot/{bootmisc,hostname,loca
     default/{networking,chronyd,sshd} shutdown/{mount-ro,killprocs,savecache}; do
     ln -sfn "/etc/init.d/${service#*/}" "etc/runlevels/$service"
 done
+if [[ $docker ]]; then
+    # Check both prepared trees and fresh installs against the same APK pins.
+    [[ -f lib/apk/db/installed ]] || die 'missing Docker package database'
+    installed=$(awk '/^P:/{p=substr($0,3)} /^V:/{print p "=" substr($0,3)}' lib/apk/db/installed)
+    for pin in "${packages[@]}"; do
+        grep -Fxq "$pin" <<<"$installed" || die "need $pin"
+    done
+    for service in boot/cgroups default/docker; do
+        [[ -x etc/init.d/${service#*/} ]] || die "missing service $service"
+        ln -sfn "/etc/init.d/${service#*/}" "etc/runlevels/$service"
+    done
+    mkdir -p etc/{docker,sysctl.d} usr/local/bin
+    printf '\nrc_cgroup_mode="unified"\n' >>etc/rc.conf
+    cat >etc/sysctl.d/90-piano-docker.conf <<'CONFIG'
+net.ipv4.ip_forward=1
+net.bridge.bridge-nf-call-iptables=1
+net.bridge.bridge-nf-call-ip6tables=1
+CONFIG
+    # Keep /var/lib/docker on the guest ext4 root. Only guest admins use Docker.
+    # gh-nat --forward 2222:22 --forward 8080:8080 listens on host loopback.
+    # Publish with docker run -p 10.0.2.15:8080:80 IMAGE inside the VM.
+    cat >etc/docker/daemon.json <<'CONFIG'
+{
+  "storage-driver": "overlay2",
+  "exec-opts": ["native.cgroupdriver=cgroupfs"],
+  "bip": "172.18.0.1/16",
+  "hosts": ["unix:///var/run/docker.sock"]
+}
+CONFIG
+    cat >usr/local/bin/piano-docker-check <<'CHECK'
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+set -eu
+fail() { echo "piano-docker-check: $*" >&2; exit 1; }
+cg=/sys/fs/cgroup
+grep -q " $cg cgroup2 " /proc/mounts || fail cgroup2
+for controller in cpu memory pids; do
+    for file in cgroup.controllers cgroup.subtree_control; do
+        grep -qw "$controller" "$cg/$file" || fail "$controller in $file"
+    done
+done
+grep -qw overlay /proc/filesystems || fail overlay
+for setting in ipv4/ip_forward bridge/bridge-nf-call-iptables bridge/bridge-nf-call-ip6tables; do
+    [ "$(cat "/proc/sys/net/$setting")" = 1 ] || fail "$setting"
+done
+frontend=$(iptables -V) || fail iptables
+case $frontend in *'(nf_tables)'*) ;; *) fail "$frontend" ;; esac
+echo "$frontend"
+info=$(docker -H unix:///var/run/docker.sock info --format \
+    '{{.ServerVersion}} {{.Driver}} {{.CgroupDriver}} {{.CgroupVersion}} {{json .SecurityOptions}}') ||
+    fail 'docker info (see /var/log/docker.log)'
+echo "$info"
+case $info in *' overlay2 cgroupfs 2 '*name=seccomp*) ;; *) fail 'unexpected Docker configuration' ;; esac
+CHECK
+    chmod 755 usr/local/bin/piano-docker-check
+fi
 cat >etc/inittab <<'CONFIG'
 ::sysinit:/sbin/openrc sysinit
 ::sysinit:/sbin/openrc boot
