@@ -1376,6 +1376,11 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         command.parent.mkdir(parents=True)
         command.touch(mode=0o644)
         self.assertEqual(dict(entries(self.root))[command], 0o755)
+        relocate = runpy.run_path(str(REPO / 'tools/build-support/desktop.py'))['relocate']
+        helper = dict(source=str(command), path=str(command.relative_to(self.root)), volume='Project')
+        relocate([helper], self.root)
+        app = (REPO / 'userland/diag/DiagApp.m').read_text()
+        self.assertIn(f'fileURLWithPath:@"/{helper["path"]}"', app)
 
     def test_userland_keys_track_their_inputs(self):
         repo = cloned_repo(self.root, ['boards', 'tools', 'userland', 'drivers', 'VERSION'])

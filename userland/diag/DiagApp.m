@@ -841,7 +841,7 @@
 - (void)onFlash:(id)sender {
     (void)sender;
     NSTask *task = [NSTask new];
-    task.executableURL = [NSURL fileURLWithPath:@"/usr/local/bin/piano-torch"];
+    task.executableURL = [NSURL fileURLWithPath:@"/opt/piano/bin/piano-torch"];
     task.arguments = @[@"flash", @"25", @"100"];
     task.terminationHandler = ^(NSTask *done) {
         dispatch_async(dispatch_get_main_queue(), ^{
