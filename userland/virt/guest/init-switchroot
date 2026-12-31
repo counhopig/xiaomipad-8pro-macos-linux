@@ -1,0 +1,67 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin LC_ALL=C
+
+fail() {
+    echo "switchroot: $* failed" >&2
+    sync
+    poweroff -f
+    while :; do sleep 1; done
+}
+
+# Chosen supplies a Unix time between 2024 and 2100, optionally NUL terminated.
+valid_utc() {
+    case "$1" in *[!0-9]*|'') return 1 ;; esac
+    [ "${#1}" = 10 ] && [ "$1" -ge 1704067200 ] && [ "$1" -le 4102444800 ]
+}
+
+read_utc() {
+    # Reserve @ for NUL so shell substitution cannot hide embedded delimiters.
+    utc=$(tr '\000@\n' '@XX') || return 1
+    utc=${utc%@}
+    valid_utc "$utc"
+}
+
+mount -t devtmpfs devtmpfs /dev || fail devtmpfs
+console=/dev/console
+if [ -c /dev/hvc0 ]; then console=/dev/hvc0; fi
+# Open on a function call so a redirection error cannot terminate PID 1.
+attach_console() { exec 0<&3 1>&3 2>&1; }
+[ -c "$console" ] && attach_console 3<>"$console" || fail console
+mount -t proc proc /proc || fail proc
+mount -t sysfs sysfs /sys || fail sysfs
+clock=/sys/firmware/devicetree/base/chosen/piano,utc-seconds
+if [ -f "$clock" ] && read_utc <"$clock"; then
+    date -u -s "@$utc" || fail date
+else
+    if [ -f "$clock" ]; then echo "switchroot: invalid DT UTC, using RTC" >&2; fi
+    valid_utc "$(date +%s)" || echo "switchroot: RTC out of range, continuing without trusted time" >&2
+fi
+
+# Allow ten seconds for virtio block discovery.
+left=10
+while [ ! -b /dev/vda ]; do
+    [ "$left" -gt 0 ] || fail "wait /dev/vda"
+    sleep 1
+    left=$((left - 1))
+done
+[ "$(cat /sys/block/vda/ro)" = 0 ] || fail "read-only /dev/vda"
+mount -t ext4 -o rw /dev/vda /newroot || fail "mount ext4"
+grep -q '^/dev/vda /newroot ext4 rw,' /proc/mounts || fail "writable root"
+
+# Alpine may use an absolute link to BusyBox.
+init=/newroot/sbin/init
+[ ! -L /newroot/sbin ] || fail /sbin/init
+if [ -L "$init" ]; then
+    case $(readlink -n "$init" && echo .) in
+        /bin/busybox.|../bin/busybox.) init=/newroot/bin/busybox ;;
+        *) fail /sbin/init ;;
+    esac
+fi
+[ "$(readlink -f "$init")" = "$init" ] || fail /sbin/init
+[ -f "$init" ] && [ -x "$init" ] || fail /sbin/init
+for fs in proc sys dev; do
+    [ ! -L "/newroot/$fs" ] || fail "move $fs"
+    mount -o move "/$fs" "/newroot/$fs" || fail "move $fs"
+done
+exec /bin/busybox switch_root /newroot /sbin/init
