@@ -101,10 +101,58 @@ int gh_start(uint32_t c, const void *p, size_t n, uint64_t *cpus)
     return 0;
 }
 
+static uint64_t mmio(uint32_t at, unsigned width)
+{
+    struct Sm8750GunyahEvent e = {kSm8750GunyahEventRead, GUEST_VIRTIO + at, width, 0};
+    assert(access_console(&e));
+    return e.value;
+}
+
+static void window(unsigned cols, unsigned rows)
+{
+    struct winsize ws = {.ws_col = cols, .ws_row = rows};
+    assert(!ioctl(0, TIOCSWINSZ, &ws));
+}
+
+static void check_size(void)
+{
+    assert(mmio(0x10, 4) == 1 && mmio(0xfc, 4) == 1);
+    assert(mmio(0x100, 2) == 132 && mmio(0x102, 2) == 43);
+    assert(mmio(0x100, 4) == (43u << 16 | 132));
+    struct Sm8750GunyahEvent invalid[] = {
+        {kSm8750GunyahEventWrite, GUEST_VIRTIO + 0x70, 2, 4},
+        {kSm8750GunyahEventWrite, GUEST_VIRTIO + 0x70, 1, 4},
+        {kSm8750GunyahEventWrite, GUEST_VIRTIO + 0x70, 8, 4},
+        {kSm8750GunyahEventWrite, GUEST_VIRTIO + 0x72, 4, 4},
+        {kSm8750GunyahEventWrite, GUEST_VIRTIO + 0x100, 2, 0},
+        {kSm8750GunyahEventRead, GUEST_VIRTIO + 0xfc, 2, 0},
+        {kSm8750GunyahEventRead, GUEST_VIRTIO + 0x100, 1, 0},
+        {kSm8750GunyahEventRead, GUEST_VIRTIO + 0x101, 2, 0},
+        {kSm8750GunyahEventRead, GUEST_VIRTIO + 0x102, 4, 0},
+        {kSm8750GunyahEventRead, GUEST_VIRTIO + 0x100, 8, 0},
+    };
+    for (unsigned i = 0; i < sizeof invalid / sizeof *invalid; ++i)
+        assert(!access_console(&invalid[i]));
+    assert(!mmio(0x70, 4));
+    read_console_size();
+    window(0, 25);
+    read_console_size();
+    window(80, 0);
+    read_console_size();
+    assert(mmio(0xfc, 4) == 1 && mmio(0x100, 4) == (43u << 16 | 132));
+    window(300, 50);
+    read_console_size();
+    assert(mmio(0xfc, 4) == 2);
+    assert(mmio(0x100, 2) == 300 && mmio(0x102, 2) == 50);
+}
+
 int gh_run(uint32_t c, uint32_t cpu, struct Sm8750GunyahEvent *e)
 {
     assert(c == 1 && !cpu && hvc);
     assert((fcntl(0, F_GETFL) & O_NONBLOCK) && (fcntl(1, F_GETFL) & O_NONBLOCK));
+    if (CASE("default") || CASE("nonblock"))
+        assert(!mmio(0x10, 4) && !mmio(0xfc, 4) && !mmio(0x100, 4));
+    if (CASE("off")) check_size();
     if (CASE("default")) unchanged();
     else {
         struct termios active;
@@ -157,6 +205,8 @@ static void exercise(void)
     assert(setsid() > 0 && !openpty(&master, &slave, NULL, NULL, NULL));
     assert(!ioctl(slave, TIOCSCTTY, 0) && !tcsetpgrp(slave, getpgrp()));
     assert(dup2(slave, 0) == 0);
+    if (CASE("off") || CASE("default")) window(132, 43);
+    if (CASE("nonblock")) window(0, 24);
     int out = CASE("shared") ? slave : open(ttyname(slave), O_RDWR | O_NOCTTY);
     int other;
     if (CASE("split")) assert(!openpty(&other, &out, NULL, NULL, NULL));

@@ -6,6 +6,7 @@
 #include <stdatomic.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <pthread.h>
 #include <signal.h>
@@ -333,6 +334,7 @@ static int boot(int image, int archive)
             struct termios saved;
             int restore = 0;
             int ready = !raw_console || enter_raw(&saved, &restore);
+            if (ready && raw_console) read_console_size();
             if (ready && !SYS(fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK)))
                 ok = serve(mem, in);
             else finish(0);

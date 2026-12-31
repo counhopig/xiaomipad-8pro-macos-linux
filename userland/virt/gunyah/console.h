@@ -52,13 +52,33 @@ static struct device console = {
     .type = VIRTIO_CONSOLE, .queues = 2, .notify = notify, .interrupt = interrupt
 };
 
+// Virtio 1.2 section 5.3.4: little-endian columns then rows.
+static void read_console_size(void)
+{
+    static uint16_t size[2];
+    struct winsize ws;
+    if (ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) || !ws.ws_col || !ws.ws_row) return;
+    const uint16_t next[] = {ws.ws_col, ws.ws_row};
+    pthread_mutex_lock(&lock);
+    if (memcmp(size, next, sizeof size)) {
+        memcpy(size, next, sizeof size);
+        console.features |= 1; // VIRTIO_CONSOLE_F_SIZE
+        console.config = (const uint8_t *)size;
+        console.config_bytes = sizeof size;
+        ++console.generation;
+    }
+    pthread_mutex_unlock(&lock);
+}
+
 static int access_console(struct Sm8750GunyahEvent *e)
 {
     uint32_t at = (uint32_t)(e->address - GUEST_VIRTIO);
-    if (e->width != 4 || (at & 3)) return 0;
+    bool dimension = raw_console && e->event == kSm8750GunyahEventRead &&
+                     (at == 0x100 || at == 0x102) && e->width == 2;
+    if (!dimension && (e->width != 4 || (at & 3))) return 0;
     pthread_mutex_lock(&lock);
     if (e->event == kSm8750GunyahEventRead) {
-        e->value = virtio_read(&console, at, 4);
+        e->value = virtio_read(&console, at, e->width);
     } else if (e->event == kSm8750GunyahEventWrite) {
         virtio_write(&console, at, (uint32_t)e->value);
         e->value = 0;

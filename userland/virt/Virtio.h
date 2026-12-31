@@ -31,6 +31,7 @@ struct device {
     uint64_t features, needed;   // offered; and those of them without which the device does not work
     const uint8_t *config;
     unsigned config_bytes;
+    uint32_t generation;
     const struct region *shared;
     void (*notify)(struct device *, unsigned queue);
     void (*interrupt)(struct device *);
@@ -181,6 +182,7 @@ static inline uint64_t virtio_read(struct device *d, uint32_t at, unsigned width
     case 0x44: return q && q->ready;
     case VIRTIO_INTERRUPT_STATUS: return d->pending;
     case 0x70: return d->status;
+    case 0xfc: return d->generation;
     }
     return 0;
 }
