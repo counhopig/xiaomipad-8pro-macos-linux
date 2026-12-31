@@ -21,9 +21,16 @@ static int disk_open(const char *, int);
 #define fsync disk_sync
 #define pwrite disk_pwrite
 #define pread disk_pread
+#include <sys/socket.h>
+static ssize_t test_send(int, const void *, size_t, int);
+static ssize_t test_recv(int, void *, size_t, int);
+#define send test_send
+#define recv test_recv
 #define main launch
 #include "../gunyah/linux.c"
 #undef main
+#undef send
+#undef recv
 #undef pread
 #undef pwrite
 #undef fsync
@@ -33,6 +40,7 @@ static int disk_open(const char *, int);
 #undef munmap
 #include <assert.h>
 #include <stdatomic.h>
+#include <time.h>
 #include <stdlib.h>
 
 int gh_ring(uint32_t, uint32_t);
@@ -132,6 +140,7 @@ static int track_unmap(void *addr, size_t len)
 
 static int spawn(pthread_t *t, const pthread_attr_t *attr, void *(*func)(void *), void *arg)
 {
+    if (func == net_receive && IS("net-spawn")) return EAGAIN;
     if (func == receive && IS("hvc-spawn")) return EAGAIN;
     return pthread_create(t, attr, func, arg);
 }
@@ -211,7 +220,7 @@ int IOConnectCallMethod(uint32_t connection, uint32_t selector, const uint64_t *
     assert(in[0] == unit && in[1] == unit && bytes == 2 * unit && !data && !len && *n == 1);
     assert(!memcmp(mapping + 56, "ARMd", 4) && !memcmp(mapping + initrd, "hello", 5));
     assert(!memcmp(p, "\x00\x00\xb1\xd2", 4) && !memcmp(p + 16, "\x04\x00\xb0\xd2\x80\x00\x1f\xd6", 8));
-    if (IS("off") || IS("hvc-tx") || IS("blk-read") || IS("blk-both")) {
+    if (net_fd >= 0 || IS("off") || IS("hvc-tx") || IS("blk-read") || IS("blk-both")) {
         dump("rm.dtb", p + unit);
         dump("linux.dtb", mapping + dt);
     }
@@ -442,11 +451,188 @@ static int disk_event(struct Sm8750GunyahEvent *e)
     }
 }
 
+static int pair[2], sends;
+static atomic_int net_bells, receives;
+static struct timespec shutdown_start;
+static ssize_t test_send(int fd, const void *buf, size_t size, int flags)
+{
+    assert(fd == net_fd && flags == MSG_DONTWAIT);
+    if (IS("net-retry") && !sends++) {
+        errno = EINTR;
+        return -1;
+    }
+    return send(fd, buf, size, flags);
+}
+
+static ssize_t test_recv(int fd, void *buf, size_t size, int flags)
+{
+    assert(fd == net_fd && flags == MSG_DONTWAIT);
+    if (++receives <= 2 && IS("net-retry")) {
+        errno = receives == 1 ? EINTR : EAGAIN;
+        return -1;
+    }
+    return recv(fd, buf, size, flags);
+}
+
+static void net_write(unsigned offset, uint32_t value)
+{
+    struct Sm8750GunyahEvent e = {kSm8750GunyahEventWrite, NET_BASE + offset, 4, value};
+    assert(access_net(&e) && !e.value);
+}
+
+static uint64_t net_read(unsigned offset, unsigned width)
+{
+    struct Sm8750GunyahEvent e = {kSm8750GunyahEventRead, NET_BASE + offset, width, 0};
+    assert(access_net(&e));
+    return e.value;
+}
+
+static const uint8_t arp[] = {255, 255, 255, 255, 255, 255, 2, 0,  0, 0, 0, 3, 8, 6, 0, 1, 8, 0,  6, 4, 0,
+                              1,   2,   0,   0,   0,   0,   3, 10, 0, 0, 2, 0, 0, 0, 0, 0, 0, 10, 0, 0, 1};
+
+static int net_event(struct Sm8750GunyahEvent *e)
+{
+    uint8_t *p = mapping + 8192;
+    const uint32_t base = GUEST_RAM + 8192;
+    struct descriptor {
+        uint64_t at;
+        uint32_t len;
+        uint16_t flags, next;
+    };
+    struct descriptor chain[] = {{base + 256, 5, 1, 1}, {base + 512, 20, 1, 2}, {base + 768, 29, 0, 0}};
+    uint8_t packet[54] = {0}, wire[1600] = {0};
+    memcpy(packet + 12, arp, sizeof arp);
+    if (++runs == 1) {
+        *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventRead, NET_BASE + 8, 4, 0};
+        return 0;
+    }
+    if (runs == 2) {
+        assert(e->value == 1 && net_read(4, 4) == 2 && net_read(0x10, 4) == 0x10020);
+        if (IS("net-shutdown")) {
+            while (!receives) sched_yield();
+            usleep(100000);
+            assert(!clock_gettime(CLOCK_MONOTONIC, &shutdown_start));
+            *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventExit, 0, 0, kSm8750GunyahExitOff};
+            return 0;
+        }
+        if (IS("net-term") || IS("net-int")) {
+            assert(!kill(getpid(), IS("net-int") ? SIGINT : SIGTERM));
+            while (!atomic_load(&stops)) sched_yield();
+            return 1;
+        }
+        for (unsigned i = 0; i < 6; ++i) assert(net_read(0x100 + i, 1) == arp[6 + i]);
+        assert(net_read(0x106, 2) == 1);
+        net_write(0x14, 1);
+        assert(net_read(0x10, 4) == 3);
+        net_write(0x20, 0x10020);
+        net_write(0x24, 1);
+        net_write(0x20, 3);
+        for (unsigned q = 0; q < 2; ++q) {
+            net_write(0x30, q);
+            net_write(0x38, 4);
+            net_write(0x80, base + (1 - q) * 4096);
+            net_write(0x90, base + (1 - q) * 4096 + 64);
+            net_write(0xa0, base + (1 - q) * 4096 + 128);
+            net_write(0x44, 1);
+        }
+        net_write(0x70, 15);
+        assert(net_read(0x70, 4) == 15);
+        if (IS("net-full")) {
+            while (send(net_fd, arp, sizeof arp, MSG_DONTWAIT) >= 0) {
+            }
+            assert(errno == EAGAIN);
+        }
+        if (IS("net-peer")) assert(!close(pair[1]));
+        if (IS("net-single")) chain[0] = (struct descriptor){base + 256, 54, 0, 0};
+        if (IS("net-big")) chain[2].len = 1502;
+        if (IS("net-short")) chain[0] = (struct descriptor){base + 256, 11, 0, 0};
+        if (IS("net-direction")) chain[2].flags = 2;
+        if (IS("net-bounds")) chain[2].at = GUEST_RAM + ram - 1;
+        if (IS("net-offload")) packet[1] = 1;
+        memcpy(p, chain, sizeof chain);
+        memcpy(p + 256, packet, IS("net-single") ? 54 : 5);
+        memcpy(p + 512, packet + 5, 20);
+        memcpy(p + 768, packet + 25, 29);
+        p[66] = 1;
+        p[64] = IS("net-suppress");
+        *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventWrite, NET_BASE + VIRTIO_NOTIFY, 4, 1};
+        return 0;
+    }
+    assert(runs == 3 && !e->value);
+    int broken = IS("net-direction") || IS("net-bounds");
+    assert(load(p + 130, 2) == !broken && !load(p + 136, 4));
+    assert(net_bells == !IS("net-suppress"));
+    assert(net.pending == (broken ? 2 : !IS("net-suppress")));
+    if (!IS("net-full")) {
+        ssize_t len = recv(pair[1], wire, sizeof wire, MSG_DONTWAIT);
+        if (broken || IS("net-big") || IS("net-short") || IS("net-offload"))
+            assert(len == -1 && errno == EAGAIN);
+        else
+            assert(len == sizeof arp && !memcmp(wire, arp, sizeof arp));
+    }
+    if (!broken) {
+        net_write(VIRTIO_INTERRUPT_ACK, 1);
+        // A frame without a posted RX buffer must leave the ring alone.
+        pthread_mutex_lock(&lock);
+        net_deliver(packet, sizeof packet);
+        assert(!net.pending && !net.queue[0].taken && !net.queue[0].done);
+        pthread_mutex_unlock(&lock);
+        if (IS("net-all")) {
+            virtio_raise(&console, VIRTIO_INT_USED);
+            virtio_raise(&block, VIRTIO_INT_USED);
+            assert(bells == 1 && rings == 1);
+        }
+        p += 4096;
+        for (unsigned i = 0; i < 3; ++i) {
+            chain[i].at += 4096;
+            chain[i].flags |= 2;
+        }
+        if (IS("net-rx-short")) --chain[2].len;
+        if (IS("net-rx-direction")) chain[2].flags = 0;
+        pthread_mutex_lock(&lock);
+        memcpy(p, chain, sizeof chain);
+        memset(p + 256, 0xcc, 600);
+        p[66] = 1;
+        pthread_mutex_unlock(&lock);
+        int before = net_bells;
+        assert(send(pair[1], wire, sizeof wire, 0) == sizeof wire);
+        assert(send(pair[1], wire, 13, 0) == 13);
+        assert(send(pair[1], arp, sizeof arp, 0) == sizeof arp);
+        while (net_bells == before) sched_yield();
+        if (IS("net-ring")) {
+            while (!atomic_load(&stops)) sched_yield();
+            return 1;
+        }
+        uint8_t expected[600];
+        memset(expected, 0xcc, sizeof expected);
+        if (IS("net-rx-short") || IS("net-rx-direction")) {
+            assert(net.pending == 2 && !load(p + 130, 2));
+        } else {
+            assert(net.pending == 1 && load(p + 130, 2) == 1 && load(p + 136, 4) == 54);
+            packet[10] = 1;
+            packet[1] = 0;
+            memcpy(expected, packet, 5);
+            memcpy(expected + 256, packet + 5, 20);
+            memcpy(expected + 512, packet + 25, 29);
+        }
+        assert(!memcmp(p + 256, expected, sizeof expected));
+        if (IS("net-retry")) assert(sends == 2 && receives == 5);
+    }
+    net_write(0x70, 0);
+    assert(!net.pending && !net.status && !net.queue[0].ready && !net.queue[1].ready);
+    *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventExit, 0, 0, kSm8750GunyahExitOff};
+    return 0;
+}
+
 int IOConnectTrap2(uint32_t connection, uint32_t index, uintptr_t first, uintptr_t second)
 {
     assert(connection == 44);
     if (index == kSm8750GunyahTrapRing) {
-        if (disk >= 0) {
+        if (net_fd >= 0 && first == 12) {
+            assert(!second);
+            return ++net_bells == 2 && IS("net-ring");
+        }
+        if (disk >= 0 && first == 11) {
             assert(first == 11 && !second);
             ++rings;
             return 0;
@@ -462,6 +648,7 @@ int IOConnectTrap2(uint32_t connection, uint32_t index, uintptr_t first, uintptr
     }
     assert(index == kSm8750GunyahTrapRun && !first && second);
     struct Sm8750GunyahEvent *e = (void *)second;
+    if (net_fd >= 0) return net_event(e);
     if (disk >= 0) return disk_event(e);
     if (hvc) return console_event(e);
     switch (++runs) {
@@ -564,6 +751,60 @@ int main(int argc, char **argv)
         while (write(ends[1], "x", 1) == 1) {}
         assert(errno == EAGAIN && !fcntl(ends[1], F_SETFL, flags));
         assert(dup2(ends[1], STDOUT_FILENO) == STDOUT_FILENO);
+    }
+    if (!strncmp(mode, "net-", 4)) {
+        int bad = IS("net-bad") || IS("net-pipe") || IS("net-stream") || IS("net-unconnected") || IS("net-closed") ||
+                  IS("net-duplicate") || IS("net-missing");
+        if (IS("net-pipe"))
+            assert(!pipe(pair));
+        else if (IS("net-unconnected")) {
+            pair[0] = socket(AF_UNIX, SOCK_DGRAM, 0);
+            pair[1] = -1;
+        } else
+            assert(!socketpair(AF_UNIX, IS("net-stream") ? SOCK_STREAM : SOCK_DGRAM, 0, pair));
+        assert(pair[0] >= 3);
+        if (IS("net-shutdown")) assert(!shutdown(pair[0], SHUT_RD));
+        if (IS("net-closed")) {
+            int fd = fcntl(pair[0], F_DUPFD, 100);
+            assert(fd >= 100 && !close(fd));
+            close(pair[0]);
+            pair[0] = fd;
+        }
+        char number[32];
+        snprintf(number, sizeof number, "%d", pair[0]);
+        char *args[] = {argv[0],  argv[1],    argv[2],     "--net-fd", IS("net-bad") ? argv[4] : number,
+                        "--disk", "disk.img", "--console", NULL};
+        int count = IS("net-all") || IS("net-spawn") ? 8 : IS("net-disk") ? 7 : IS("net-missing") ? 4 : 5;
+        if (IS("net-hvc")) {
+            args[5] = "--console";
+            count = 6;
+        }
+        if (IS("net-duplicate")) {
+            args[5] = "--net-fd";
+            args[6] = number;
+            count = 7;
+        }
+        int error = IS("net-peer") || IS("net-ring") || IS("net-int") || IS("net-term") || IS("net-spawn");
+        assert(checked_launch(count, args, 0) == (bad ? 2 : error));
+        assert(opens == !bad && creates == !bad && starts == !bad);
+        assert(closes == !bad && stops == !bad && unmaps == !bad);
+        if (!bad) assert(net_fd == pair[0]);
+        if (IS("net-peer")) assert(runs == 2 && net_bells == 1);
+        if (IS("net-spawn")) assert(!runs);
+        if (IS("net-shutdown")) {
+            struct timespec end;
+            assert(!clock_gettime(CLOCK_MONOTONIC, &end));
+            long us = (end.tv_sec - shutdown_start.tv_sec) * 1000000 + (end.tv_nsec - shutdown_start.tv_nsec) / 1000;
+            fprintf(stderr, "SHUT_RD recv attempts in 100 ms = %d, teardown = %ld us\n", receives, us);
+            assert(us >= 0 && us < 500000);
+            assert(receives > 0 && receives <= 10);
+        }
+        if (net_fd >= 0)
+            assert(fcntl(pair[0], F_GETFD) == -1 && errno == EBADF);
+        else if (!IS("net-closed"))
+            close(pair[0]);
+        if (pair[1] >= 0 && !IS("net-peer")) close(pair[1]);
+        return 0;
     }
     if (!strncmp(mode, "blk-", 4)) {
         assert(argc == 5);

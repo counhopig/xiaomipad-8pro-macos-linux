@@ -21,7 +21,7 @@ enum { unit = SM8750_GUNYAH_CHUNK, dt = 128 << 20, initrd = 256 << 20, ram = 512
 static uint8_t parcel[2 * unit];
 static uint32_t client;
 static sigset_t signals;
-static int hvc, disk = -1;
+static int hvc, disk = -1, net_fd = -1;
 static uint64_t sectors;
 static int termination_signal;
 static int stopped, wakeup[2] = {-1, -1};
@@ -54,8 +54,9 @@ static int prepare(uint8_t *mem, off_t n)
     _Static_assert(GUEST_RAM == 0x80000000 && GUEST_RAM + dt == 0x88000000, "entry addresses");
     const uint32_t entry[] = {0xd2b10000, 0xaa1f03e1, 0xaa1f03e2, 0xaa1f03e3, 0xd2b00004, 0xd61f0080};
     memcpy(parcel, entry, sizeof entry);
-    const struct named_boot boot = {0x40200000, GUEST_RAM + initrd, GUEST_RAM + initrd + n, disk >= 0 && !hvc};
-    const unsigned slots = disk >= 0 ? 2 : hvc;
+    unsigned mask = hvc | (disk >= 0) << 1 | (net_fd >= 0) << 2;
+    const struct named_boot boot = {0x40200000, GUEST_RAM + initrd, GUEST_RAM + initrd + n, mask};
+    const unsigned slots = 3;
     return build_tree(&boot, parcel + unit, unit, sizeof parcel, 0, SM8750_GUNYAH_RAM_LABEL, 1, slots, NULL) &&
            build_tree(&boot, mem + dt, unit, ram, 0, 0, 1, slots,
                       hvc ? "earlycon=uart8250,mmio32,0x09000000 console=hvc0 rdinit=/init" :
@@ -81,6 +82,7 @@ static int transmit(const uint8_t *data, size_t bytes)
 
 #include "console.h"
 #include "blk.h"
+#include "net.h"
 
 static int run(void)
 {
@@ -88,6 +90,10 @@ static int run(void)
     while (!check("Run", gh_run(client, 0, &e))) {
         if (e.event == kSm8750GunyahEventNone) continue;
         if (e.event == kSm8750GunyahEventExit) return e.value == kSm8750GunyahExitOff || !report("RM exit", e.value);
+        if (net_fd >= 0 && e.address >= NET_BASE && e.address < NET_BASE + 4096) {
+            if (!access_net(&e)) break;
+            continue;
+        }
         if (disk >= 0 && e.address >= BLOCK_BASE && e.address < BLOCK_BASE + 4096) {
             if (!access_block(&e)) break;
             continue;
@@ -122,8 +128,9 @@ static void *wait_stop(void *unused)
 static int serve(uint8_t *mem, pthread_t waiter, int flags)
 {
     struct region shared = {mem, GUEST_RAM, ram};
-    console.shared = block.shared = &shared;
-    pthread_t reader;
+    console.shared = block.shared = net.shared = &shared;
+    pthread_t reader, receiver;
+    int listening = 0;
     int started = 0, ok = 0;
     int connected = hvc && !SYS(pipe(kick));
     if (!hvc || connected) {
@@ -132,11 +139,14 @@ static int serve(uint8_t *mem, pthread_t waiter, int flags)
                      !fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) &&
                      !check("pthread_create reader", pthread_create(&reader, NULL, receive, NULL)))) {
             started = hvc;
-            ok = run();
+            if (net_fd >= 0)
+                listening = !check("pthread_create net", pthread_create(&receiver, NULL, net_receive, NULL));
+            if (net_fd < 0 || listening) ok = run();
         }
         else report("console fcntl", errno);
     }
     pthread_kill(waiter, SIGUSR1);
+    if (listening && check("pthread_join net", pthread_join(receiver, NULL))) ok = 0;
     if (started && check("pthread_join reader", pthread_join(reader, NULL))) ok = 0;
     if (connected) {
         close(kick[0]);
@@ -204,14 +214,16 @@ static int launch_image(int image, const char *path)
     return rc;
 }
 
-int main(int argc, char **argv)
+static int launch_guest(int argc, char **argv)
 {
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) return report("signal SIGPIPE", errno);
     const char *path = NULL;
     int i = 3;
     for (; i < argc; ++i) {
         if (!hvc && !strcmp(argv[i], "--console")) hvc = 1;
-        else if (i + 1 < argc && (!strcmp(argv[i], "--disk") || !strcmp(argv[i], "--disk-rw"))) {
+        else if (net_fd < 0 && !strcmp(argv[i], "--net-fd") && i + 1 < argc) {
+            if (!net_endpoint(argv[++i])) return 2;
+        } else if (i + 1 < argc && (!strcmp(argv[i], "--disk") || !strcmp(argv[i], "--disk-rw"))) {
             if (path) {
                 report("specify only one of --disk and --disk-rw", EINVAL);
                 return 2;
@@ -221,7 +233,8 @@ int main(int argc, char **argv)
         } else break;
     }
     if (i != argc) {
-        report("Usage: gh-linux Image initramfs [--console] [--disk read-only.img | --disk-rw writable.img]", EINVAL);
+        report("Usage: gh-linux Image initramfs [--console] [--disk read-only.img | --disk-rw writable.img] [--net-fd N]",
+               EINVAL);
         return 2;
     }
     if (path) {
@@ -243,5 +256,12 @@ int main(int argc, char **argv)
         if (writable && !sync_disk()) rc = report("fsync disk", errno);
         if (close(disk) && writable) rc = report("close disk", errno);
     }
+    return rc;
+}
+
+int main(int argc, char **argv)
+{
+    int rc = launch_guest(argc, argv);
+    if (net_fd >= 0) close(net_fd);
     return rc;
 }

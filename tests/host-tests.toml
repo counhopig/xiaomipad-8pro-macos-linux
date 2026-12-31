@@ -2763,6 +2763,35 @@ test "$(fdtget -tu linux.dtb "$node" interrupts)" = "0 16 1"
 test "$(fdtget -tu linux.dtb "$disk" interrupts)" = "0 17 1"
 test "$(fdtget -tu rm.dtb "$bell" label)" = 10
 test "$(fdtget -tu rm.dtb "$irq" label)" = 11
+for fd in '' abc 3x +3 -1 ' 3' 0 1 2 2147483648 999999999999999999999; do
+    timeout 3 ./named Image initrd net-bad "$fd"
+done
+for mode in pipe stream closed unconnected duplicate missing single retry big short offload direction bounds \
+            rx-short rx-direction suppress full peer ring shutdown int term spawn hvc disk all; do
+    timeout -k 1 3 ./named Image initrd "net-$mode" </dev/null
+    case "$mode" in
+        single|hvc|disk|all)
+            net=/virtio_mmio@a002000
+            nb=/gunyah-vm-config/vdevices/bell-12
+            test "$(fdtget -tx linux.dtb "$net" reg)" = "0 a002000 0 1000"
+            test "$(fdtget linux.dtb "$net" compatible)" = virtio,mmio
+            test "$(fdtget -tu linux.dtb "$net" interrupts)" = "0 18 1"
+            test "$(fdtget -tu rm.dtb "$nb" interrupts)" = "0 18 1"
+            test "$(fdtget -tu rm.dtb "$nb" label)" = 12
+            test "$(fdtget rm.dtb "$nb" generate)" = /hypervisor/bell-12
+            for slot in 0 1; do
+                present=0
+                case "$mode-$slot" in hvc-0|disk-1|all-*) present=1;; esac
+                for tree in linux rm; do
+                    path=/virtio_mmio@a00${slot}000
+                    if [ "$tree" = rm ]; then path=/gunyah-vm-config/vdevices/bell-1$slot; fi
+                    found=0
+                    if fdtget -l "$tree.dtb" "$path" 2>/dev/null; then found=1; fi
+                    test "$found" = "$present"
+                done
+            done;;
+    esac
+done
 timeout -k 1 2 ./named Image initrd pipe-term
 timeout -k 1 2 ./named Image initrd pipe-int
 timeout 10 ./named Image missing bad

@@ -78,13 +78,12 @@ static inline void tree_cells(struct tree *t, const char *name, const uint32_t *
 // Named guests have two trees. RM sees the lent image, Linux sees only shared RAM.
 struct named_boot {
     uint64_t image, initrd, end;
-    unsigned first_slot;   // Skip the console slot for a disk-only guest.
+    unsigned slots;   // Bit i enables MMIO slot i and its matching doorbell.
 };
 // The bytes written, or 0 when they do not fit.
 static inline uint32_t build_tree(const struct named_boot *boot, uint8_t *out, uint32_t cap, uint64_t ram, uint64_t pool,
                                   uint32_t pool_label, unsigned cpus, unsigned devices, const char *command)
 {
-    const unsigned first = boot ? boot->first_slot : 0;
     const int rm = boot && !command;
     const uint64_t base = rm ? boot->image : GUEST_RAM;
     enum { gic = 1, bounce = 2, header = 40, reserve = 16 };
@@ -140,7 +139,8 @@ static inline uint32_t build_tree(const struct named_boot *boot, uint8_t *out, u
     tree_string(&t, "compatible", "arm,psci-1.0");
     tree_string(&t, "method", boot ? "smc" : "hvc");
     tree_close(&t);
-    for (unsigned i = first; !rm && i < devices; ++i) {
+    for (unsigned i = 0; !rm && i < devices; ++i) {
+        if (boot && !(boot->slots & (1u << i))) continue;
         const uint64_t base = GUEST_VIRTIO + i * 0x1000ull;
         snprintf(name, sizeof name, "virtio_mmio@%llx", (unsigned long long)base);
         tree_open(&t, name);
@@ -203,7 +203,8 @@ config:
         tree_close(&t);
         tree_close(&t);
     }
-    for (unsigned i = first; i < devices; ++i) {
+    for (unsigned i = 0; i < devices; ++i) {
+        if (boot && !(boot->slots & (1u << i))) continue;
         snprintf(name, sizeof name, "bell-%u", GUEST_BELL + i);
         tree_open(&t, name);
         tree_string(&t, "vdevice-type", "doorbell");
