@@ -137,10 +137,13 @@ enum { kIOMainPortDefault, kIOReturnNotPrivileged, kCFNumberIntType };
 #define kCFStringEncodingUTF8 0
 static int yes, no, dict, number, zero;
 typedef const void *CFDataRef;
-static unsigned char raw[128];
+static unsigned char raw[128], prev[49];
 #define CFDataGetTypeID() 4
-#define CFDataGetBytePtr(d) ((const unsigned char *)(d))
-#define CFDataGetLength(d) (strlen(getenv("RAW")) / 2)
+static const unsigned char *CFDataGetBytePtr(CFDataRef d) {
+    if (d != raw && d != prev) abort();
+    return d;
+}
+#define CFDataGetLength(d) (strlen(getenv((d) == prev ? "PREV_RAW" : "RAW")) / 2)
 #define kCFBooleanTrue (&yes)
 #define kCFBooleanFalse (&no)
 #define CFRelease(p) ((void)(p))
@@ -156,7 +159,8 @@ static unsigned char raw[128];
 #define CFNumberIsFloatType(n) 0
 #define CFNumberGetValue(n, type, out) (*(out) = *(const int *)(n), 1)
 static int CFGetTypeID(CFTypeRef v) {
-    if (v == raw) return 4;
+    if (!v) abort();
+    if (v == raw || v == prev) return 4;
     return v == &dict ? 1 : v == &number || v == &zero ? 2 : 3;
 }
 static int IORegistryEntryCreateCFProperties(int s, CFMutableDictionaryRef *d, void *a, int flags) {
@@ -168,13 +172,16 @@ static int IORegistryEntryCreateCFProperties(int s, CFMutableDictionaryRef *d, v
 static CFTypeRef CFDictionaryGetValue(CFDictionaryRef d, CFStringRef key) {
     (void)d;
     if (getenv("MISSING") && !strcmp(key, getenv("MISSING"))) return NULL;
-    if (!strcmp(key, "boot_evidence")) {
-        const char *hex = getenv("RAW");
+    int is_prev = !strcmp(key, "prev_boot_evidence");
+    if (is_prev || !strcmp(key, "boot_evidence")) {
+        unsigned char *data = is_prev ? prev : raw;
+        const char *hex = getenv(is_prev ? "PREV_RAW" : "RAW");
         if (!hex) return NULL;
-        if (getenv("WRONG")) return &zero;
-        for (size_t i = 0; i < sizeof(raw) && i < strlen(hex)/2; ++i)
-            if (sscanf(hex + 2*i, "%2hhx", raw + i) != 1) abort();
-        return raw;
+        if (getenv(is_prev ? "PREV_WRONG" : "WRONG")) return &zero;
+        if (strlen(hex)/2 > (is_prev ? sizeof(prev) : sizeof(raw))) abort();
+        for (size_t i = 0; i < strlen(hex)/2; ++i)
+            if (sscanf(hex + 2*i, "%2hhx", data + i) != 1) abort();
+        return data;
     }
     if (!strcmp(key, "ota-status")) return &dict;
     if (!strcmp(key, "guard_healthy")) return getenv("BAD_TYPE") ? &zero : &yes;
@@ -193,7 +200,7 @@ static CFTypeRef CFDictionaryGetValue(CFDictionaryRef d, CFStringRef key) {
 
         def run(*extra, **env):
             return subprocess.run([exe, '--ota-status', *extra], env={**os.environ, **env},
-                                  capture_output=True, text=True)
+                                  capture_output=True)
 
         raw = bytes([1, 2, 3, 0, 7, 0, 0, 0]) + (2**32 + 13).to_bytes(8, 'little') + bytes(range(80))
         expected = dict(boot_source='prev', prev_probe='compatible', next_event=None,
@@ -211,6 +218,44 @@ static CFTypeRef CFDictionaryGetValue(CFDictionaryRef d, CFStringRef key) {
             self.assertEqual(state['write_provider'], 'unsupported')
         wrong = json.loads(run(RAW=raw.hex(), WRONG='1').stdout)
         self.assertEqual({k: wrong[k] for k in empty}, empty)
+        base = ('{"guard_healthy":true,"attempts":0,"macos_attempts":0,"bundle_attempts":0,'
+                '"prev_latched":false,"active_bundle":null,"trial":false,"trial_acked":false,'
+                '"selector":0,"fastboot":false,"write_provider":"unsupported"')
+        boot = (',"boot_source":"prev","loaded_bytes":4294967309,"loaded_sha256":"' + raw[32:64].hex()
+                + '","esp_partition_uuid":"' + raw[16:32].hex() + '","esp_root_code_sha256":"'
+                + raw[64:].hex() + '","prev_probe":"compatible","next_event":null')
+
+        def check_prev(record=None, fields=None, **extra):
+            if record is not None:
+                extra['PREV_RAW'] = record.hex()
+            fragment = ',' + json.dumps(fields, separators=(',', ':'))[1:-1] if fields else ''
+            for env, suffix in (({}, ''), (dict(RAW=raw.hex()), boot)):
+                with self.subTest(record=record, boot=bool(env), wrong='PREV_WRONG' in extra):
+                    result = run(**env, **extra)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, (base + fragment + suffix + '}\n').encode())
+
+        check_prev()
+        digest = bytes(range(224, 256))
+        streamed = struct.pack('<BBB5xQ', 1, 3, 1, 1 << 56) + digest
+        check_prev(streamed, dict(prev_bytes=1 << 56, prev_sha256=digest.hex(), prev_reused_loaded=False))
+        reused = struct.pack('<BBB5xQ', 1, 0, 3, 2**64 - 1) + bytes(32)
+        check_prev(reused, dict(prev_bytes=2**64 - 1, prev_sha256='00' * 32, prev_reused_loaded=True))
+        missing = bytes([1, 2]) + bytes(46)
+        check_prev(missing, dict(prev_bytes=None, prev_sha256=None, prev_reused_loaded=None))
+        check_prev(bytes([1, 1]) + bytes(46), dict(prev_bytes=None, prev_sha256=None, prev_reused_loaded=None))
+        for bit in (4, 8, 16, 32, 64, 128):
+            check_prev(missing[:2] + bytes([bit]) + missing[3:])
+        check_prev(streamed, PREV_WRONG='1')
+        check_prev(streamed[:-1])
+        check_prev(streamed + b'\0')
+        for offset, value in [(0, 0), (0, 2), (1, 4), (15, 0),
+                              *((2, 1 | bit) for bit in (4, 8, 16, 32, 64, 128)),
+                              *((i, 1) for i in range(3, 8))]:
+            check_prev(streamed[:offset] + bytes([value]) + streamed[offset+1:])
+        for offset in (2, 8, 15, 16, 47):
+            check_prev(missing[:offset] + b'\x02' + missing[offset+1:])
+
         for count in (0, 1, 2, 15):
             result = run(COUNT=str(count))
             self.assertEqual(result.returncode, 0, result.stderr)

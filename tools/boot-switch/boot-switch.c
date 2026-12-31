@@ -600,6 +600,27 @@ static const char *ota_hex(char out[67], const uint8_t *p, unsigned n, int valid
     return out;
 }
 
+static const char *ota_length(char out[21], const uint8_t *p)
+{
+    unsigned long long bytes = 0;
+    for (int i = 15; i >= 8; --i) bytes = bytes * 256 + p[i];
+    if (!bytes) return "null";
+    snprintf(out, 21, "%llu", bytes);
+    return out;
+}
+
+static int print_prev_evidence(CFDataRef data)
+{
+    if (!data || CFGetTypeID(data) != CFDataGetTypeID()) return 0;
+    const uint8_t *p = CFDataGetBytePtr(data);
+    if (!prevBootEvidenceValid(p, CFDataGetLength(data))) return 0;
+    char length[21], digest[67];
+    int valid = p[2] & 1;
+    return printf(",\"prev_bytes\":%s,\"prev_sha256\":%s,\"prev_reused_loaded\":%s",
+                  ota_length(length, p), ota_hex(digest, p + 16, 32, valid),
+                  !valid ? "null" : (p[2] & 2) ? "true" : "false") < 0;
+}
+
 static int print_evidence(CFDataRef data)
 {
     static const char *const sources[] = {"null", "\"primary\"", "\"prev\"", "\"embedded\"", "\"custom\"", "\"next\""};
@@ -609,13 +630,10 @@ static int print_evidence(CFDataRef data)
     if (!data) return puts("}") < 0;
     if (CFGetTypeID(data) == CFDataGetTypeID() &&
         bootEvidenceValid(CFDataGetBytePtr(data), CFDataGetLength(data))) p = CFDataGetBytePtr(data);
-    char uuid[67], loaded[67], root[67], length[21] = "null";
-    unsigned long long bytes = 0;
-    for (int i = 15; i >= 8; --i) bytes = bytes * 256 + p[i];
-    if (bytes) snprintf(length, sizeof(length), "%llu", bytes);
+    char uuid[67], loaded[67], root[67], length[21];
     return printf(",\"boot_source\":%s,\"loaded_bytes\":%s,\"loaded_sha256\":%s,"
                   "\"esp_partition_uuid\":%s,\"esp_root_code_sha256\":%s,"
-                  "\"prev_probe\":%s,\"next_event\":null}\n", sources[p[1]], length,
+                  "\"prev_probe\":%s,\"next_event\":null}\n", sources[p[1]], ota_length(length, p),
                   ota_hex(loaded, p + 32, 32, p[4] & 2), ota_hex(uuid, p + 16, 16, p[4] & 1),
                   ota_hex(root, p + 64, 32, p[4] & 4), probes[p[2]]) < 0;
 }
@@ -646,6 +664,7 @@ static int print_ota_status(CFDictionaryRef d)
                   "\"write_provider\":\"unsupported\"",
                   boolean[healthy], attempts, macos, bundle, boolean[prev], boolean[trial],
                   boolean[acked], selector, boolean[fastboot]) < 0 ||
+           print_prev_evidence(CFDictionaryGetValue(d, CFSTR("prev_boot_evidence"))) ||
            print_evidence(CFDictionaryGetValue(d, CFSTR("boot_evidence")));
 }
 
