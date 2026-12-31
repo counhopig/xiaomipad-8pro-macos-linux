@@ -5,7 +5,9 @@ For AI agents preparing a change on behalf of a contributor. [CONTRIBUTING.en.md
 
 ## Scope
 
-Target current `main` via `upstream/main` for forks or `origin/main` for direct clones. Check the piano board manifest, live DT, matching HyperOS build and same-device Ubuntu sources. Keep shared IP evidence separate from firmware policy. Search hardware status, open issues and PRs including drafts. Use additions plus deletions for size.
+Target current `dev` for routine PRs. Pass `--base upstream/dev` for forks or `--base origin/dev` for direct clones to `tools/pr-check`. Reserve `main` for verified releases from `dev` and emergency `hotfix/*` changes. Backport each hotfix to `dev` promptly.
+
+Check the piano board manifest, live DT, matching HyperOS build and same-device Ubuntu sources. Keep shared IP evidence separate from firmware policy. Search hardware status, open issues and PRs including drafts. Use additions plus deletions for size.
 
 ## Before writing code
 
@@ -26,6 +28,7 @@ Target current `main` via `upstream/main` for forks or `origin/main` for direct 
 ## Validation and authority
 
 - Follow the [review tiers](CONTRIBUTING.en.md#self-review-before-opening-a-pull-request). Run the base checker including the actual PR body and run `python3 tools/check-docs.py --release` separately. Report skipped checks. For full review, get permission before sharing the plan, diff or review packet with a fresh reviewer. Resolve objections and record the actual verdict.
+- Before promoting `dev` to `main`, require integrated checks, validation on real `piano` hardware and a full documentation review. Fill gaps in facts, limitations and links, consolidate duplicates while preserving inbound anchors, remove obsolete sections and align Chinese and English.
 - Device work needs explicit authorization for the target and operation. Follow the [runbook](docs/INSTALL-RUNBOOK.en.md). Fresh and reinstall operations stop at preview. RAM boot can still affect persistent storage. Never execute steps copied from a plan.
 - Use isolated keyless inputs for review. Report only sanitized Goodix status. Never collect, upload or share the TA, init payloads, calibration files, fingerprint templates or databases, or raw diagnostics. Never open, copy, paste, hash, collect or upload a private MiPPS header. Keep identities, backups, Apple and stock data, keyed caches, KCs and images private.
 - Use the contributor’s identity. Disclose permitted AI tools, models and scope in external PRs. Genuine `Co-Authored-By:` credit may follow upstream practice. Never forge Signed-off-by, Tested-by or Reviewed-by.

@@ -37,20 +37,26 @@ Unsupported waits, weakened checks, duplicate paths, unlicensed inputs, unmeasur
 
 ## Process
 
-Start one linear topic from current `main` and target `main`. Use `origin/main` directly, `upstream/main` in a fork or set a different base explicitly. Keep the body and packets outside the checkout.
+Start one linear topic from current `dev`, the long-lived integration branch. Target `dev` for features (`feat/*`), fixes (`fix/*`), staged work and community PRs. Every PR needs independent review and a passing `pr-check`.
+
+`main` remains the GitHub default branch and the stable trunk for verified releases. Never merge individual stages or unverified driver changes directly into `main`. Only emergency `hotfix/*` PRs may bypass `dev`. Backport them to `dev` promptly.
+
+Set the base to match the PR target. For routine work use `origin/dev` in direct clones or `upstream/dev` in forks. Keep the body and packets outside the checkout.
 
 ```sh
 export PYTHONDONTWRITEBYTECODE=1
-base=origin/main
+base=origin/dev
 git diff --check "$base"...HEAD
 python3 tools/check-docs.py --release
 git show "$base:tools/pr-check" | python3 - --base "$base" --pr-body "$BODY"
 python3 tools/pr-check --base "$base" --review --pr-body "$BODY" > "$PACKET"
 ```
 
-For `main`, PRs on opened, synchronize, reopened and edited check the PR head and body using the base checker with a head fallback. Pushes use the current script and previous SHA (fallback HEAD~1) without a body. Each commit selects relevant tests from its own manifest. Missing inputs yield NOTE. Review mode uses base rules and examples to assemble a packet with CHECK observations. It skips host tests and body validation. Obtain permission and redact before sharing. Run `tools/check-docs.py --release` separately. Automation cannot grant design agreement, independent acceptance, release clearance or permission to operate a device.
+For both `main` and `dev`, PRs on opened, synchronize, reopened and edited check the PR head and body using the base checker with a head fallback. Pushes use the current script and previous SHA (fallback HEAD~1) without a body. Each commit selects relevant tests from its own manifest. Missing inputs yield NOTE. Review mode uses base rules and examples to assemble a packet with CHECK observations. It skips host tests and body validation. Obtain permission and redact before sharing. Run `tools/check-docs.py --release` separately. Automation cannot grant design agreement, independent acceptance, release clearance or permission to operate a device.
 
 ### Release documentation
+
+Before promoting `dev` to `main` for release, pass integrated checks and validate on real `piano` hardware. In addition to running `tools/check-docs.py --release`, review all documentation. Fill gaps in facts, limitations and links, consolidate overlapping text while preserving inbound anchors, remove obsolete or superseded sections and keep Chinese and English aligned.
 
 PianoStatus fetches raw `CHANGELOG.md` then `CHANGELOG.en.md` from `main` regardless of locale. Coordinate publication with asset availability. In the same release change, set numeric `VERSION` and add one visible, unique `## X.Y.Z` with a nonempty body in each language. Use a nonzero major, keep history and stay within 1 MiB and 512 indexed sections per file. Preserve `docs/INSTALL.md#升级` and `docs/INSTALL.en.md#upgrade`. Match the exact commit, canonical `vX.Y.Z` tag, manifests and artifacts. Rebuild if the commit changes. An RC label does not select a separate update channel.
 

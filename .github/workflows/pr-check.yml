@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Pull requests check the head and body using the base script with a head fallback.
+# On main and dev, PRs check the head and body using the base script with a head fallback.
 # Pushes check the previous SHA (or HEAD~1) without a body. Each commit selects
 # affected tests from its own manifest. Missing inputs produce NOTE. Run release docs separately.
 name: pr-check
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
     types: [opened, synchronize, reopened, edited]
 permissions:
   contents: read

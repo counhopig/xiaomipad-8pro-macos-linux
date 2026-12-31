@@ -37,20 +37,26 @@
 
 ## 流程
 
-从最新 `main` 开单主题线性分支，PR 指向 `main`。直接检出用 `origin/main`，派生仓库用 `upstream/main`，其他远端显式指定。正文与材料放在工作区外。
+从最新的长期集成分支 `dev` 开单主题线性分支。功能（`feat/*`）、修复（`fix/*`）、分阶段开发和社区贡献的 PR 都指向 `dev`。所有 PR 均须通过独立评审和 `pr-check`。
+
+`main` 仍是 GitHub 默认展示分支，也是只发布已验证版本的稳定主干。禁止将零散的阶段性改动或未经验证的驱动改动直接合入 `main`。仅紧急修复 `hotfix/*` 可直接向 `main` 提 PR，合入后须尽快回移到 `dev`。
+
+基线须与 PR 目标一致。日常开发直接检出用 `origin/dev`，派生仓库用 `upstream/dev`。正文与材料放在工作区外。
 
 ```sh
 export PYTHONDONTWRITEBYTECODE=1
-base=origin/main
+base=origin/dev
 git diff --check "$base"...HEAD
 python3 tools/check-docs.py --release
 git show "$base:tools/pr-check" | python3 - --base "$base" --pr-body "$BODY"
 python3 tools/pr-check --base "$base" --review --pr-body "$BODY" > "$PACKET"
 ```
 
-针对 `main` 的 PR 在 opened、synchronize、reopened、edited 时检查 PR 头与正文，优先基线检查器，取不到才回退。推送用当前脚本与推送前 SHA（回退 HEAD~1），不带正文。每个提交按自己的清单运行相关测试，缺输入记 NOTE。评审模式读取基线规则和示例，只生成含 CHECK 的材料，不验证正文也不跑宿主测试。分享前获授权并脱敏。发布文档另跑 `tools/check-docs.py --release`。自动检查不能替代设计共识、独立评审、发布复核或设备操作授权。
+针对 `main` 和 `dev` 的 PR 在 opened、synchronize、reopened、edited 时检查 PR 头与正文，优先基线检查器，取不到才回退。推送用当前脚本与推送前 SHA（回退 HEAD~1），不带正文。每个提交按自己的清单运行相关测试，缺输入记 NOTE。评审模式读取基线规则和示例，只生成含 CHECK 的材料，不验证正文也不跑宿主测试。分享前获授权并脱敏。发布文档另跑 `tools/check-docs.py --release`。自动检查不能替代设计共识、独立评审、发布复核或设备操作授权。
 
 ### 发布文档
+
+发布前，`dev` 合入 `main` 须通过集成检查和 `piano` 实机验证。除运行 `tools/check-docs.py --release` 外，还须全面审阅文档。补齐事实、适用边界和链接，合并重复内容并保留已有链接指向的锚点，删除过时或已被取代的章节，保持中英文一致。
 
 无论界面语言，PianoStatus 都从 `main` 依次读取原始 `CHANGELOG.md` 和 `CHANGELOG.en.md`。等发布资产就绪再同步公开版本。在同一发布变更中设置数字版 `VERSION`，两份日志各加唯一可见的 `## X.Y.Z` 和非空正文。主版本不能为零，保留历史，每份不超过 1 MiB、512 个索引章节。保留 `docs/INSTALL.md#升级` 和 `docs/INSTALL.en.md#upgrade`。精确提交、规范标签 `vX.Y.Z`、清单和产物须一致。提交改变后重新构建。RC 标签不会切换到单独的更新通道。
 
