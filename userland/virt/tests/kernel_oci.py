@@ -22,6 +22,7 @@ FILE_LOCKING MEMFD_CREATE INOTIFY_USER IKCONFIG IKCONFIG_PROC HW_RANDOM HW_RANDO
 MULTIUSER SYSCTL PROC_FS SYSFS TMPFS TMPFS_XATTR TMPFS_POSIX_ACL SHMEM DEVTMPFS UNIX98_PTYS
 POSIX_TIMERS HIGH_RES_TIMERS FHANDLE KEYS SECURITY EXT4_FS EXT4_FS_POSIX_ACL
 EXT4_FS_SECURITY OVERLAY_FS RSEQ MEMBARRIER ADVISE_SYSCALLS
+NETWORK_FILESYSTEMS NET_9P NET_9P_VIRTIO 9P_FS 9P_FS_POSIX_ACL
 
 NAMESPACES UTS_NS IPC_NS PID_NS NET_NS USER_NS TIME_NS SYSVIPC POSIX_MQUEUE NET SECCOMP
 SECCOMP_FILTER
@@ -41,7 +42,8 @@ NETFILTER_XT_TARGET_MASQUERADE NETFILTER_XT_MATCH_ADDRTYPE NETFILTER_XT_MATCH_CO
 NETFILTER_XT_MATCH_COMMENT NETFILTER_XT_MATCH_MULTIPORT NETFILTER_XT_MATCH_PHYSDEV
 """.split()
 enabled = [f"CONFIG_{name}=y" for name in builtins]
-config = "\n".join(enabled + ["# CONFIG_MODULES is not set", "# CONFIG_LOCALVERSION_AUTO is not set"])
+disabled = ["MODULES", "LOCALVERSION_AUTO", "NET_9P_FD"]
+config = "\n".join(enabled + [f"# CONFIG_{name} is not set" for name in disabled])
 
 
 def header(offset=0, size=128 << 20, flags=0):
@@ -52,7 +54,7 @@ class GuestKernel(unittest.TestCase):
     def test_profile(self):
         fragment = (guest / "oci-7.4.fragment").read_text()
         settings = [line for line in fragment.splitlines() if line.startswith("CONFIG_")]
-        self.assertCountEqual(settings, enabled + ["CONFIG_MODULES=n", "CONFIG_LOCALVERSION_AUTO=n"])
+        self.assertCountEqual(settings, enabled + [f"CONFIG_{name}=n" for name in disabled])
 
     def test_config(self):
         verify(config, header())
@@ -63,8 +65,11 @@ class GuestKernel(unittest.TestCase):
             verify(config.replace("# CONFIG_MODULES is not set", "CONFIG_MODULES=y"), header())
         with self.assertRaises(ValueError):
             verify(config + "\nCONFIG_MODULES=y", header())
+        for option in config.splitlines():
+            with self.subTest(missing=option), self.assertRaises(ValueError):
+                verify(config.replace(option, ""), header())
         with self.assertRaises(ValueError):
-            verify(config.replace("CONFIG_BPF=y", ""), header())
+            verify(config + "\nCONFIG_NET_9P_FD=y", header())
 
     def test_header(self):
         verify(config, header(size=64))

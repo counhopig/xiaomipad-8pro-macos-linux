@@ -17,11 +17,15 @@ SOURCE = "af997337c8ff6b7a7d09d3c29d5b9399b81b00a22461762814ed89eb55f205f8"
 
 
 def verify(config, image):
-    required = {"# " + line[:-2] + " is not set" if line.endswith("=n") else line
-                for line in FRAGMENT.read_text().splitlines() if line.startswith("CONFIG_")}
-    missing = required.difference(config.splitlines())
-    if missing or "CONFIG_MODULES=" in config:
-        raise ValueError(f"unresolved guest configuration: {sorted(missing)}")
+    settings = {line for line in FRAGMENT.read_text().splitlines() if line.startswith("CONFIG_")}
+    disabled = {line[:-2] for line in settings if line.endswith("=n")}
+    required = {line for line in settings if not line.endswith("=n")}
+    required.update(f"# {name} is not set" for name in disabled)
+    lines = config.splitlines()
+    missing = required.difference(lines)
+    conflicts = {line for line in lines if line.partition("=")[0] in disabled}
+    if missing or conflicts:
+        raise ValueError(f"unresolved guest configuration: {sorted(missing | conflicts)}")
     # gh-linux reserves the first 128 MiB before the DTB.
     if len(image) < 64 or image[56:60] != b"ARMd":
         raise ValueError("invalid arm64 Image")
