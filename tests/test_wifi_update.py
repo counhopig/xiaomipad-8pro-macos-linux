@@ -184,13 +184,34 @@ class Device(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     API['check'](state, MANIFEST)
 
+    def test_boot_evidence(self):
+        raw = bytes([1, 2, 3, 0, 7, 0, 0, 0]) + (2**32 + 13).to_bytes(8, 'little') + bytes(range(80))
+        expected = dict(boot_source='prev', prev_probe='compatible', next_event=None,
+                        loaded_bytes=2**32 + 13, loaded_sha256=raw[32:64].hex(),
+                        esp_partition_uuid=raw[16:32].hex(), esp_root_code_sha256=raw[64:].hex())
+        empty = dict.fromkeys(expected)
+        invalid = [raw[:-1], raw + b'x', bytes(96)]
+        for offset, value in ((0, 2), (1, 6), (2, 4), (3, 1), (4, 8), (7, 128), (4, 6), (4, 5), (4, 3)):
+            invalid.append(raw[:offset] + bytes([value]) + raw[offset+1:])
+        for data, fields in [(raw, expected), *((v, empty) for v in [*invalid, raw.hex(), None])]:
+            guard = dict(attempts=0, guard_healthy=True, trial=False, boot_evidence=data)
+            with patch.dict(API['status'].__globals__, service=lambda name: {'ota-status': guard}):
+                state = API['status']()
+            self.assertEqual({k: state[k] for k in fields}, fields)
+            self.assertEqual(state['attempts'], 0)
+            self.assertEqual(state['write_provider'], 'unsupported')
+            for key in ('known_good', 'recovery_ready', 'root_code_sha256', 'generation'):
+                self.assertIsNone(state[key])
+            with self.assertRaises(ValueError):
+                API['check'](state, MANIFEST)
+
     def test_sources(self):
         nodes = {'PianoBootMailbox': {'ota-status': STATUS}, 'AppleSmartBattery': {
             'CurrentCapacity': 50, 'MaxCapacity': 200, 'AdapterDetails': {'Description': 'PD PPS'},
             'PowerTelemetryData': {'AppleRawExternalConnected': True}}}
         with patch.dict(API['status'].__globals__, service=nodes.get), patch.object(
                 Path, 'read_text', return_value='2.4.0\ncommit=' + MANIFEST['commit']):
-            self.assertEqual(API['status'](), dict(STATUS, battery=25, pd=True))
+            self.assertEqual(API['status'](), dict(STATUS, battery=25, pd=True, **API['evidence'](None)))
 
     def test_stream(self):
         class Bounded(io.BytesIO):

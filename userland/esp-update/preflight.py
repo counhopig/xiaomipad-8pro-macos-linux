@@ -64,8 +64,25 @@ def service(name):
     return node
 
 
+def evidence(p):
+    # VERSION is an ESP claim. A compatible PREV ID says nothing about its contents.
+    sources = (None, 'primary', 'prev', 'embedded', 'custom', 'next')
+    probes = (None, 'absent', 'present', 'compatible')
+    if (not isinstance(p, bytes) or len(p) != 96 or p[0] != 1 or p[1] >= len(sources)
+            or p[2] >= len(probes) or p[3] or int.from_bytes(p[4:8], 'little') > 7
+            or bool(p[4] & 1) != any(p[16:32]) or bool(p[4] & 2) != any(p[8:16])
+            or (not p[4] & 2 and any(p[32:64])) or (not p[4] & 4 and (p[2] == 3 or any(p[64:])))):
+        p = bytes(96)
+    return dict(boot_source=sources[p[1]], loaded_bytes=int.from_bytes(p[8:16], 'little') or None,
+                loaded_sha256=p[32:64].hex() if p[4] & 2 else None,
+                esp_partition_uuid=p[16:32].hex() if p[4] & 1 else None,
+                esp_root_code_sha256=p[64:].hex() if p[4] & 4 else None,
+                prev_probe=probes[p[2]], next_event=None)
+
+
 def status():
-    # Current mailbox publishes only pending-next. Never infer health from it.
+    # Live guard counters and boot observations cannot establish installation or recovery trust.
+    snapshot = None
     keys = ('target', 'root_code_sha256', 'abi', 'generation', 'guard_healthy',
             'attempts', 'trial', 'known_good', 'recovery_ready')
     result = dict.fromkeys((*keys, 'version', 'commit', 'battery', 'pd'))
@@ -77,6 +94,7 @@ def status():
     try:
         guard = service('PianoBootMailbox')['ota-status']
         result.update({k: guard.get(k) for k in keys})
+        snapshot = guard.get("boot_evidence")
     except UNAVAILABLE:
         pass
     try:
@@ -89,7 +107,7 @@ def status():
         result['pd'] = online and power['AdapterDetails']['Description'] in ('PD', 'PD PPS')
     except UNAVAILABLE:
         pass
-    return {**PROVIDER, **result}
+    return {**PROVIDER, **result, **evidence(snapshot)}
 
 
 def check(s, m):

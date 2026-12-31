@@ -44,6 +44,7 @@
 
 #include "../../../boot/stage0/handoff.h"
 #include "BootInventory.h"
+#include "BootEvidence.h"
 #include <Sm8750PowerContract.h>
 #include <Sm8750SdamAbi.h>
 #include "../privilege/CallerPrivilege.h"
@@ -115,6 +116,7 @@ private:
     uint32_t  fInstalledOs;
     bool      fFastbootPending;
     bool      fPmJoined;
+    uint8_t   fEvidence[96];
 
     static int sdamRead8(void *ctx, stage0_u8 reg, stage0_u8 *val);
     static int sdamWrite8(void *ctx, stage0_u8 reg, stage0_u8 val);
@@ -191,6 +193,15 @@ bool PianoBootMailbox::start(IOService *provider)
         return false;
     }
 
+    bzero(fEvidence, sizeof(fEvidence));
+    if (auto *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+        auto *data = OSDynamicCast(OSData, chosen->getProperty("piano-ota-v1"));
+        if (data && data->getLength() == sizeof(fEvidence)) {
+            memcpy(fEvidence, data->getBytesNoCopy(), sizeof(fEvidence));
+            if (!bootEvidenceValid(fEvidence, sizeof(fEvidence))) bzero(fEvidence, sizeof(fEvidence));
+        }
+        chosen->release();
+    }
     fLock = IOLockAlloc();
     if (!fLock) return false;
 
@@ -302,6 +313,12 @@ bool PianoBootMailbox::serializeProperties(OSSerialize *stream) const
         auto flag = [&](const char *key, bool value) {
             return ota->setObject(key, value ? kOSBooleanTrue : kOSBooleanFalse);
         };
+        if (fEvidence[0]) {
+            if (auto *data = OSData::withBytes(fEvidence, sizeof(fEvidence))) {
+                ota->setObject("boot_evidence", data);
+                data->release();
+            }
+        }
         const auto &g = status.guard;
         // BootHandoff.h increments both on primary. A second primary
         // attempt also reaches the PREV threshold. Neither proves usedPrev.
