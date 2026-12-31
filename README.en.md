@@ -3,68 +3,128 @@
 
 # Native macOS 27.3 on Xiaomi Pad 8 Pro (`piano`)
 
-**Native macOS 27.3 on Xiaomi Pad 8 Pro (SM8750 / `piano`) · Tablet installation and Linux builds**
+**Dual-boot with Android and run Alpine Linux and Docker inside macOS.**
 
 [![version](https://img.shields.io/github/v/release/counhopig/xiaomipad-8pro-macos-linux)](https://github.com/counhopig/xiaomipad-8pro-macos-linux/releases)
-![board](https://img.shields.io/badge/board-Xiaomi%20Pad%208%20Pro%20%28piano%29-blue)
+![board](https://img.shields.io/badge/board-piano-465568)
 ![status](https://img.shields.io/badge/macOS%2027.3-TurnipMetal-blue)
-![build](https://img.shields.io/badge/host-x86__64%20Linux%20%2B%20Docker-informational)
+![Gunyah Linux VM](https://img.shields.io/badge/Gunyah-Linux%20VM-147D74)
 [![QQ Group](https://img.shields.io/badge/QQ%20Group-1138820925-12B7F5)](#community)
 [![license](https://img.shields.io/badge/license-PolyForm_NC_AND_MITNC_1.1-blue)](LICENSE)
 
-[中文](README.md) · [Quickstart](docs/HOW-TO-START.en.md) · [Install and recover](docs/INSTALL.en.md) · [Runbook](docs/INSTALL-RUNBOOK.en.md) · [Linux VM and Docker](docs/GUNYAH.en.md) · [Release notes](CHANGELOG.en.md)
+[中文](README.md) · [Quickstart](docs/HOW-TO-START.en.md) · [Install and recover](docs/INSTALL.en.md) · [Runbook](docs/INSTALL-RUNBOOK.en.md) · [Linux VM and Docker](docs/GUNYAH.en.md) · [Build guide](docs/BUILD.en.md) · [Release notes](CHANGELOG.en.md)
+
+<img src="docs/images/piano-macos-hardware.jpg" width="720" alt="Xiaomi Pad 8 Pro running macOS 27.3 with the Xiaomi magnetic keyboard lit up">
+
+*Owner photo · Backlit Xiaomi magnetic keyboard and live PianoStatus readings in the menu bar.*
 
 </div>
 
----
+## Core Highlights
+
+- **Graphics and video** · TurnipMetal runs the 3200×2136 desktop at 120 Hz on Adreno 830. Iris VPU 3.5 accelerates VideoToolbox encoding and decoding.
+- **Linux and Docker** · Run Alpine on Gunyah without root using an entitled `gh-linux` and `gh-nat`. Alongside VirtIO block and networking, attach a read-only disk (`--seed-ro`) or share a directory over read-only 9P2000.L (`--share-ro`).
+- **Tablet hardware** · NT36532E ten-finger touch, WN8030 backlit magnetic keyboard, quad speakers, dual microphones, WCN7860 Wi-Fi, automatic brightness, four-way rotation and dual-cell charge limits with bypass.
+- **Native tools** · Monitor the tablet with PianoStatus, type with a docked, split or floating PianoTouchKeyboard, and test devices with HardwareDiag.
+- **Dual boot** · Choose Android A for one boot. Eligible EFI System Partition (ESP) updates preserve Android user data and the macOS `Data` volume.
 
 ## Quick Start
 
-[As of v2.4.5](CHANGELOG.en.md), the loader can recover a missing installer serial from v4 `bootconfig` and rejects duplicate state keys. CPU turbo is limited on the first sample at or above 94°C. Charging supervision prevents idle sleep. The initial MiPPS probe for 67 W chargers (#253) and parallel buck unloading before CC→CV (#256) passed host tests only and await hardware retesting.
-
-**Four safety rules.** Stop on errors. Run only `tools/install preflight` and share the default redacted report with a chat assistant or in an issue. Omit images, bundles and `--show-serial`.
-
-1. Never flash `boot_a` or `boot_b` or force a slot switch.
-2. Never erase `userdata`, `super` or `metadata`.
-3. Never run `fastboot flashing lock`.
-4. Never delete unfamiliar GPT partitions.
-
-> **Back up first.** Clean installation on the tablet erases Android user data. Reinstallation erases macOS data. If the system and boot hook match and you do not force `System` replacement, a [project update](docs/INSTALL.en.md#upgrade) on the same macOS build primarily updates boot files on the EFI System Partition (ESP). It **preserves Android user data and the macOS APFS `Data` volume** and keeps the LUN0 partition layout intact. Save personal files separately from verified, independently restorable copies of the stock GPT and matching `boot_a`, `init_boot_a` and `vendor_boot_a` off the tablet. A RAM environment can write persistent storage.
+> [!WARNING]
+> **Four safety rules.** Stop on errors. Run only `tools/install preflight` and share the default redacted report with a chat assistant or in an issue. Omit images, bundles and `--show-serial`.
 >
-> **What we tested for v2.0.0**. The BOE tablet booted the RAM installer with working touch and separately booted macOS from keyless public components assembled with its own firmware. Destructive installation, reinstallation and Android restore remain untested on hardware. Use only verified assets from one published stable release.
+> 1. Never flash `boot_a` or `boot_b` or force a slot switch.
+> 2. Never erase `userdata`, `super` or `metadata`.
+> 3. Never run `fastboot flashing lock`.
+> 4. Never delete unfamiliar GPT partitions.
 
-1. Use `piano` only. Verify unlock, a working Android A, a completed OTA merge and ≥30% on both gauges. Installation requires at least 3 GiB of available RAM. Follow [tablet checks](docs/INSTALL.en.md#preparation) to verify the Fastboot serial `SERIAL`, model and slot. The test unit has 16 GB / 512 GB and a 3200×2136 BOE panel. CSOT and other capacities need separate verification.
-2. Get `installer.img` and `installer-manifest.json` from the same [piano release](https://github.com/counhopig/xiaomipad-8pro-macos-linux/releases). Verify both SHA-256 values against release metadata and check the board, version and image against the manifest. Follow [installation and recovery](docs/INSTALL.en.md) for temporary boot, erase scope and optional EFI installer refresh. Only the owner should hold for two seconds on the final tablet screen to start writes.
-3. The installer downloads matching public components and the required Apple restore members, then assembles macOS 27.3 (26C62, Mac17,11 collection) with [native modules](boards/piano/kc-modules.txt) locally. Owner firmware comes from read-only collection on `super`, `modem_a` and `bluetooth_a`. Calibration uses `persist` and device information. Check macOS cold boot, Android A and slot health separately.
+> **Back up first.** A fresh install erases Android user data. Reinstalling erases macOS data. Even a RAM boot can write to disk. Keep personal files separately from verified, independently restorable copies of the stock GPT and matching `boot_a`, `init_boot_a` and `vendor_boot_a` off the tablet. Destructive installation, reinstallation and Android restore remain untested on hardware.
 
-The [build guide](docs/BUILD.en.md) distinguishes the six-file public directory, separate installer image and manifest, and private products. Public assets omit Apple material, proprietary firmware and keys. Private bundles must match live disk geometry. For existing systems read [Upgrade](docs/INSTALL.en.md#upgrade), review System/Preboot, boot and ESP decisions independently and authorize host execution separately. PianoStatus only notifies you of releases. Apple Software Update remains unsupported.
+1. **Check the tablet.** Follow [Getting started](docs/HOW-TO-START.en.md) and the [runbook](docs/INSTALL-RUNBOOK.en.md) to verify `piano`, Fastboot serial and slot. Confirm unlock, a bootable Android A, completed OTA merge, ≥30% on both gauges and ≥3 GiB free RAM.
+2. **Choose install or upgrade.** For a new install, download `installer.img` and `installer-manifest.json` from [one stable release](https://github.com/counhopig/xiaomipad-8pro-macos-linux/releases). Verify both published SHA-256 values and check board, version and image against the manifest. For an [upgrade](docs/INSTALL.en.md#upgrade), review System/Preboot, boot and ESP separately before authorizing host execution.
+3. **Review writes.** Follow [Install and recover](docs/INSTALL.en.md) for temporary boot and erase scope. Only the owner should hold for two seconds on the tablet’s final confirmation screen. The installer assembles macOS 27.3 (26C62) locally from public components, required Apple restore files and firmware read from the device. Check macOS cold boot, Android A and slot health separately.
+
+**When data is preserved** · With the same macOS build, matching system and boot hook, and no forced `System` replacement, updates primarily refresh ESP boot files and leave LUN0 layout intact. PianoStatus only announces releases. Apple Software Update is unsupported.
 
 [Experimental Wi-Fi OTA](docs/WIFI-OTA-DESIGN.en.md) offers strictly read-only SSH diagnostics (`write_provider=unsupported`, `can_stage=false`, `trial=NULL`). It cannot stage updates, write the ESP or boot NEXT.
 
+<details>
+<summary>Assisted installation prompt and build options</summary>
+
+Confirm scope before using permitted assistants such as DeepSeek, Codex or Gemini. Project licensing policy excludes Anthropic and Claude. Give the assistant these instructions.
+
+> Start at Phase 0 of the [runbook](docs/INSTALL-RUNBOOK.en.md). Report evidence and confirm the target and authorization for each device operation. Never handle private keys or bypass backups. Stop after host fresh or reinstall preview. Never confirm tablet writes on the owner’s behalf. Obtain separate update and restore approval. Preserve original records privately and share only minimal redacted excerpts.
+
+The [build guide](docs/BUILD.en.md) separates six public files, the installer and manifest, and private owner builds. Public assets omit Apple material, proprietary firmware and keys. Private bundles must match live disk geometry.
+
 Agents and reviewers must use isolated keyless inputs. Private owner builds may automatically read and hash local key material. See [build options](docs/BUILD.en.md). `boot` and `desktop` reset after 300 seconds by default. Pass `--reset-after 0` for continuous use. `bundle` sets this internally and rejects the external option.
 
-## Hardware verification for v2.0.0
+</details>
 
-On 2026-12-28 the owner tested a Xiaomi Pad 8 Pro (`piano`, BOE `p81 35-02-0b`, HyperOS `OS4.0.6.0.XPYCN`). Both runs preserved Android and macOS user data.
+## Hardware Support Status
 
-| Path | Result |
-|---|---|
-| `fastboot boot installer.img` | No flash writes to `boot_a`. `msmdrmfb` took over at 3200×2136 after 200 ms and the panel rails stayed on past 133 s. THP delivered its first frame in 124 ms. The PMIC RTC set UTC 6.37 s after boot. WCN7860 linked at PCIe Gen 3 ×2 and found more than 20 access points across 2.4 and 5 GHz. |
-| Owner firmware | Read-only collection and verification covered all 17 files. The ESP update published `EFI/DARWIN/firmware/current/COMPLETE` and retained `previous/`. OS3 and OS4 are supported. Later OTAs must pass [structural checks](docs/BUILD.en.md#inputs). |
-| Keyless Option A | The six public files contained no vendor firmware. After adding local OS4 firmware on the host and verifying a private 28-file manifest, macOS 27.3 (`26C62`) booted on the first attempt. Adreno 830 ZAP passed PAS 13 and VPU35 passed PAS 9. Touch, keyboard, amplifiers and charging policy came up. |
-| PianoStatus | Five signed `arm64e` suites passed, including English and Chinese menu bar tests at 1× and 2×. The owner confirmed spacing on the live desktop. Both GitHub changelogs returned HTTP 200. |
+**v2.4.5 reference device** · Xiaomi Pad 8 Pro (`piano`, 16 GB / 512 GB, BOE `gpio100=1`). CSOT, other capacities, Global hardware and Global ROMs each need separate testing.
 
-Hardware testing still excludes Wi-Fi downloads of GitHub release assets on untouched stock tablets with a 1970 clock, actual power loss during a FAT rename, CSOT panels and Global ROMs.
+| Subsystem | Status | Tested scope and limits |
+|---|---|---|
+| Persistent dual boot | Tested | Cold boot on HyperOS 4.0.6.0 and one-shot Android A or Fastboot with return on reboot worked. After a cancelled or failed restart, reopen PianoStatus and clear any remaining target. |
+| Display and [TurnipMetal](docs/METAL.en.md) | Tested | The keyless OS4 desktop ran at 3200×2136 and 120 Hz without underruns or faults. The 361 routine and four fault cases in 1.1.0 await tablet validation. |
+| [USB-C DisplayPort](drivers/soc/dp/README.en.md) | Experimental | Enabled by default. Three boots and display wake passed without a monitor, while external displays and full sleep/wake remain untested (see recovery below). |
+| [Iris VPU 3.5](drivers/soc/video/README.md) | Tested | VideoToolbox passed H.264 and HEVC encode/decode and AV1 decode. Retest texture cache and Core Image interoperability with TurnipMetal. |
+| [NT36532E touch and pen](drivers/board/piano/touch/README.md) | Partial | BOE supports 1–10 direct touches. Pen input defaults off with optional mouse events and unverified HID Pen support. |
+| [WCN7860 Wi-Fi](drivers/soc/wifi/Sm8750Wifi/README.md) and [Bluetooth](drivers/soc/bluetooth/README.md) | Partial | Wi-Fi connected and Bluetooth H4 registered. Pairing, audio streaming and end-to-end AirDrop remain untested. |
+| Speakers and microphones | Tested | Four FS19xx amps and VA digital microphone input work. Per-channel localization remains unverified. |
+| [WN8030 magnetic keyboard](drivers/board/piano/keyboard/README.md) | Tested | Three-slot trackpad and adjustable backlight at 50% by default with a 30-second idle timeout. |
+| [UFS](drivers/soc/ufs/README.md) and USB host | Tested | Persistent APFS works and a USB mouse enumerated in 0.6 s. USB 3.2 storage throughput remains untested and port numbers vary. |
+| [Power and dual-cell charging](drivers/soc/power/README.md) | Partial | Charge limits, smart bypass and dual-pack readings work. The initial 67 W MiPPS probe (#253) and parallel buck unloading before constant-voltage charging (#256) passed host tests only and await hardware retesting. |
+| ALS, rotation and HID | Tested | Automatic brightness works and attaching the keyboard pauses four-way rotation (check touch alignment in each orientation). HID withdraws invalid temperature, current and voltage readings. |
+| [Internal cameras](drivers/soc/camera/INTEGRATION.en.md) and [flash](drivers/soc/torch/README.en.md) | Partial | Capture remains unverified for this release. Earlier BOE tests passed on/off and a timed 400 mA flash. |
+| [Gunyah virtualization](docs/GUNYAH.en.md) | Standalone | Alpine and Docker ran on hardware with `gh-linux` and `gh-nat`, with `--share-ro` verified in Stage 16. Both tools are excluded from the default bundle. |
+| Hexagon NPU | Unavailable | No verified macOS inference path. The CDSP reservation overlaps sensor and audio allocations. |
 
-## Subsequent verification
+> [!IMPORTANT]
+> **If boot fails with a USB-C adapter or dock, unplug it first.** Boot normally, then use dual-boot Ubuntu or the RAM installer to edit `EFI/UniXNU/unixnu.toml` on `macos_esp`, or roll back to `v2.1.1`. In the `[[entry]]` with `id = "macos"`, **append ` sm8750-dp=0` inside the existing `args` quotes**. Add `args = "sm8750-dp=0"` only if absent. Duplicate keys can break parsing. This opt-out without rebuilding `BOOT.BIN` has only been checked in code.
 
-**v2.1.0 (2026-12-28)**. BOE `35-02-0b` switched through five QSEED4 HiDPI modes. Captures show all three PianoStatus tabs over wallpaper and System Settings.
+### Known Boundaries
 
-**Installer regression (PR #31, fixes #27, merged as `c66b6b1f94eb`)**. 599 host/KVM tests passed. Read-only RAM checks on CN 16+512 BOE (HyperOS `4.0.6.0.XPYCNXM`) resolved `01ca31b651fd` offline without `git`, read real `super` (`SUPER_HDR_FLAGS=0x1`) and extracted BOE touch and Wi-Fi firmware. With an outer `umask 077`, the real ARM64 kernel, `apfs.ko` and `apfs_vm.Local` created all 13 overlay and parent directories as `0755` on tmpfs while private directories stayed `0700`. These records leave v2.1.1 destructive fresh installation, reinstall and restore unverified.
+- **[Goodix fingerprint](docs/FAQ.en.md)** results lack proof of origin. Native Touch ID (Route C) is disabled. Route B defaults off and covers only `sudo` in the owner’s local GUI session with password fallback. It provides neither screen unlock nor SEP protection. **Never upload private files or raw diagnostics.**
+- **Apple Account** sign-in works. App Store downloads and iCloud sync remain unverified. Without an Apple hardware SEP, Find My Mac, Activation Lock, FileVault and iCloud Advanced Data Protection (ADP) are unsupported. The project neither reverse-engineers private ACM kernel credential interfaces nor injects credential contexts.
+- **NVRAM** has no persistent hardware controller. The reserved `macos_nvram` partition provides none. `piano-persist.sh` replays only selected variables from Data.
+- **Wireless** · AirDrop transfers in 0.11.0 were upstream results. AWDL, Wi-Fi association and Bluetooth H4 registration do not establish transfers, pairing or audio on this tablet.
 
-## Earlier tablet measurements
+## Default Account & Built-in Tools
 
-These `piano` observations span different builds. Unreported dates, revisions and build variants remain unspecified. They do not qualify v2.0.0 as a whole.
+These defaults apply to new Data without a custom recipe. See [Getting started](docs/HOW-TO-START.en.md) for accounts and tools.
+
+| Item | Default | Notes |
+|---|---|---|
+| Administrator | **`admin` / `admin`** | Auto-login is on. Change the password immediately in System Settings → Users & Groups. |
+| ComputerName | `Xiaomi Pad 8 Pro (XXXX)` | LocalHostName is `Xiaomi-Pad-8-Pro-XXXX`. The suffix uses the last four Wi-Fi MAC digits or falls back to UUID-derived digits. |
+| Menu bar | **`PianoStatus.app`** | Power, hardware, Next Boot and the on-screen keyboard |
+| On-screen keyboard | **`PianoTouchKeyboard`** | Docked, landscape-only split or desktop-only floating. Trackpad mode returns to docked. |
+| Hardware and sensor tests | **`HardwareDiag.app`** / `hardware-diag` | Test touch, keys, display, audio, Wi-Fi and BLE in the app. Run `hardware-diag --json --bench` and inspect both `metal_test` and `storage_bench`. |
+
+Change the default password immediately and disable automatic login separately. Custom tablet accounts also enable it. ESP updates preserve existing accounts. [Standalone graphics tests](userland/bench/README.en.md) need a separate build. The desktop includes `/opt/piano/libexec/piano-metal-probe`.
+
+## Engineering Highlights & Verification History
+
+<details>
+<summary>Graphics, power, scheduling and local authentication</summary>
+
+- **TurnipMetal** · [Upgrade or roll back](docs/METAL.en.md) the kernel collection, driver, compiler and trust cache together. Display and video encoding wait for GPU writes to the surfaces they read. Thermal and power limits constrain touch pre-wake. Compare public linear QSEED and ordinary OnePlus filter tables in identical modes.
+- On BOE and CSOT paths, startup geometry determines QSEED4 eligibility. Both full-panel `VIG0+VIG1 → LM0+LM1` (2×1600) and 4×800 qualify. The independent `DMA4+DMA5` hardware cursor requires four mixers. Two-mixer BOE defaults to `native-gop-display-hw-cursor=0` with a WindowServer-composited cursor and direct flips.
+- [PianoPower](drivers/soc/power/README.md) seeds `piano-power-policy=1` on desktop. Public keyless builds retain 5 V, eligible 9/12 V fixed PD, QC, 9 V PPS, limits and bypass. The SC8541 pump defaults off. With `piano-power-cp=1` and source and thermal admission, standard PPS 2:1 has a 5000 mA source budget ceiling. Only Xiaomi’s 5 A → 6 A MiPPS extension requires local `mipps_keys_local.h`, a compatible adapter and successful authentication for up to 6000 mA. `piano-power-mipps=0` disables authentication.
+- Iris VPU 3.5 enables VideoToolbox by default. The 8-bit encode path supports 8K-class geometry and client-controlled low-latency rate control. Up to 16 sessions share block and throughput budgets. All kexts including platform and camera use `-Werror -Wframe-larger-than=2048` to limit individual frames. Total stack safety still needs review.
+- **Scheduling** · XNU uses the 6+2 Oryon topology and defaults background work to the six-core cluster. Turbo is limited on the first sample at or above 94°C. Charging supervision prevents idle sleep.
+- **Authentication** · Private builds with `--fingerprint-helpers` only stage tools. Activation and enrollment are separate. `piano-fp-cli doctor` checks metadata and `validate-assets.pl --report` checks 16 same-device, same-firmware files offline. Neither proves live matching.
+- **Local credentials** · PBKDF2 verifies local passwords and `mobileactivationd` is disabled. SEP-backed `LocalPolicy`, `UIK`/`UCRT` and Device Owner Credentials are unavailable. In `acm_fastsim` mode ACM accepts credential contexts only via the private kernel-only `performCommandV3` interface, which this project leaves unused.
+
+</details>
+
+<details>
+<summary>Earlier tablet measurements · TurnipMetal, video, UFS, Wi-Fi and charging</summary>
+
+These observations span different builds and do not qualify any release as a whole.
 
 | Test scope | Observations |
 |---|---|
@@ -74,11 +134,17 @@ These `piano` observations span different builds. Unreported dates, revisions an
 | MiPPS · private builds | Observed 36–39 W. A separate `500a4b3a` run reached 34.2 W input at 80% charge and 5.952 A peak battery current. The 6 A profile took 65 ms to authenticate. Sustained 6 A input was not established. |
 | 2026-12-27 · `500a4b3a` · 16 GB / 512 GB · paired v0.17.0 desktop and boot | 11520 MiB GPU, 1536 MiB WindowServer reserve, DCVS 1100 MHz, ACD on, Slumber wake 5.57 ms. `system` passed, `surface-sync`, `tg-barrier` and `pass-hazard` had 0/8, 0/22 and 0/4 failures, FP32 2654–2690 GFLOPS. One early GPU page fault caused no hang or reset. |
 
-## Assisted installation
+</details>
 
-Confirm scope before using permitted assistants such as DeepSeek, Codex or Gemini. Project licensing policy excludes Anthropic and Claude. Give the assistant these instructions.
+<details>
+<summary>v2.0.0 through v2.4.5 · Device and host validation</summary>
 
-> Start at Phase 0 of the [runbook](docs/INSTALL-RUNBOOK.en.md). Report evidence and confirm the target and authorization for each device operation. Never handle private keys or bypass backups. Stop after host fresh or reinstall preview. Never confirm tablet writes on the owner’s behalf. Obtain separate update and restore approval. Preserve original records privately and share only minimal redacted excerpts.
+- **v2.0.0** · The BOE tablet booted the RAM installer with touch and separately booted macOS 27.3 (26C62) using six public keyless files and 17 local firmware files. Both preserved data. Wi-Fi downloads on untouched tablets with a 1970 clock and actual power loss during FAT rename remain untested.
+- **v2.1.0–v2.1.1** · BOE switched through five QSEED4 HiDPI modes. Installer regression passed 599 host/KVM tests and read-only touch and Wi-Fi firmware extraction on hardware. No destructive test ran.
+- **v2.2.0–v2.3.0** · BOE booted and woke the display without a monitor. `aa27c10c` logged 1,493 compressed flips without underruns and `b921c014` completed 538/538. Color accuracy, external displays, two-finger keyboard scrolling and full release rollback remained unverified.
+- **v2.4.0–v2.4.5** · Changes covered wireless power management, keyboard layouts and boot-state checks. Gunyah added read-only disks and directories for Alpine and Docker. Stage 16 verified read-only 9P2000.L sharing on hardware at `f51fb109`. The full current dual-mount recipe remains unverified on the tablet. See the [release history](CHANGELOG.en.md).
+
+</details>
 
 ## Upstream Projects & Credits
 
@@ -93,76 +159,7 @@ We thank the following three projects and the [upstream sponsors](SPONSORS.md).
 
 Additional references come from [`yzddmr6/linux-sm8750`](https://github.com/yzddmr6/linux-sm8750), [`slwyts/Project-SunUEFI`](https://github.com/slwyts/Project-SunUEFI) (SC8541 downshift BUSOCP guard, WN8030 cover sleep, and VA mic HPF restore), UniXNU, Droid-VM, and Mesa (Turnip). Full provenance is recorded in [NOTICE](NOTICE).
 
-### Key Contributions in This Repository
-
-Building on the three upstream foundations above, this repository contributes the following Xiaomi Pad 8 Pro (`piano`) integration and original enhancements:
-
-- [PianoPower](drivers/soc/power/README.md) seeds `piano-power-policy=1` on desktop. Public keyless builds retain 5 V, eligible 9/12 V fixed PD, QC, 9 V PPS, limits and bypass. The SC8541 pump defaults off. With `piano-power-cp=1` and source and thermal admission, standard PPS 2:1 has a 5000 mA source budget ceiling. Only Xiaomi’s 5 A → 6 A MiPPS extension requires local `mipps_keys_local.h`, a compatible adapter and successful authentication for up to 6000 mA. `piano-power-mipps=0` disables authentication.
-- Iris VPU 3.5 enables VideoToolbox by default. The 8-bit encode path supports 8K-class geometry and client-controlled low-latency rate control. Up to 16 sessions share block and throughput budgets. All kexts including platform and camera use `-Werror -Wframe-larger-than=2048` to limit individual frames. Total stack safety still needs review.
-- **PianoStatus and PianoBootMailbox**
-  - The menu bar reads driver settings at login without reapplying preferences. See the [FAQ](docs/FAQ.en.md) for power readings and charging controls.
-  - Confirm a one-shot Android A or Fastboot request. On PMIC `PPID 0x071`, Android uses the SDAM2 mailbox at `0x50` and Fastboot uses the restart reason at `0x48`. After a cancelled or failed restart, reopen the panel. If Next Boot still shows a target, select Cancel and verify clearance.
-  - PianoStatus opens `PianoTouchKeyboard`. It supports docked, landscape-only split and desktop-only floating layouts. Trackpad mode returns to docked. Drag the bottom grip to move the floating keyboard. It saves its relative position and stays visible after rotation.
-- **[TurnipMetal on piano](docs/METAL.en.md)**. The desktop includes one signed driver bundle and its compiler plug-in. The driver shares `gpu_abi.h` with the kernel, and the display and video encoder wait for GPU writes to the surfaces they read. GPU ABI is 2. Selector 7 submits work.
-  - Input pre-wake is enabled by default. Touch requests at least 734 MHz for up to 300 ms after the last event, subject to thermal and power limits.
-  - Keep the kernel collection, driver, compiler and trust cache together. See [tablet acceptance and rollback](docs/METAL.en.md#tablet-acceptance-and-rollback).
-- **Scheduling and thermals**. XNU uses the ARM64 EL0 `mach_absolute_time` fast trap, SM8750 6+2 Oryon topology, 12 MiB L2 ADT and WindowServer compositor clutch scheduling. `Sm8750Thermal` confines background work to the six-core cluster by default (`allClusters=0`). Display bandwidth follows active panel timing.
-- **Services and storage**. `KeyStoreStandIn` supports handle `-6`. `image/disabled-jobs` and `project-links.sh` disable seven background jobs. Removing `k27-deny-exec` retains Spotlight, Applications, SMB and SSO. `NativeUfs` enables per-bank SMMU ASIDs, 150 ms Auto-Hibern8 (`AHIT=0xc96`) and hardware-coherent DMA.
-- **Wireless and peripherals**. Wi-Fi uses AWDL A-MSDU, default STA power save and event-driven loops. Bluetooth GENI UART raises the RX watermark (`rx.depth / 2`) and gates `bt_kick()` on backpressure. Earlier measurements showed UART interrupts per BLE packet dropping from 1.60 to 1.000, 67% fewer `bluetoothd` context switches and 96% fewer idle wakeups. Desktop enables `Sm8750Camera` (`sm8750-camera=5`) and `Sm8750Torch` (`sm8750-torch=2`) by default and includes BOE touch Y correction and WN8030 multitouch fixes.
-
----
-
-## Hardware Support Status
-
-Verified device: Xiaomi Pad 8 Pro (`piano`, 16 GB RAM / 512 GB UFS, BOE panel `gpio100=1`).
-
-✅ Measured on the BOE unit within the scope shown　🟡 Partially tested　⚪ Pending integration
-
-| Status | Subsystem | Hardware & Implementation Notes |
-| :---: | --- | --- |
-| ✅ | Persistent and dual boot | Cold boot with HyperOS 4.0.6.0 v4 `boot_a`, UniXNU and `BOOT.BIN`, earlier PianoStatus switches to Android A / Fastboot and return to macOS on reboot were verified. The new boot-state suite passed on Darwin. Check Next Boot after cancelling a restart. |
-| ✅ | Display and graphics | The keyless OS4 desktop ran at 3200×2136, 120 Hz with dual KTZ8866 backlights, zero underruns and zero faults. Earlier [TurnipMetal](docs/METAL.en.md) at `500a4b3a` completed 2515/2515 UBWC flips at 3200×2136, 120 Hz with zero underruns. Compare scaling in identical modes for public prebuilt linear QSEED and ordinary builds using OnePlus `DpuScaleLut.h`. `PianoBacklight` clamps zero nits to the lowest visible level on `piano`. TurnipMetal 1.1.0 registers 361 routine cases and four fault cases, pending device validation. Its memoryless pool keeps idle buffers for 15 s and drains under memory pressure. |
-| 🟡 | Experimental USB-C DisplayPort | `sm8750-dp` defaults on for community testing. With no monitor attached, three consecutive boots and wake after `pmset displaysleepnow` passed. External monitors and full system sleep/wake (`pmset sleepnow`) remain unverified on hardware. If a USB-C adapter or dock disrupts boot, **unplug it first** and boot normally. Then use dual-boot Ubuntu or the RAM installer to edit `EFI/UniXNU/unixnu.toml` on `macos_esp`, or roll back to `v2.1.1`. In the `[[entry]]` with `id = "macos"`, **append ` sm8750-dp=0` inside the existing `args` quotes**. A duplicate `args` key can prevent the loader from parsing TOML. Only add `args = "sm8750-dp=0"` if the key is absent. The opt-out without rebuilding `BOOT.BIN` has been verified only in loader and driver code and has yet to be retested on hardware. |
-| ✅ | Hardware video codec (Iris VPU 3.5) | `Sm8750Video` (`sm8750-video=6 sm8750-video-vt=1` with `vpu35_4v.mbn`) verified on hardware: PAS 9 auth, 10/10 collapse/resume cycles, and zero-copy VideoToolbox 1080p H.264 (311/212 fps) and 4K HEVC (213/172 fps) hardware encode & decode (retest `CVMetalTextureCache` and Core Image interoperability with TurnipMetal), with oversized stack frames eliminated across `Bringup::v3()`, `releaseResidentSession()`, and VT message handlers to prevent cold-boot `vn_rdwr` kernel stack overflows, plus `Sm8750VideoService.bundle` (read-only union mount at `/System/Library/Video/Plug-Ins` for sandboxed `VTDecoderXPCService`, `avc1`/`hvc1`/`av01` hardware decode verified on hardware), 16-session macroblock budgeting, multi-encoder sessions, HEIC tile decoding, quiet SMMU logs, and an `IOMalloc` arena ledger. |
-| ✅ | Touchscreen (NT36532E) | `drivers/board/piano/touch`: default SPI2 **19.2 MHz** (`piano-touch-khz=19200`; under default `piano-touch-bus=0`, GENI failure falls back to bit-banged GPIO SPI on the same pins, while `--development --boot-arg piano-touch-khz=9600` manually lowers the GENI SPI clock) + GPIO100 dual-panel detection, BOE firmware `v0x13` + HW-CRC pass; pure native direct multi-touch by default (`piano-touch-mt=0`, 1–10 fingers on `PianoTouchScreen`, skipping unused `PianoTouchHID`, `piano-touch-mt=1` opt-in), preallocated HID report buffer reuse (`fScreenReportBuf`), and GPU slumber pre-wake before `handleReport()`; binds `displayUUID` via `NativeGopDisplay` publish notification with zero polling, and builds in `piano-touch-flip=2` for BOE Y-axis orientation. Public drivers can read verified owner firmware from the ESP. After display wake, the driver relearns stale matrix references to prevent phantom taps from residual pressed frames (#34). |
-| 🟡 | Stylus | Defaults to `piano-touch-stylus=0`. BOE has an optional mouse-event path. Full HID Pen support remains unverified. |
-| ✅ | WCN7860 | The OS4 desktop reported a 2402 Mbps link at −25 dBm on `en0`. `sm8750-wifi-ps=1` · `machdep.sm8750_wifi_ps`. Power save applies after association when eligible and is suppressed during AWDL. Bluetooth registered its H4 radio. Pairing and audio streaming remain untested on hardware. AirDrop preparation includes checking the `en0` parent, preparing the AirLink TX pool and defaulting to `PINPairingAirDrop = 0`. End-to-end transfers on `piano` remain unverified. |
-| ✅ | Speakers & microphone | Four FourSemi FS19xx amps (local `fs19xx.fsm`) and the VA DMIC microphone work on hardware. Per-channel localization still awaits verification. |
-| ✅ | [WN8030](drivers/board/piano/keyboard/README.md) | Three-slot pad. `piano-keyboard-backlight=50` (0–100) · `piano-keyboard-backlight-idle=30` (0–3600 s). Zero seconds disables idle shutoff. |
-| ✅ | UFS / USB | Persistent APFS with DWC3. Role polling is capped at 250 ms when SPI 133 is unavailable or when wall-idle is enabled and the port is idle, unconfigured or link-asleep. Empty ports and eligible chargers normally debounce for 500 ms. Unconfigured PD can enter wall-idle directly. Non-PD exit takes 1000 ms. Confirmed data hosts exit immediately. Port numbers vary. |
-| ✅ | Power and charging | `CHLS` charge limits, smart bypass and dual-pack telemetry work on the test tablet. Subject to safety checks, either of two conditions can trigger recoverable thermal bypass. Any battery temperature reading in `0 < T < 15 °C` or `45 ≤ T < 52 °C` is sufficient. Even at normal temperatures, reduced float voltage (raw `0x2007` value ≤ 4520, FV ≤ 4060 mV) also triggers bypass if either cell exceeds `FV - 30 mV`. `floorSync` confirms the idle 100 mA input limit. The `grouped-list` trace reports OS4 offers without authorizing higher current. |
-| ✅ | Ambient light and rotation | `sm8750-sensors=4 sm8750-rotate=3 piano-touch-flip=2 piano-touch-rotate=1`. After loading the 318-entry, 338,483-byte sensor pack from the ESP, the owner confirmed automatic brightness in changing light, four-way gravity rotation and the pause with the keyboard cover attached. Check touch alignment separately in each orientation. |
-| ✅ | HID | `Sm8750ThermalHidService` reports two CPU cluster and GPU temperatures (°C) and withdraws missing samples. `PowerHidService` reports pack temperature (°C), net current (A, positive into the pack) and voltage (V). Failed samples or charger resets withdraw all three until valid. |
-| ✅ | Cover events and USB host | `Sm8750Sensors` watches `Sm8750DisplayFollow` and the `piano-keyboard-attached` and `piano-keyboard-hall` properties of `PianoKeyboard`. USB host shares SPI 133. Normal sessions have no fixed timeout and return the controller after confirmed detach or role loss. A mouse enumerated in 0.6 s with 1,400 interrupts and zero polls. USB 3.2 storage throughput remains untested. |
-| 🟡 | Internal cameras and flash | Desktop enables `sm8750-camera=5` and `sm8750-torch=2`. The [camera driver](drivers/soc/camera/INTEGRATION.en.md) allocates 4 KiB L3 SMMU tables on demand. Internal camera capture remains unverified on hardware for this release. Earlier BOE [flash](drivers/soc/torch/README.en.md) tests passed `on/off/flash` including a hardware-timed 400 mA pulse. |
-| ⚪ | Hexagon NPU | No verified inference path on macOS. The CDSP reservation overlaps the current sensor and audio allocations. |
-| 🟡 | Virtualization | The default bundle excludes [standalone Gunyah tools](docs/GUNYAH.en.md). |
-
-The origin of [Goodix fingerprint](docs/FAQ.en.md) matches cannot be authenticated. Native Touch ID (Route C) is disabled. Route B defaults off and covers only `sudo` in the owner’s local GUI session with password fallback. It provides neither screen unlock nor SEP protection. In personal desktop builds, `--fingerprint-helpers` only stages helpers. Activation and enrollment are separate. `piano-fp-cli doctor` checks metadata only. `validate-assets.pl --report` checks 16 files from the same device and firmware offline. Neither proves live matching.
-
-On BOE and CSOT paths, startup geometry determines QSEED4 eligibility. Both full-panel `VIG0+VIG1 → LM0+LM1` (2×1600) and 4×800 qualify. The independent `DMA4+DMA5` hardware cursor requires four mixers. Two-mixer BOE defaults to `native-gop-display-hw-cursor=0` with a WindowServer-composited cursor and direct flips.
-
-Basic Apple Account sign-in works (App Store downloads and iCloud sync remain unverified). The following SEP-dependent features remain unsupported: the **Find My Mac toggle**, Activation Lock (`mobileactivationd` is disabled), FileVault and iCloud Advanced Data Protection (ADP). `KeyStoreStandIn::fvVerify` uses real PBKDF2 to verify local passwords. Without an Apple hardware SEP, `piano` cannot provide SEP-backed `LocalPolicy`, `UIK`/`UCRT` or Device Owner Credentials. In `acm_fastsim` software mode, the native macOS ACM kext accepts credential context injection only through the private kernel-only `performCommandV3` interface. The project deliberately neither reverse-engineers ACM's private kernel credential interface nor injects credential contexts. There is no persistent hardware NVRAM controller. The reserved `macos_nvram` partition provides none, and `piano-persist.sh` replays only selected variables from Data.
-
-The 0.11.0 AirDrop transfers were upstream results. AWDL code, a Wi-Fi link and Bluetooth H4 registration cannot establish transfer success. End-to-end AirDrop, Bluetooth pairing and audio on `piano` remain unverified. CSOT and Global hardware each need separate qualification.
-
----
-
-## Default Account & Built-in Tools
-
-These defaults apply to new Data without a custom recipe. See [Getting started](docs/HOW-TO-START.en.md) for accounts and tools.
-
-| Item | Default | Notes |
-|---|---|---|
-| Default admin user | **`admin`** | Administrator with auto-login enabled |
-| Default password | **`admin`** | Change in System Settings → Users & Groups after first boot |
-| ComputerName | `Xiaomi Pad 8 Pro (XXXX)` | LocalHostName is `Xiaomi-Pad-8-Pro-XXXX`. The suffix uses the last four Wi-Fi MAC digits or falls back to UUID-derived digits. |
-| Menu bar | **`PianoStatus.app`** | Power, hardware, Next Boot and the on-screen keyboard |
-| Hardware and sensor tests | **`HardwareDiag.app`** / `hardware-diag` | Test touch, keys, display, audio, Wi-Fi and BLE in the app. Run `hardware-diag --json --bench` and inspect both `metal_test` and `storage_bench`. |
-
----
-
-Change the default password immediately and disable automatic login separately. Custom tablet accounts also enable it. ESP updates preserve existing accounts. [Standalone graphics tests](userland/bench/README.en.md) need a separate build. The desktop includes `/opt/piano/libexec/piano-metal-probe`.
+Before contributing, read the [contribution guide](CONTRIBUTING.en.md) and [agent workflow](AGENTS.md).
 
 ## Community
 
