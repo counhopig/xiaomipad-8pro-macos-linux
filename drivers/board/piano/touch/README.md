@@ -24,9 +24,12 @@ Novatek NT36532E touchscreen driver for Xiaomi Pad 8 Pro (`piano`), supporting d
 | `piano-touch-rotate` | Receiver `0` when absent, desktop `1` | Follow display rotation, latching coordinates at touch-down |
 | `piano-touch-stylus` | `0` | Optional stylus telemetry (no HID pen published) |
 
+The separate [Focus Pen bridge](../../../../userland/stylus/Bridge.mm) combines BLE pressure and buttons with panel coordinates on the mouse event stream.
+
 ## Key Files
 
 - `PianoTouch.cpp`, `Nt36532.h`, `GeniSpi.c/.h`, `Se2Bus.h`, `SmmuStream.h` — controller and SPI transport.
+- `TouchMatrix.h` — contact positions and panel orientation. See [NOTICE](NOTICE) for the calibration and orientation sources.
 - `TouchNative.h`, `TouchScreenHid.h`, `TouchMt.h`, `MtHid.h`, `TouchHid.h`, `TouchGesture.h`, `TouchTrack.h`, `TouchRotation.h` — input pipeline.
 - `TouchDisplaySync.h`, `TouchPower.h`, `TouchPace.h`, `PianoGpuBoost.h` — display sync, PM, and GPU pre-wake.
 

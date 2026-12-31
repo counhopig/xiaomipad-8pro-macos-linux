@@ -16,9 +16,10 @@ Shared platform stand-in services linked into the `piano` kernel collection (`bo
 - `SepManagerStandIn.cpp` — minimal SEP manager stand-in.
 - `UsbHostStandIn.cpp`, `UsbCableKeys.cpp` — USB host stand-in and cable-key helpers.
 - `DiagnosticDataReadOnly.cpp` — read-only diagnostic/syscfg data exposure.
+- [WifiModuleVendor.cpp](WifiModuleVendor.cpp) registers the Wi-Fi personality that supplies the Qualcomm `vendor-id` queried by MobileGestalt for BlueTool.
 
 ## Host Tests
 
 Registered in `tests/host-tests.toml`: `read-only-syscfg`, `platform-keystore`, `platform-usb-spi-mux`.
 
-See [docs/ARCHITECTURE.en.md](../../../docs/ARCHITECTURE.en.md) and [SECURITY.en.md](../../../SECURITY.en.md).
+See [docs/ARCHITECTURE.en.md](../../../docs/ARCHITECTURE.en.md).

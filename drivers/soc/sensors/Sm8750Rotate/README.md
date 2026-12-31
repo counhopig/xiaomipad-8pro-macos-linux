@@ -19,3 +19,5 @@ Use `--only c` for host assertions or `--only kernel` for the freestanding Clang
 The daemon syntax check needs Xcode. The signed daemon is built by `tools/build-support/rotate.py`.
 The host tests include the board driver’s GPL-2.0-or-later touch header. The rotation agent
 uses the `piano-touch-rotation` property directly. See `UPSTREAM` and `LICENSE` for provenance and licensing.
+
+For sensor pack recovery, see [Sm8750Sensors](../Sm8750Sensors/README.md).

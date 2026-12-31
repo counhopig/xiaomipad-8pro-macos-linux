@@ -21,8 +21,12 @@ teardown in TouchPad.h, PadDevice.h, OskSession.h, tests/osk_session.h
 and TouchKeyboard.m adapt
 [yzddmr6/onepluspad-2pro-macos PR #1134](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1134)
 at [6e1536cb20](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/6e1536cb206a504f4af836e8317c5274244ce32d)
-under BSD-2-Clause-Patent. Piano adds tap-to-click, a fourth report byte
+under BSD-2-Clause-Patent.
+
+## Local changes
+
+Piano adds tap-to-click, a fourth report byte
 for two-finger vertical scrolling and a local key left of Globe. Hold L
 and move another finger to drag, or press R for secondary click. The
-keyboard button restores the previous split preference. The pointer
+keyboard button restores the preferred docked, floating or split layout when the context allows. Pointer mode docks the keyboard, split requires landscape, and floating requires an eligible desktop. Drag the bottom grip to move the floating keyboard. Its relative position persists across rotation within the visible area. The pointer
 requires an unlocked console session with an explicit false lock flag.

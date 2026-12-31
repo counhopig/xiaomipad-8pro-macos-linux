@@ -1,8 +1,11 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # Piano Goodix fingerprint authentication
 
-Experimental, single-owner macOS PAM integration for Issue #41. The desktop build
-does not install it. It requires a separate PianoFingerprint driver enabled by
+Experimental Route B (Issue #41) supports only local `sudo` in the owner's GUI session with password fallback. [Native Touch ID (Route C) remains disabled](../../docs/FAQ.en.md#why-is-touch-id-missing-from-system-settings-on-piano).
+
+Default and public desktop builds omit the helpers. For personal desktop builds, adding `--fingerprint-helpers` to `tools/build` signs and stages `piano_fpd`, `piano-fp-cli`, `piano_lock_agent` and `pam_piano_fp.so` under `/opt/piano/fingerprint/bin` with installation resources in the parent directory. Staging leaves PAM and authentication disabled. Installation, enrollment and owner opt-in are separate steps.
+
+Authentication requires a separate PianoFingerprint driver enabled by
 the boot argument `piano-fp=1`. No on-device authentication or power testing is
 claimed. The interface follows [PR 18](https://github.com/mccding/Snapdragon8Elite-Hackintosh/pull/18)
 at e28f14af, with the isolated ABI v2 header in this directory.
@@ -89,7 +92,7 @@ toggles default to off. The broker rejects lock enablement and retains
 ```sh
 sudo ./install.sh "$(id -un)" /path/to/output /path/to/assets sudo
 fp=/private/var/piano/fingerprint/bin/piano-fp-cli
-"$fp" daemon-ping
+"$fp" doctor
 "$fp" status
 "$fp" probe-irq
 "$fp" enroll Index
@@ -97,6 +100,8 @@ fp=/private/var/piano/fingerprint/bin/piano-fp-cli
 "$fp" list
 "$fp" sudo-on
 ```
+
+The installed `"$fp" doctor` pings the broker and reads summary and module metadata. A disabled state can return success. Readiness for live testing does not establish a match. Use the offline Perl command above to validate assets.
 
 Run management commands without sudo. Other commands include `rename FID NAME`,
 `delete FID`, `delete-all` (owned records only), `cancel`, `sudo-off` and

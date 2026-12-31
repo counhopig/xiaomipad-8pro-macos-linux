@@ -3,7 +3,7 @@
 
 # Xiaomi Pad 8 Pro camera driver and CoreMediaIO extension
 
-Desktop builds on `piano` enable `sm8750-camera=5` by default in [`tools/build`](../../../tools/build) (if `sm8750-camera` is omitted, the driver skips probe). `Sm8750Camera` (built from [Sm8750CameraPiano.cpp](piano/PianoCamera/Sm8750CameraPiano.cpp)) accepts both `sm8750-camera*` and `piano-camera*` prefixes:
+Desktop builds on `piano` enable `sm8750-camera=5` by default in [`tools/build`](../../../tools/build). Probe is skipped only at effective level 0. The `piano-camera` alias can enable probing, and `sm8750-camera-plan` (alias `piano-camera-plan`) can raise the level or select survey on a parse error. `Sm8750Camera` (built from [Sm8750CameraPiano.cpp](piano/PianoCamera/Sm8750CameraPiano.cpp)) accepts both `sm8750-camera*` and `piano-camera*` prefixes:
 
 - `sm8750-camera=1` surveys hardware with six optional switches on by default, subject to clock and mapping gates. The SPMI observer stores a read command without changing a PMIC register. The SMMU survey spans 0x1c00–0x1c1f.
 - `sm8750-camera=2`: power each selected sensor (`sm8750-camera-sensor=1|2|3`), read its chip ID (rear S5KJN1 `0x0000→0x38e1`, front OV32D40 `0x300a→0x5632`), and power down in reverse order.
@@ -30,7 +30,7 @@ Level 1 starts no sensor capture, DMA or capture client. Desktop defaults to lev
 
 ## Host camera pipeline
 
-`make -C drivers/soc/camera test-pipeline` runs the [pinned Xiaomi model](piano/ORIGIN.toml) alone. The full `test` target includes it. The build checks the [register data](piano/data/camera/README.md) against its manifest and generates a separate header for the two sensors and their four-lane D-PHY. The SmartSens simulator uses a different include path.
+`make -C drivers/soc/camera test-pipeline` runs the [pinned Xiaomi model](piano/ORIGIN.toml) alone. The full `test` target includes it. The build checks the [register data](piano/data/camera/README.md) against its manifest and generates a separate header for the two sensors and their four-lane D-PHY. The SmartSens simulator uses a different include path. Paths such as `docs/drivers/camera.md` in imported comments refer to the upstream tree only.
 
 The host model simulates identification, streaming, autofocus, exposure, cancellation and cleanup. Hardware uses software I²C on GPIO4/5 for the front camera and CCI0 master 1 by default for the rear. QUP2 SE1 is a survey witness.
 

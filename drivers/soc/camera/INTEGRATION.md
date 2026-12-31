@@ -3,10 +3,10 @@
 
 # 小米平板 8 Pro 相机驱动与 CoreMediaIO 扩展
 
-`piano` 桌面构建在 [`tools/build`](../../../tools/build) 中默认启用 `sm8750-camera=5`（不传 `sm8750-camera` 时驱动跳过探测）。`Sm8750Camera` 由 [Sm8750CameraPiano.cpp](piano/PianoCamera/Sm8750CameraPiano.cpp) 编译，同时兼容 `sm8750-camera*` 与 `piano-camera*` 前缀：
+`piano` 桌面构建在 [`tools/build`](../../../tools/build) 中默认启用 `sm8750-camera=5`。仅当最终级别为 0 时才跳过探测。别名 `piano-camera` 可启用探测，`sm8750-camera-plan`（别名 `piano-camera-plan`）可提升级别，解析失败时也可进入探测模式。`Sm8750Camera` 由 [Sm8750CameraPiano.cpp](piano/PianoCamera/Sm8750CameraPiano.cpp) 编译，同时兼容 `sm8750-camera*` 与 `piano-camera*` 前缀：
 
 - `sm8750-camera=1` 启用硬件探测。六个可选开关默认开启，访问受时钟和映射约束。SPMI 观察器会写读取命令，不改 PMIC 寄存器。SMMU 范围为 0x1c00–0x1c1f。
-- `sm8750-camera=2`：在只读检查后按序为前后摄上电、读取芯片 ID（后摄 S5KJN1 `0x0000→0x38e1` / 前摄 OV32D40 `0x300a→0x5632`），随后按逆序完全断电复原（可用 `sm8750-camera-sensor=1|2|3` 选单摄或双摄）。
+- `sm8750-camera=2`：在只读检查后按序为前后摄上电、读取芯片 ID（后摄 S5KJN1 `0x0000→0x38e1` / 前摄 OV32D40 `0x300a→0x5632`），随后按逆序下电（可用 `sm8750-camera-sensor=1|2|3` 选单摄或双摄）。
 - `sm8750-camera=3` 对单个传感器进行 RAW10 采集测试，限制帧数和采集时间，可选自动曝光（AE）。测试结束后关闭传感器电源。
 - 级别 `4` 已跳过（原为用户态 ISP 阶段；传入 `4` 时驱动按级别 `5` 运行）。
 - 高于 3 的级别映射到 `sm8750-camera=5`。实时采集默认使用 Spectra TFE 980 硬件 ISP 的像素路径（`piano-camera-pix=1`），输出 1080p NV12，支持后摄 GT9764 自动对焦（AF）和自动白平衡（AWB）。设为 `piano-camera-pix=0` 可关闭该路径。`Sm8750CameraUserClient` 检查权限，ABI v2 环形缓冲区有三个 16 MiB 槽，共 48 MiB。`org.piano.camera.extension` 提供实时取景。
@@ -30,7 +30,7 @@
 
 ## 主机相机测试
 
-单独运行 `make -C drivers/soc/camera test-pipeline` 可检查[固定版本的小米上游模型](piano/ORIGIN.toml)。完整的 `test` 也包含这组测试。构建时先按清单核验[寄存器表](piano/data/camera/README.md)，再为前后传感器和四通道 D-PHY 生成独立头文件。SmartSens 模拟器使用另一套头文件路径。
+单独运行 `make -C drivers/soc/camera test-pipeline` 可检查[固定版本的小米上游模型](piano/ORIGIN.toml)。完整的 `test` 也包含这组测试。构建时先按清单核验[寄存器表](piano/data/camera/README.md)，再为前后传感器和四通道 D-PHY 生成独立头文件。SmartSens 模拟器使用另一套头文件路径。 导入代码注释中的 `docs/drivers/camera.md` 等路径仅适用于上游仓库。
 
 宿主模型模拟芯片 ID、取景、对焦、曝光、取消与释放。前摄实机使用 GPIO4/5 软件 I²C，后摄默认 CCI0 主控 1。QUP2 SE1 仅用于观察。
 

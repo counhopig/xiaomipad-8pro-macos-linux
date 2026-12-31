@@ -425,6 +425,8 @@ UniXNU-xiaomipad8pro, revision db63836ae7da5cd70731462f93905010d8fcd364, GPL-2.0
   capture models, tests and ABI from package/PianoCamera, RPMh and IRQ
   headers from package/include, tooling/camera/sensor-tables.py and the
   data/camera metadata. See ORIGIN.toml and LICENSES/GPL-2.0-or-later.txt.
+  CameraPix, CameraStream and host tests selectively synced from
+  revision 43efa0a62c32f9300c86a242747aaedcd605acfe.
   drivers/soc/camera/Sm8750CameraIdentify.h,
   drivers/soc/camera/tests/sensor-identity.cpp,
   drivers/soc/camera/Sm8750CameraLive.h and

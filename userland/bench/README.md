@@ -13,7 +13,7 @@
 
 上下文切换快速更新墙钟和频率缩放需求，目标 80%，墙钟 90% 饱和。交互与 200 ms 输入保底受固件双向限速约束。无法快速切换时回到模式 0。观察 `cpu<d>-demand-khz`、`-csw-updates`、`-level-changes` 和 `-residency-ms`。
 
-`piano-bench frames 10` 在 macOS 读取 NativeGopDisplay 的 `frames-shown` 增量，需显示驱动导出该累计属性；没有属性时明确失败。它对应真正提交到显示硬件的新内容：DPU 目标在 vsync 锁存成功，或全部复制线程完成向面板缓冲的写入；切回面板缓冲时还须确认目标锁存。重复刷新、未锁存的原目标重显、未完成任务及失败复制不计数；成功重试只计一次。它不是完整面板扫描结束的计数，不能用 vblank 数代替。在 Linux 输出 DRM trace 命令；root 下可直接运行 `piano-bench drmframes 10`，用 `trace_clock=mono` 采集 `drm:drm_vblank_event_delivered` 事件，输出与 macOS `trace capture` 同结构的帧间隔 p50/p95/p99 与长帧占比。
+`piano-bench frames 10` 在 macOS 读取 NativeGopDisplay 的 `frames-shown` 增量，需显示驱动导出该累计属性；没有属性时明确失败。它对应真正提交到显示硬件的新内容：DPU 目标在 vsync 锁存成功，或全部复制线程完成向面板缓冲的写入；切回面板缓冲时还须确认目标锁存。重复刷新、未锁存的原目标重显、未完成任务及失败复制不计数；成功重试只计一次。它不是完整面板扫描结束的计数，不能用 vblank 数代替。在 Linux 输出 DRM trace 命令；root 下可直接运行 `piano-bench drmframes 10`，用 `trace_clock=mono` 采集 `drm:drm_vblank_event_delivered` 事件，输出与 macOS `trace capture` 同结构的帧间隔 p50/p95/p99 与长帧占比。 Linux 可选参数为 `piano-bench drmframes [seconds=10] [crtc=-1] [hz=120]`。
 
 按平台选择命令。
 
@@ -26,7 +26,7 @@
 - `piano-bench telemetry [s=10]` 采集 CPU 各簇频率驻留时间增量和电池电流、电压及温度（°C）。GPU 频率采样仅在 Linux 上提供。
 - `piano-bench modes [WxH]`（macOS）：列出主屏的全部显示模式（含 HiDPI 档位），带 `WxH` 时把当前会话切到该尺寸的 HiDPI 模式；要在控制台用户的会话里运行。
 
-五档 HiDPI 的 2× 画布依次为 150% `4266x2848` · 175% `3658x2442` · 200% `3200x2136` · 225% `2844x1898` · 250% `2560x1708`。200% 从原点覆盖全屏时无需重采样。切换到 250% 用 `piano-bench modes 1280x854`，参数是逻辑尺寸。BOE `35-02-0b` 五档实测欠载、解码错误、SMMU 故障和锁存超时均为零。分别核对缩放就绪 `sm8750-dpu-scale-ready=Yes`、显示结果 `result=shown` 和复制计数 `frames-copied=0`。公开线性滤波与常规 LUT 构建应在相同模式和刷新率下比较。
+参数使用逻辑尺寸，例如 `piano-bench modes 1280x854` 对应 250%。五档模式和 BOE 实测结果见 [Metal](../../docs/METAL.md)。
 
 各系统分别编译同一源码，保持编译选项、负载、线程数、分辨率、刷新率、供电和初始温度一致。
 
@@ -35,5 +35,5 @@
 在构建容器中运行 `python3 tools/build-support/metal_programs.py OUTPUT`。三个程序默认使用系统设备，加 `--driver PATH.bundle` 可仅在当前进程加载指定驱动。 默认桌面和公开用户态归档不含这三项，桌面自带的是 `/opt/piano/libexec/piano-metal-probe`。主机框架测试不能替代平板 GPU 执行。
 
 - `metal-conformance --list` 列出用例。可按名称或分组执行。仅显式选择 `fault` 组时才会故意触发 GPU 故障和挂起。
-- `metal-bench [submits encoding passes layers meshes memory pipelines]` 可选一个或多个测试项，如 `metal-bench layers meshes`。比较 CPU 与 GPU 开销、网格绘制和管线编译时保持频率和热状态一致。
+- `metal-bench [submits encoding passes layers meshes memory pipelines]` 可选一个或多个测试项，如 `metal-bench layers meshes`。比较 CPU 与 GPU 开销、网格绘制和管线编译时保持频率和热状态一致。 [比较模式](metal/Benchmark.mm) 用 `metal-bench --compare BEFORE.bundle AFTER.bundle [SECTION]...` 交替测试两个驱动。
 - `metal-rays [--frames N] [--picture FILE.png]` 计时加速结构构建、更新与光线遍历，可保存渲染图像。

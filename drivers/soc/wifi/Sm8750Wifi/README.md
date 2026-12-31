@@ -3,7 +3,7 @@
 The Qualcomm WCN7860 Wi-Fi (PCI 17cb:110e on PCIe0, `pcie@1c00000`) for native macOS 27 on piano. **Levels 1 to 8**: the survey,
 the power sequence, the PCIe0 link, the firmware over MHI, the WLAN firmware's QMI service over the chip's IPC router channels,
 the copy engine / host transport / passive scan, association (STA), and the full data path (`Sm8750Wifi` + `Sm8750WifiEthernet` +
-`Sm8750AirLink`). **Desktop builds on `piano` enable `sm8750-wifi=8` by default** (`tools/build`), verified on hardware with
+`Sm8750AirLink`). **Desktop builds on `piano` enable `sm8750-wifi=8` by default** (`tools/build`). The driver implements
 root-port MSI (GIC SPI 141), band and DFS selection, AWDL A-MSDU and native
 802.1X Enterprise (`org.piano.driver.Sm8750Wifi.8021x`). Each level includes the ones below it and nothing runs without `sm8750-wifi`.
 
@@ -61,7 +61,7 @@ Adapted from yzddmr6/onepluspad-2pro-macos PR #1164 at `b426ffda6bc8c50d0e957619
 - `sm8750-wifi=5`: the chip's two IPC router channels (20 out, 21 in) over MHI with their rings and 8 KiB buffers in the same
   window (64 MiB by default at this level), the IPC router itself (hello, the firmware's service announcement), and the WLAN
   firmware's QMI service: the radio's capability, the indication registration, the host capability, the firmware's memory regions
-  answered out of the window, the chip's capability, the regulatory database and the China-region board file in 6 KiB segments,
+  answered out of the window, the chip's capability, the regulatory database and the region-selected `bdwlan.elf` in 6 KiB segments,
   the PHY and auxiliary microcodes by address, the trace configuration, and the firmware's ready indication — the level's gate.
   These files come from the verified owner set. `sm8750-wifi-mode=1` also sends the firmware's options, the host's
   copy-engine configuration (with the shadow register list under `sm8750-wifi-shadow=1`) and the mode, which is level 6's doorway;
@@ -74,7 +74,7 @@ Adapted from yzddmr6/onepluspad-2pro-macos PR #1164 at `b426ffda6bc8c50d0e957619
   station virtual device, and a **passive scan**: the networks it finds are logged (the address masked unless
   `sm8750-wifi-bssid=1`) and published as the property `sm8750-wifi-scan`. Then the teardown: the scan stopped, the device
   deleted, the rings disabled. `sm8750-wifi-band=0` scans only the 2.4 GHz band; `sm8750-wifi-wmitimeout` and
-  `sm8750-wifi-scanwait` are the deadlines. `sm8750-wifi=6` implies `sm8750-wifi-mode=1`. No association, no keys, no data path.
+  `sm8750-wifi-scanwait` are the deadlines. `sm8750-wifi=6` defaults to `sm8750-wifi-mode=1`. Explicit `sm8750-wifi-mode=0` stops the pass before level 6. No association, no keys, no data path.
 - `sm8750-wifi=7` joins using `WifiSta.h`. Match profile security and
   BSSID preference, then consider band, RSSI and DFS. With band preference
   enabled, 5 GHz below −82 dBm by default falls behind 2.4 GHz.
@@ -141,6 +141,6 @@ Collection uses the hardware region in `androidboot.hwc`. CN requires `image/pea
 
 On BOE `OS4.0.6.0.XPYCN` the RAM installer brought up WCN7860 hw2.0 at PCIe Gen 3 ×2 and found more than 20 access points. This scan did not test release downloads. The keyless macOS desktop separately reported a 2402 Mbps `en0` link at −25 dBm.
 
-The 0.11.0 AirDrop transfers were upstream results. AWDL code, a Wi-Fi link and Bluetooth H4 registration cannot establish transfer success. End-to-end AirDrop, Bluetooth pairing and audio on `piano` remain unverified. CSOT and Global hardware each need separate qualification.
+These observations establish scan and desktop link results only. End-to-end AirDrop remains pending on piano. See [hardware support](../../../../README.en.md#hardware-support-status).
 
 Build: `tools/build` (`boards/piano/kc-modules.txt` links `Sm8750Wifi`, `Sm8750WifiEthernet`, and `Sm8750AirLink`; userland services live in `userland/wifi-services/`). Host tests are registered in `tests/host-tests.toml` (`wifi-host`, `wifi-datapath` [includes `tests/irq_host.cpp`], `wifi-en0`, `wifi-supplicant-sae`, `wifi-awdl-abi`, `wifi-airlink`, `wifi-pcie-sleep`, `wifi-controls-desktop-gate`, and `wifi-iouc-host`). Sources and licences: `UPSTREAM`, `LICENSE` (BSD-2-Clause-Patent).

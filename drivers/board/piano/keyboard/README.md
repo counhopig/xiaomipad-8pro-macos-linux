@@ -10,6 +10,8 @@ rejection. PianoKeyboardMT publishes the multitouch HID interface for
 gestures. A scan can span multiple reports, allowing the driver to track
 up to five contacts. Hardware gesture tests covered up to three fingers.
 
+After a touch report, [CoverPower.h](CoverPower.h) suppresses mouse fallback for the rest of that physical connection (#195). Only physical detachment clears `touchSeen_`, allowing a replacement cover that sends only 0x02 to use fallback. See the [reconnect](tests/keyboard_cover_churn_stress_host.cpp) and [gesture](tests/cover_hid_gestures_model_host.cpp) host tests.
+
 The public driver loads `MCU_Upgrade.bin` from `EFI/DARWIN/firmware/current/`
 using the original pin or the length and SHA-256 in `COMPLETE`. On the
 keyless OS4 desktop, `PianoKeyboard` reached stage 6 and `PianoKeyboardMT`
@@ -21,7 +23,7 @@ bound to `AppleMultitouchTrackpadHIDEventDriver`.
 detaching releases held inputs once. Blanking and system sleep suspend
 cover activity. A permitted GPIO95 wake can start the controller early.
 If the display stays dark the cover blanks again. Resume alone does not
-force the display on. System wake permission is separate from display wake.
+force the display on. [System wake permission](../../../common/policy/Sm8750Policy/README.md) is separate from display wake.
 
 ## Backlight
 

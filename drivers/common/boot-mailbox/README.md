@@ -61,8 +61,10 @@ These boot-time observations cannot establish the installed generation,
 known-good state or recovery readiness. Preflight blocks verification
 without those inputs and continues to report writes as unsupported.
 
+`boot-switch --ota-status` reports `write_provider=unsupported`. A reused measurement can be reported but cannot satisfy independent PREV verification. See the Wi-Fi OTA design in [English](../../../docs/WIFI-OTA-DESIGN.en.md) or [中文](../../../docs/WIFI-OTA-DESIGN.md).
+
 ## Host Tests
 
-Registered in `tests/host-tests.toml`: `boot-mailbox-inventory`.
+Registered in `tests/host-tests.toml`: `boot-mailbox-inventory`. See also the [boot-switch status tests](../../../tests/boot/test_boot_switch.py).
 
 See [docs/ARCHITECTURE.en.md](../../../docs/ARCHITECTURE.en.md) for the Stage 0 and `UniXNU.efi` boot flow.

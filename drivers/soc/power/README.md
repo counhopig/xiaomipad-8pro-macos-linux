@@ -33,9 +33,9 @@ Public keyless builds support 5 V, eligible fixed 9/12 V PD, QC, 9 V PPS, charge
 
 On the keyless `OS4.0.6.0.XPYCN` desktop, `PianoChargePolicy` supervised
 `PianoChargePump` with `Present=1`, `Enabled=1`, `Faults=0` and
-`HwFaultLatched=0`. The owner observed no `MiPpsKeys` property (zero keys).
-A separate personal build reported `MiPpsKeys=10`. Neither reading measures
-charging power or confirms a 6 A contract.
+`HwFaultLatched=0`. Public builds compile out `MiPpsKeys`. The release controls above establish keylessness. Non-public builds publish the count even when zero.
+A personal build reported `MiPpsKeys=10`. The property neither measures
+charging power nor confirms a 6 A contract.
 
 An owner-managed build can use a regular,
 non-symlink `mipps_keys_local.h` in the external `--inputs` directory.
@@ -49,9 +49,18 @@ collections and images private, even when authentication is disabled.
 pass until I/O, a wait or completion. The 500 ms command 4/5 settle remains.
 Distinguish source budget, negotiated contract, measured input and signed net battery current. The driver may combine Buck and pump readings when qualified. Never add pump ADC a second time. A requested or held limit alone cannot establish actual bypass.
 
-PianoStatus reads current driver settings at launch without replaying saved settings. “Restore saved setting” explicitly requests a valid differing saved value when writable and idle. Only accepted requests confirmed by readback are saved. A preset clears manual bypass and manual bypass clears the limit.
+See the [PianoStatus FAQ](../../../docs/FAQ.en.md) for presets and saved settings.
 
-Overview and Power mirror 80%, 85%, 100% and Bypass. Driver confirmation of a standard preset hides the redundant caption. Unavailable, custom or unselected, pending, error and timeout states retain left-aligned detail.
+### Troubleshooting Xiaomi 67 W charging (v2.4.5)
+
+1. For an initial 5 V / 3 A request (`rdo=0x1304b12c`), [McaPump.h](McaPump.h) permits one bounded MiPPS authentication probe. Check normal eligibility and fresh, validated fixed 5 V and 9 V offers (100–5000 mA) from the same generation.
+2. During voluntary `cc->cv` taper, [ChargePumpSession.c](PianoCharging/PianoPower/ChargePumpSession.c) unloads the parallel buck in stages with guarded 20 mV PPS pullbacks. Thermal protection, faults, disconnects, sleep and mandatory cuts still take effect immediately.
+3. On OS4 check for matching ACKs to the `0/500` mA ICL/FCC writes, `ICL == 0` readback and a fresh current sample at `0x20004`. The driver writes FCC (`0x2005`) and skips its unsupported readback.
+4. Compare live readings and peaks separately from `LastHealthySwitching`, a retained sample from before regulation. Neither the adapter rating nor a 6000 mA budget proves sustained input.
+
+Host tests passed for #253 and #256. Both await a Xiaomi 67 W hardware retest.
+
+### Policy limits
 
 - `McaPolicy.h` rejects raw `0x2007` values of zero or above 5360. Pack
   FV is (raw + 3600) / 2 mV. Reject either cell above FV + 20 mV or

@@ -8,6 +8,7 @@ SM8750 host controller and bounded macOS store for piano. Firmware consumers use
 - Manages UFS host bring-up, command queue, reset, and failure rollback (`HostLifecycle.h`).
 - Uses per-bank SMMU ASID translation (`SmmuTakeover.h`), 150 ms Auto-Hibern8 (`AHIT=0xc96`), and hardware-coherent DMA.
 - `ufs-ro` and `ufs-rw` are build cache groups. Persistent store writes require the Apple APFS partition type, exact `macos` label and verified range. Nonpersistent builds disable writes.
+- Follow GPT validation in [RootLayout.h](RootLayout.h), the store in [NativeUfs.cpp](NativeUfs.cpp) and command submission in [RootCommands.h](RootCommands.h). [EspNextLayout.h](EspNextLayout.h) checks immutable snapshots in host tests only and grants no live ESP write access.
 
 ## Boot Arguments & Defaults
 
