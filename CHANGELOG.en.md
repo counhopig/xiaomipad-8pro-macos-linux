@@ -5,6 +5,31 @@
 
 > `counhopig/xiaomipad-8pro-macos-linux` uses independent versioning starting at **`1.0.0`** for Xiaomi Pad 8 Pro (`piano`); section `0.11.0` and earlier are preserved verbatim from upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro.
 
+## 2.4.5
+
+2027-01-01 · **Stable release** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)
+
+### Gunyah hardware virtualization (standalone tools, excluded from the default bundle)
+
+- In Stage 16, `gh-linux --share-ro <host_dir>` exports a live, read-only host directory over `9P2000.L` (slot 4, bell 14). This was verified on bare metal at `f51fb109`. In images built by running `alpine-vm.sh` with `PIANO_SHARE_RO=1`, `init-switchroot` mounts the share read-only at `/mnt/share` when `/chosen/piano,share-ro` is `1`. See the [Gunyah guide](docs/GUNYAH.en.md). (#246, #250)
+- The arm64 OCI 7.4 guest kernel builds in VirtIO 9P and 9P POSIX ACL support. On the host, `fs_walk.h` walks paths read-only from a pinned root, rejecting traversal, symlinks and device crossings. (#242, #243)
+- `p9_wire.h` encodes and decodes `9P2000.L` frames and identifies mutations. `p9_fid.h` limits live fids and manages their lifetime. The read-only dispatcher in `p9_ops.h` returns `EROFS` for mutations. `Tremove` also retires a live fid and returns `EBADF` for an unknown fid. (#244, #245, #247)
+- `p9_dev.h` connects 9P to a split MMIO queue. `diagnostic.h` provides shared non-blocking `stderr` diagnostics. (#249)
+
+### Power and charging (Issue #248, Xiaomi 67 W MiPPS)
+
+- An initial 5 V / 3 A request (`rdo=0x1304b12c`) permits one bounded MiPPS authentication probe when fresh, validated fixed 5 V and 9 V PDOs (100–5000 mA) are present in the same generation. (#253)
+- Before fast PPS tapers from constant current to constant voltage (`cc->cv`), the controller unloads the parallel buck in stages and lowers PPS voltage in guarded 20 mV steps. On OS4 it requires matching ACKs for the `0/500` ICL/FCC writes, reads back `ICL == 0` and verifies a fresh `0x20004` current sample, skipping unsupported FCC (`0x2005`) readback. Thermal protection, faults, disconnects, sleep and mandatory reductions still take effect immediately. SC8541 register settings are unchanged. (#256)
+
+Both charging changes passed host tests and await a hardware retest with a Xiaomi 67 W charger.
+
+### Read-only Wi-Fi / SSH ESP OTA checks
+
+- `tools/piano-wifi-update` and `plan.py` take and compare read-only live snapshots over SSH with a pinned host key before and after local checks. The result remains `can_stage: false`. (#241)
+- `test_boot_trial.c` and `loader.py` simulate full media restoration and restart after a lost selector reply. (#251)
+- The bilingual [design specification](docs/WIFI-OTA-DESIGN.en.md) defines trust boundaries across layers. `write_provider` remains `unsupported` and `DarwinLoader.c` keeps `trial = NULL`, leaving NEXT trial boot disabled. (#252)
+- On the host only, `EspNextLayout.h` aligns canonical UUID representation, verifies disk and ESP identities and checks both reserved A/B record sectors. Tests trace read ranges to verify bounds. (#255)
+
 ## 2.4.4
 
 2026-12-31 · **Stable release** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)

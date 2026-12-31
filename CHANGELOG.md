@@ -5,6 +5,31 @@
 
 > 本仓采用独立版本号（自 **`1.0.0`** 起），记录 `counhopig/xiaomipad-8pro-macos-linux` 在小米平板 8 Pro（`piano`）上的演进；下方 `0.11.0` 及更早版本为上游 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 的历史记录（原样保留）。小米平板 8 Pro 的实际支持情况以[本仓硬件状态](README.md#硬件支持状态)为准。
 
+## 2.4.5
+
+2027-01-01 · **正式版** · 小米平板 8 Pro（`piano`）· macOS 27.3（`26C62`）
+
+### Gunyah 硬件虚拟化（独立工具，默认不打包）
+
+- Stage 16 的 `gh-linux --share-ro <host_dir>` 通过 `9P2000.L` 实时只读共享宿主机目录（槽位 4，门铃 14），已在 `f51fb109` 实机验证。用 `PIANO_SHARE_RO=1` 运行 `alpine-vm.sh` 构建镜像后，`init-switchroot` 在 `/chosen/piano,share-ro` 为 `1` 时将共享目录只读挂载到 `/mnt/share`。见 [Gunyah 指南](docs/GUNYAH.md)。（#246、#250）
+- arm64 OCI 7.4 客户机内核内置 VirtIO 9P 和 9P POSIX ACL 支持。宿主机的 `fs_walk.h` 从固定的根目录逐级只读查找，拒绝路径越界、符号链接和跨设备访问。（#242、#243）
+- `p9_wire.h` 编解码 `9P2000.L` 帧并识别写操作，`p9_fid.h` 限制 fid 数量并管理其生命周期。`p9_ops.h` 只读分派请求，写操作返回 `EROFS`，`Tremove` 同时释放有效 fid，遇到未知 fid 则返回 `EBADF`。（#244、#245、#247）
+- `p9_dev.h` 将 9P 接入 MMIO 分离式队列，`diagnostic.h` 提供共用的非阻塞 `stderr` 诊断输出。（#249）
+
+### 电源与充电（问题 #248，小米 67 W MiPPS）
+
+- 初始请求为 5 V / 3 A（`rdo=0x1304b12c`）时，若同一代的最新能力中有经校验的 5 V 和 9 V 固定 PDO（100–5000 mA），允许一次受限的 MiPPS 认证探测。（#253）
+- 快速 PPS 从恒流转入恒压（`cc->cv`）降流前，分阶段卸载并联降压支路，在满足保护条件时每步下调 PPS 电压 20 mV。OS4 上要求 ICL/FCC 的 `0/500` 写入均获确认，写后回读 `ICL == 0` 并核验新的 `0x20004` 电流样本，跳过不支持的 FCC（`0x2005`）回读。热保护、故障、断连、睡眠和强制降流仍立即处理，未改动 SC8541 寄存器设置。（#256）
+
+两项充电改动均通过宿主机测试，待用小米 67 W 充电器实机复测。
+
+### Wi-Fi / SSH ESP OTA 只读检查
+
+- `tools/piano-wifi-update` 和 `plan.py` 通过固定主机密钥的 SSH 在本地检查前后采集并比对只读实时快照，仍返回 `can_stage: false`。（#241）
+- `test_boot_trial.c` 和 `loader.py` 模拟恢复整份介质镜像以及选择器应答丢失后的重启。（#251）
+- 中英文[设计规范](docs/WIFI-OTA-DESIGN.md)明确各层信任边界。`write_provider` 仍为 `unsupported`，`DarwinLoader.c` 保持 `trial = NULL`，NEXT 试启动仍禁用。（#252）
+- 仅在宿主机端，`EspNextLayout.h` 统一 UUID 的规范表示，核对磁盘和 ESP 身份并检查 A/B 两个预留记录扇区。测试跟踪读取范围以核验边界。（#255）
+
 ## 2.4.4
 
 2026-12-31 · **正式版** · 小米平板 8 Pro（`piano`）· macOS 27.3（`26C62`）
