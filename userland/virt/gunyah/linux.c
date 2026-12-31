@@ -349,7 +349,8 @@ static int boot(int image, int archive)
         return 1;
     }
     int ok = 0;
-    if (!check("Create", gh_create(client, ram_bytes, address))) {
+    rc = gh_create(client, ram_bytes, address);
+    if (!check("Create", rc)) {
         uint64_t cpus = 0;
         int flags = fcntl(STDOUT_FILENO, F_GETFL);
         if (flags < 0) report("stdout F_GETFL", errno);
@@ -382,6 +383,12 @@ static int boot(int image, int archive)
         }
         if (wakeup[0] >= 0) close(wakeup[0]);
         if (SYS(munmap((void *)address, ram_bytes))) ok = 0;
+    } else if ((unsigned)rc == 0xe00002bd) { // kIOReturnNoMemory
+        char line[160];
+        int n = snprintf(line, sizeof line, "gh-linux: Could not back %u MiB of guest RAM. "
+                         "Retry after host memory pressure falls or reduce --mem-mb.\n",
+                         (unsigned)(ram_bytes >> 20));
+        if (n > 0 && (size_t)n < sizeof line) diagnostic(line, (size_t)n);
     }
     if (check("Close", gh_close(client))) ok = 0;
     return !ok;

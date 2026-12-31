@@ -2720,6 +2720,8 @@ for size in 512 514 1024 2048; do
         test "$(fdtget -tx rm.dtb "$shm" base)" = "0 80000000"
     done
 done
+for size in 514 2048; do timeout 3 ./named Image initrd mem-nomem "$size"; done
+timeout 3 ./named Image initrd mem-noresources 2048
 for mode in map unmap create address length; do timeout 3 ./named Image initrd "mem-$mode" 2048; done
 truncate -s 268435456 initrd
 timeout 3 ./named Image initrd mem-create 2048

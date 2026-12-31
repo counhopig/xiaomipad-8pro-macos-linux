@@ -324,6 +324,8 @@ int IOConnectCallScalarMethod(uint32_t connection, uint32_t selector, const uint
     assert(selector == kSm8750GunyahNamedCreate && count == 2 && in[0] == ram && !(in[1] % unit));
     if (IS("mem-create")) assert(in[1] == 0x100200000ULL);
     ++creates;
+    if (IS("mem-nomem")) return (int)0xe00002bd;
+    if (IS("mem-noresources")) return (int)0xe00002be;
     if (IS("collision") || IS("mem-create")) return (int)0xe00002bc;
     mapping = mmap((void *)in[1], ram, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED_NOREPLACE, -1, 0);
     assert(mapping == (void *)in[1]);
@@ -1383,6 +1385,14 @@ static int checked_launch(int argc, char **argv, int blocked)
         if (IS("mem-address")) assert(strstr(line, "RAM address"));
         if (IS("mem-map") || IS("mem-unmap")) assert(strstr(line, "map RAM"));
         if (IS("mem-create")) assert(strstr(line, "Create (0xe00002bc)"));
+        if (IS("mem-nomem")) {
+            char expected[256];
+            snprintf(expected, sizeof expected, "gh-linux: Create (0xe00002bd)\n"
+                     "gh-linux: Could not back %zu MiB of guest RAM. "
+                     "Retry after host memory pressure falls or reduce --mem-mb.\n", ram >> 20);
+            assert(!strcmp(line, expected));
+        }
+        if (IS("mem-noresources")) assert(!strcmp(line, "gh-linux: Create (0xe00002be)\n"));
         if (IS("mem-cap")) assert(strstr(line, "initramfs size"));
         if (IS("cpu-bad")) assert(strstr(line, "specify --cpus 1, 2 or 4 once"));
         if (IS("cpus")) assert(strstr(line, "Start CPUs (0x2)"));
@@ -1514,7 +1524,7 @@ int main(int argc, char **argv)
         char *trailing[] = {argv[0], argv[1], argv[2], "--disk", "disk.img", "--mem-mb", argv[4],
                             "--net-fd", number, NULL};
         int ok = IS("mem-leading") || IS("mem-trailing");
-        int create = ok || IS("mem-create");
+        int create = ok || IS("mem-create") || IS("mem-nomem") || IS("mem-noresources");
         assert(checked_launch(9, IS("mem-trailing") ? trailing : leading, 0) == !ok);
         assert(!probe && probes == (create || IS("mem-address") || IS("mem-unmap")) && creates == create);
         assert(opens == create && releases == create && closes == create);
