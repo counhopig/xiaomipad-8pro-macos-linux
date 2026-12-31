@@ -6,7 +6,7 @@
 #include <string.h>
 #include <unistd.h>
 
-static int allowed(const uint8_t *a)
+int nat_allowed(const uint8_t *a)
 {
     // Exclude private, shared, link-local, special-use and documentation nets.
     if (!a[0] || a[0] == 10 || a[0] == 127 || a[0] >= 224 ||
@@ -31,7 +31,7 @@ static int allowed(const uint8_t *a)
     return ok;
 }
 
-static int open_peer(const uint8_t *key)
+struct sockaddr_in nat_peer(const uint8_t *key)
 {
     struct sockaddr_in peer = {.sin_family = AF_INET};
     memcpy(&peer.sin_addr, key, 4);
@@ -40,7 +40,7 @@ static int open_peer(const uint8_t *key)
     extern void test_peer(struct sockaddr_in *);
     test_peer(&peer);
 #endif
-    return udp_connect(peer);
+    return peer;
 }
 
 int udp_connect(struct sockaddr_in peer)
@@ -86,7 +86,7 @@ void udp_out(struct mapping *map, uint8_t *frame, size_t len, uint64_t now, int 
         dns_out(map + UDP_PEERS, guest, frame + NAT_ETH + 16, n - 8, now);
         return;
     }
-    if (!allowed(key)) return;
+    if (!nat_allowed(key)) return;
 
     struct mapping *m = NULL;
     for (int i = 0; i < UDP_PEERS; i++) {
@@ -98,7 +98,7 @@ void udp_out(struct mapping *map, uint8_t *frame, size_t len, uint64_t now, int 
     }
     if (!m) return;
     if (m->fd < 0) {
-        m->fd = open_peer(key);
+        m->fd = udp_connect(nat_peer(key));
         if (m->fd < 0) return;
         memcpy(m->tuple, key, 8);
     }

@@ -9,19 +9,19 @@ const uint8_t router_ip[] = {10, 0, 2, 2};
 static const uint8_t zero[4];
 const uint8_t broadcast[] = {255, 255, 255, 255, 255, 255};
 
-static uint16_t get16(const uint8_t *p)
+uint16_t get16(const uint8_t *p)
 {
     return (p[0] << 8) | p[1];
 }
 
-static void put16(uint8_t *p, uint16_t value)
+void put16(uint8_t *p, uint16_t value)
 {
     p[0] = value >> 8;
     p[1] = value;
 }
 
-// RFC 1071. At most one MTU plus the UDP pseudo-header fits in 32 bits.
-static uint16_t checksum(const uint8_t *p, size_t n, uint32_t sum)
+// RFC 1071. At most one MTU plus a transport pseudo-header fits in 32 bits.
+uint16_t checksum(const uint8_t *p, size_t n, uint32_t sum)
 {
     while (n >= 2) {
         sum += get16(p);

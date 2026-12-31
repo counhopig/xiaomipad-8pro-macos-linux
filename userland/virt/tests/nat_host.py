@@ -255,6 +255,7 @@ print(f"gh-nat passed {len(cases)} wire cases")
 
 LOOP = r"""
 #undef poll
+#undef connect
 #define _POSIX_C_SOURCE 200809L
 #include "nat.h"
 #include <arpa/inet.h>
@@ -266,7 +267,7 @@ LOOP = r"""
 #include <time.h>
 #include <unistd.h>
 
-static int control, ports[2];
+static int control, ports[4];
 static unsigned char tick;
 
 int test_poll(struct pollfd *fds, nfds_t n, int timeout)
@@ -281,8 +282,31 @@ int test_poll(struct pollfd *fds, nfds_t n, int timeout)
         if (fds[i].fd < 0) continue;
         int flags = fcntl(fds[i].fd, F_GETFL);
         assert(flags >= 0 && (flags & O_NONBLOCK));
+        if (fds[i].events == POLLOUT && tick >= 150 && tick <= 160)
+            fds[i].fd = -1;
     }
-    return poll(fds, n, timeout);
+    int ready = poll(fds, n, timeout);
+    for (nfds_t i = 1; i < n; i++) {
+        if (fds[i].events != POLLOUT || !fds[i].revents) continue;
+        // Require SO_ERROR even if poll reports only writability on refusal.
+        fds[i].revents = POLLOUT;
+    }
+    return ready;
+}
+
+uint32_t test_isn(uint16_t mss)
+{
+    return mss == 536 ? UINT32_MAX : mss;
+}
+
+int test_connect(int fd, const struct sockaddr *addr, socklen_t len)
+{
+    assert(fcntl(fd, F_GETFL) & O_NONBLOCK);
+    if (tick == 147) {
+        errno = ECONNREFUSED;
+        return -1;
+    }
+    return connect(fd, addr, len);
 }
 
 int test_clock(clockid_t id, struct timespec *t)
@@ -297,7 +321,7 @@ void test_peer(struct sockaddr_in *peer)
     unsigned ip = ntohl(peer->sin_addr.s_addr);
     int port = ntohs(peer->sin_port);
     // Any disallowed address reaching connect fails before external I/O.
-    if ((ip != 0x5db8d822 && ip != 0x5db8d823) || port < 7007 || port > 7008)
+    if ((ip != 0x5db8d822 && ip != 0x5db8d823) || port < 7007 || port > 7010)
         abort();
     peer->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     peer->sin_port = htons(ports[port - 7007]);
@@ -329,10 +353,9 @@ static int stop(void)
 
 int main(int argc, char **argv)
 {
-    if (argc != 5) return 1;
+    if (argc != 7) return 1;
     control = atoi(argv[2]);
-    ports[0] = atoi(argv[3]);
-    ports[1] = atoi(argv[4]);
+    for (int i = 0; i < 4; i++) ports[i] = atoi(argv[i + 3]);
     int before = count();
     return nat_loop(atoi(argv[1]), stop) || count() != before;
 }
@@ -350,13 +373,130 @@ def packet(data, sport=4000, dst=PUBLIC, port=7007, src=GIP, **kwargs):
                 src, dst, proto=17, **kwargs)
 
 
-def relay(exe, guest, child, ctrl, command, a, b):
-    for s in guest, ctrl, a, b:
+def segment(flags, seq=0xffffffff, ack=0, sport=4100, dst=PUBLIC, port=7009,
+            opts=b"", data=b"", offset=None, reply=False, **kwargs):
+    src, window = GIP, 4096
+    if reply:
+        src, dst, sport, port = dst, src, port, sport
+        window = 16384 if flags & 2 else 0
+        kwargs.update(eth=GUEST + ROUTER, ident=0, ttl=64)
+    if offset is None:
+        offset = 5 + len(opts) // 4
+    body = pack("!HHIIBBHHH", sport, port, seq, ack, offset << 4, flags,
+                window, 0, 0) + opts + data
+    check = checksum(src + dst + pack("!HH", 6, len(body)) + body)
+    return ipv4(replace(body, 16, check), src, dst, proto=6, **kwargs)
+
+
+def tcp(stack, guest, server, tick, barrier, base):
+    def expect(flags, seq=0, ack=0, **kwargs):
+        assert guest.recv(2048) == segment(flags, seq, ack, reply=True, **kwargs)
+
+    def start(sport=4100, opts=b"", isn=0xffffffff):
+        guest.send(segment(2, sport=sport, opts=opts))
+        expect(18, isn, sport=sport, opts=bytes.fromhex("020405b4"))
+        peer = stack.enter_context(server.accept()[0])
+        peer.settimeout(3)
+        return peer
+
+    syn = segment(2)
+    for bad in (syn[:-1], syn[:49], replace(syn, 50, bytes(2)), replace(syn, 24, bytes(2)),
+                segment(2, offset=4), segment(2, offset=6), segment(2, offset=15),
+                segment(2, ttl=0), segment(2, eth=BCAST + GUEST), segment(2, sport=0),
+                segment(2, port=0), segment(2, length=39), segment(6), segment(4)):
+        guest.send(bad)
+    for opts in ("02040000", "02030000", "03010000", "01010102", "01020400"):
+        guest.send(segment(2, opts=bytes.fromhex(opts)))
+    barrier()
+    assert not select([server], [], [], 0)[0]
+    assert tick(126) == base
+    guest.send(segment(16, ack=73))
+    expect(4, 73)
+    guest.send(segment(1, data=b"abc"))
+    expect(20, ack=3)
+    guest.send(segment(18, ack=99))
+    expect(4, 99)
+    guest.send(segment(2, port=7010, seq=100))
+    expect(20, ack=101, port=7010)
+    assert tick(126) == base
+
+    peer = start()
+    guest.send(syn)
+    guest.send(segment(16, seq=0))
+    guest.send(segment(4, seq=1))
+    barrier()
+    tick(136)
+    barrier()
+    assert tick(136) == base + 1
+    assert not select([server, peer], [], [], 0)[0]
+    guest.send(segment(4, seq=0))
+    assert peer.recv(1) == b""
+    assert tick(136) == base
+
+    # The test ISN reflects the parsed MSS. Bad ACKs must leave the timer armed.
+    small = start(opts=bytes.fromhex("0101020404b00000"), isn=1200)
+    large = start(4101, bytes.fromhex("0204ffff"), 1460)
+    guest.send(segment(16, seq=0, ack=1202))
+    guest.send(segment(16, seq=0, ack=1200))
+    guest.send(segment(16, seq=1, ack=1461, sport=4101))
+    barrier()
+    tick(145)
+    barrier()
+    assert tick(145) == base + 2
+    tick(146)
+    assert {guest.recv(2048) for _ in range(2)} == {
+        segment(20, 1201, reply=True), segment(20, 1461, sport=4101, reply=True)}
+    assert small.recv(1) == large.recv(1) == b""
+    assert tick(147) == base
+    guest.send(syn)  # Force synchronous connect failure.
+    expect(20)
+    assert tick(150) == base
+
+    # Hide POLLOUT until the connection attempt expires.
+    guest.send(syn)
+    pending = stack.enter_context(server.accept()[0])
+    pending.settimeout(3)
+    barrier()
+    tick(159)
+    barrier()
+    assert tick(159) == base + 1
+    tick(160)
+    expect(20)
+    assert pending.recv(1) == b""
+    assert tick(161) == base
+
+    peer = start(opts=bytes.fromhex("020404b0"), isn=1200)
+    alt = socket.inet_aton("93.184.216.35")
+    guest.send(segment(2, dst=alt))
+    expect(18, 0xffffffff, dst=alt, opts=bytes.fromhex("020405b4"))
+    second = stack.enter_context(server.accept()[0])
+    second.settimeout(3)
+    guest.send(segment(16, seq=0, ack=1201))
+    guest.send(segment(18, seq=0, dst=alt))
+    barrier()
+    tick(171)
+    expect(20, dst=alt)
+    assert second.recv(1) == b""
+    guest.send(segment(4, seq=0))
+    assert peer.recv(1) == b""
+    assert tick(171) == base
+
+    for i in range(64):
+        start(4200 + i)
+    guest.send(syn)
+    barrier()
+    assert not select([server], [], [], 0)[0]
+    assert tick(171) == base + 64
+
+
+def relay(stack, exe, guest, child, ctrl, command, a, b, server, refused):
+    for s in guest, ctrl, a, b, server:
         s.settimeout(3)
-    for s in a, b:
+    for s in a, b, server, refused:
         s.bind(("127.0.0.1", 0))
+    server.listen()
     fds = child.fileno(), command.fileno()
-    proc = Popen([exe, *map(str, fds), str(a.getsockname()[1]), str(b.getsockname()[1])],
+    proc = Popen([exe, *map(str, fds), *(str(s.getsockname()[1]) for s in (a, b, server, refused))],
                  pass_fds=fds)
 
     def tick(t):
@@ -385,6 +525,7 @@ def relay(exe, guest, child, ctrl, command, a, b):
                    "239.255.1.1", "240.1.2.3", "255.255.255.255", "192.0.2.1",
                    "198.18.1.1", "198.51.100.10", "203.0.113.1"):
             guest.send(packet(b"deny", dst=socket.inet_aton(ip)))
+            guest.send(segment(2, dst=socket.inet_aton(ip)))
         good = packet(b"abc")
         unchecked = replace(good, 40, bytes(2))
         for bad in (replace(unchecked, 38, pack("!H", 10)), good[:-1], good[:-1] + b"x", packet(bytes(1473)), packet(b"", src=ZERO),
@@ -402,8 +543,8 @@ def relay(exe, guest, child, ctrl, command, a, b):
         assert len(set(peers)) == 4
         b.sendto(b"forged", peers[0])
         a.sendto(bytes(1473), peers[0])
-        for (server, data, *_), addr in reversed(list(zip(flows, peers))):
-            server.sendto(data, addr)
+        for (endpoint, data, *_), addr in reversed(list(zip(flows, peers))):
+            endpoint.sendto(data, addr)
         assert {guest.recv(2048) for _ in flows} == {reverse(*f[1:]) for f in flows}
         # Encode zero as all ones, then fold the carry from 0x1ffff twice.
         for data, check in ((bytes.fromhex("92f1"), 0xffff), (bytes.fromhex("92f2"), 0xfffe)):
@@ -516,6 +657,7 @@ def relay(exe, guest, child, ctrl, command, a, b):
         barrier()
         assert tick(125) == base + 64
         tick(126)
+        tcp(stack, guest, server, tick, barrier, base + 64)
         ask(query)  # Stop with a pending request. Helper checks all fds on exit.
         ctrl.send(b"\xff")
         assert proc.wait(timeout=3) == 0
@@ -528,12 +670,14 @@ def relay(exe, guest, child, ctrl, command, a, b):
 with TemporaryDirectory() as tmp, ExitStack() as stack:
     exe = Path(tmp) / "loop"
     run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-         "-fno-sanitize-recover=all", "-DNAT_TEST", "-Dpoll=test_poll", "-Dclock_gettime=test_clock", "-I", src,
-         *(src / name for name in ("frame.c", "dhcp.c", "nat.c", "udp.c", "dns.c")),
+         "-fno-sanitize-recover=all", "-DNAT_TEST", "-Dpoll=test_poll", "-Dconnect=test_connect", "-Dclock_gettime=test_clock", "-I", src,
+         *(src / name for name in ("frame.c", "dhcp.c", "nat.c", "udp.c", "dns.c", "tcp.c")),
          "-x", "c", "-", "-o", exe], input=LOOP.encode(), check=True)
     sockets = [*socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM),
                *socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM),
-               *(socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2))]
-    relay(exe, *(stack.enter_context(s) for s in sockets))
+               *(socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2)),
+               socket.socket(), socket.socket()]
+    relay(stack, exe, *(stack.enter_context(s) for s in sockets))
 print("gh-nat passed connected UDP relay, filtering, expiry, capacity and teardown")
 print("gh-nat passed DNS local records, relay, filtering, truncation and expiry")
+print("gh-nat passed TCP handshake, refusal, reset, filtering, expiry and capacity")

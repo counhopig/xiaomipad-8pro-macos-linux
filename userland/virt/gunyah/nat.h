@@ -33,6 +33,23 @@ int udp_connect(struct sockaddr_in peer);
 void udp_reply(struct mapping *m, int guest, const uint8_t *data, size_t size);
 void dns_out(struct mapping *slots, int guest, uint8_t *key, size_t n, uint64_t now);
 void dns_in(struct mapping *m, int guest, int failed);
+int nat_allowed(const uint8_t *addr);
+struct sockaddr_in nat_peer(const uint8_t *key);
+uint16_t get16(const uint8_t *p);
+void put16(uint8_t *p, uint16_t value);
+uint16_t checksum(const uint8_t *p, size_t n, uint32_t sum);
+
+enum { TCP_SLOTS = 64 };
+struct flow {
+    int fd;
+    enum { CONNECTING, SYN_RCVD, ESTABLISHED } state;
+    uint8_t tuple[8];
+    uint64_t start;
+    uint32_t snd_una, snd_nxt, rcv_nxt;
+    uint16_t mss, window;
+};
+void tcp_out(struct flow *flows, const uint8_t *frame, size_t len, uint64_t now, int guest);
+void tcp_event(struct flow *f, int events, uint64_t now, int guest);
 // Caller owns the connected Unix datagram endpoint.
 int nat_loop(int guest, int (*stop)(void));
 

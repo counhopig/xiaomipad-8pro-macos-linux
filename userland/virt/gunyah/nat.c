@@ -9,7 +9,7 @@
 #include <time.h>
 #include <unistd.h>
 
-static void input(int guest, struct mapping *map, uint64_t now)
+static void input(int guest, struct mapping *map, struct flow *flows, uint64_t now)
 {
     uint8_t frame[NAT_MAX + 1];
     ssize_t n = recv(guest, frame, sizeof frame, MSG_DONTWAIT);
@@ -17,6 +17,8 @@ static void input(int guest, struct mapping *map, uint64_t now)
     size_t len = n;
     if (nat_frame(frame, &len, NAT_MAX) == NAT_REPLY)
         send(guest, frame, len, MSG_DONTWAIT);
+    else if (len >= NAT_ETH + 20 && frame[NAT_ETH + 9] == 6)
+        tcp_out(flows, frame, len, now, guest);
     else
         udp_out(map, frame, len, now, guest);
 }
@@ -24,7 +26,9 @@ static void input(int guest, struct mapping *map, uint64_t now)
 int nat_loop(int guest, int (*stop)(void))
 {
     struct mapping map[UDP_SLOTS];
-    struct pollfd p[1 + UDP_SLOTS] = {{.fd = guest, .events = POLLIN}};
+    struct flow flows[TCP_SLOTS] = {0};
+    for (int i = 0; i < TCP_SLOTS; i++) flows[i].fd = -1;
+    struct pollfd p[1 + UDP_SLOTS + TCP_SLOTS] = {{.fd = guest, .events = POLLIN}};
     for (int i = 0; i < UDP_SLOTS; i++) map[i].fd = -1;
     int status = -1;
     for (;;) {
@@ -34,8 +38,12 @@ int nat_loop(int guest, int (*stop)(void))
         }
         for (int i = 0; i < UDP_SLOTS; i++)
             p[i + 1] = (struct pollfd){.fd = map[i].fd, .events = POLLIN};
+        for (int i = 0; i < TCP_SLOTS; i++) {
+            int fd = flows[i].state == CONNECTING ? flows[i].fd : -1;
+            p[1 + UDP_SLOTS + i] = (struct pollfd){.fd = fd, .events = POLLOUT};
+        }
         // Recheck child lifetime within 100 ms even on a silent link.
-        if (poll(p, 1 + UDP_SLOTS, 100) < 0) {
+        if (poll(p, 1 + UDP_SLOTS + TCP_SLOTS, 100) < 0) {
             if (errno == EINTR) continue;
             break;
         }
@@ -57,9 +65,13 @@ int nat_loop(int guest, int (*stop)(void))
             } else if (p[i + 1].revents & POLLIN)
                 udp_in(m, guest, now);
         }
-        if (p[0].revents & POLLIN) input(guest, map, now);
+        for (int i = 0; i < TCP_SLOTS; i++)
+            tcp_event(&flows[i], p[1 + UDP_SLOTS + i].revents, now, guest);
+        if (p[0].revents & POLLIN) input(guest, map, flows, now);
     }
     for (int i = 0; i < UDP_SLOTS; i++)
         if (map[i].fd >= 0) close(map[i].fd);
+    for (int i = 0; i < TCP_SLOTS; i++)
+        if (flows[i].fd >= 0) close(flows[i].fd);
     return status;
 }
