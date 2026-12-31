@@ -142,6 +142,131 @@ else:
         self.invoke(True, 'status verify-stdin')
 
 
+class Receipt(unittest.TestCase):
+    api = runpy.run_path(str(DEVICE.with_name('receipt.py')))
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.path = Path(tmp.name)
+        for name in ('installer', 'other'):
+            subprocess.run(['openssl', 'genpkey', '-algorithm', 'EC', '-pkeyopt',
+                            'ec_paramgen_curve:P-256', '-out', name], cwd=cls.path, check=True)
+            subprocess.run(['openssl', 'pkey', '-in', name, '-pubout', '-out', name + '.pem'],
+                           cwd=cls.path, check=True)
+
+    def setUp(self):
+        self.fields = dict(schema_version=1, esp_partition_uuid=bytes(range(16)).hex(),
+                           active_sha256=MANIFEST['sha256'], active_bytes=len(DATA),
+                           root_code_sha256='b' * 64, prev_sha256='c' * 64, prev_bytes=20,
+                           generation=6, known_good=True)
+        self.evidence = dict(boot_source='primary', loaded_bytes=len(DATA),
+                             loaded_sha256=MANIFEST['sha256'], esp_root_code_sha256='b' * 64,
+                             esp_partition_uuid=bytes(range(16)).hex(),
+                             prev_probe='compatible', next_event=None)
+        self.status = dict(guard_healthy=True, attempts=0, macos_attempts=0, bundle_attempts=0,
+                           prev_latched=False, trial=False, trial_acked=False, selector=0,
+                           fastboot=False, write_provider='unsupported', boot_evidence=self.evidence)
+        self.sig = self.path / 'receipt.sig'
+        self.sign()
+
+    def sign(self, **changes):
+        self.raw = json.dumps({**self.fields, **changes}, sort_keys=True).encode()
+        subprocess.run(['openssl', 'dgst', '-sha256', '-sign', 'installer', '-out', self.sig],
+                       cwd=self.path, input=self.raw, check=True)
+
+    def verify(self, floor=6, key='installer.pem'):
+        return self.api['verify_receipt'](self.raw, self.sig, self.status,
+                                          pinned_key=self.path / key, min_generation=floor)
+
+    def test_live_formats(self):
+        raw = (bytes([1, 1, 3, 0, 7, 0, 0, 0]) + len(DATA).to_bytes(8, 'little')
+               + bytes(range(16)) + hashlib.sha256(DATA).digest() + bytes.fromhex('bb' * 32))
+        flat = dict(self.status, active_bundle=None, **self.evidence)
+        del flat['boot_evidence']
+        for status in (self.status, dict(self.status, boot_evidence=raw), flat):
+            self.status = status
+            before = self.verify()
+            self.assertEqual(self.verify(floor=1), before)
+            self.api['check_after_stream'](before, status)
+            self.assertEqual(status['write_provider'], 'unsupported')
+        self.sign(prev_sha256=MANIFEST['sha256'], prev_bytes=len(DATA))
+        self.verify()
+
+    def test_authentication(self):
+        with self.assertRaisesRegex(ValueError, 'signature'):
+            self.verify(key='other.pem')
+        original = self.raw
+        self.raw = original.replace(b'"generation": 6', b'"generation": 7')
+        with self.assertRaisesRegex(ValueError, 'signature'):
+            self.verify()
+        self.raw = original
+        for signature in (b'bad', b''):
+            self.sig.write_bytes(signature)
+            with self.subTest(signature=signature), self.assertRaisesRegex(ValueError, 'signature'):
+                self.verify()
+
+    def test_schema(self):
+        for raw in (b'[]', b'null', b'{}', b'\xff', b' ' * 4097,
+                    b'{"generation": 6,' + self.raw[1:]):
+            with self.assertRaises(ValueError):
+                self.api['parse_receipt'](raw, 1)
+        for key in self.fields:
+            fields = self.fields.copy()
+            del fields[key]
+            with self.assertRaises(ValueError):
+                self.api['parse_receipt'](json.dumps(fields).encode(), 1)
+        for key, values in dict(schema_version=[True, 2, 1.0], generation=[True, 0, -1, 6.0, '6', 2**64],
+                                known_good=[False, 1, None], unexpected=[1],
+                                active_bytes=[True, 0, 1.0, (240 << 20) + 1],
+                                prev_bytes=[True, 0, -1, (240 << 20) + 1],
+                                esp_partition_uuid=['0' * 32, 'A' * 32, 'a' * 31],
+                                prev_sha256=['x' * 64, 'a' * 63, None, MANIFEST['sha256']],
+                                active_sha256=['A' * 64], root_code_sha256=[0]).items():
+            for value in values:
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    self.api['parse_receipt'](json.dumps(dict(self.fields, **{key: value})).encode(), 1)
+        for floor in (7, 0, -1, True, None, 1.0):
+            with self.assertRaises(ValueError):
+                self.verify(floor)
+
+    def test_live_mismatch(self):
+        for key, value in dict(esp_partition_uuid='1' * 32, active_bytes=len(DATA) + 1,
+                               active_sha256='d' * 64, root_code_sha256='e' * 64).items():
+            self.sign(**{key: value})
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                self.verify()
+
+    def test_unsafe_snapshot(self):
+        before = self.verify()
+        for state, changes in (
+                (self.status, dict(guard_healthy=False, attempts=False, macos_attempts=1,
+                                   bundle_attempts=1, selector=2, fastboot=True, trial=True,
+                                   trial_acked=True, prev_latched=True, next=True, next_pending=True,
+                                   write_provider='enabled', boot_evidence=b'bad')),
+                (self.status, dict(attempts=1)),
+                (self.evidence, dict(boot_source='prev', prev_probe='present', next_event='pending',
+                                     loaded_bytes=float(len(DATA)), loaded_sha256='e' * 64))):
+            for key, value in changes.items():
+                with self.subTest(key=key), patch.dict(state, {key: value}):
+                    with self.assertRaises(ValueError):
+                        self.verify()
+                    with self.assertRaises(ValueError):
+                        self.api['check_after_stream'](before, self.status)
+        for state in (self.status, self.evidence):
+            for key in list(state):
+                with patch.dict(state), self.assertRaises(ValueError):
+                    del state[key]
+                    self.verify()
+
+    def test_loaded_bytes_drift(self):
+        before = self.verify()
+        self.evidence['loaded_bytes'] += 1
+        with self.assertRaisesRegex(ValueError, 'ota-status changed'):
+            self.api['check_after_stream'](before, self.status)
+
+
 class Device(unittest.TestCase):
     def test_unknown(self):
         for key in STATUS:
