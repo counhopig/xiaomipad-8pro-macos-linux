@@ -5,6 +5,25 @@
 
 > `counhopig/xiaomipad-8pro-macos-linux` uses independent versioning starting at **`1.0.0`** for Xiaomi Pad 8 Pro (`piano`); section `0.11.0` and earlier are preserved verbatim from upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro.
 
+## 2.4.1
+
+2026-12-31 · **Stable release** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)
+
+### Charging and thermal control
+
+- Prevent idle sleep while supervising charging and lower the charge current limit before leaving bypass. Retain previous temperature and charge pump readings for diagnostics.
+- Limit CPU turbo on the first sample at or above 94°C. The scheduler now accounts for time asleep when estimating demand to avoid unnecessary boosts on wake.
+
+### On-screen keyboard and fingerprints
+
+- The keyboard follows the desktop insertion point and shows the active input source on the space bar. Manual input remains available when auto-show is unavailable, and PianoStatus explains why.
+- Personal builds can include Goodix fingerprint tools. To enable fingerprint authentication (Touch ID), the owner must supply private assets from the device. Installation validates assets first and rolls back on failure. Managing fingerprints or changing authorization settings in PianoStatus requires local owner authentication.
+
+### Updates and virtualization
+
+- The updater verifies signed OTA bundles locally, then runs a read-only preflight over SSH with a pinned host key. Preflight blocks remote verification because the boot mailbox lacks required information. Update writes remain unsupported. Trial boot selection has only been tested with simulated storage.
+- The single-vCPU Gunyah Linux guest uses the standalone `gh-linux` launcher, which is absent from the default bundle. The launcher adds an optional bidirectional virtio console and reports launch and guest errors on stderr. Device testing is still needed for a full guest boot and for installation and upgrade using the final release package.
+
 ## 2.4.0
 
 2026-12-30 · **Stable release** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)
