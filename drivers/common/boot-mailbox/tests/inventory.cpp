@@ -6,9 +6,58 @@
 #include <stdint.h>
 
 #include "../BootInventory.h"
+#include "../BootEvidence.h"
+
+// DARWIN_OTA_PREV in DarwinBundle.h, also decoded by test_wifi_update.py.
+static void testPrevEvidence()
+{
+    uint8_t p[48] = {1, 3, 1, 0, 0, 0, 0, 0, 13, 0, 0, 0, 1};
+    for (unsigned i = 0; i < 32; ++i) p[16 + i] = i;
+    assert(prevBootEvidenceValid(p, sizeof(p)));
+    assert(!prevBootEvidenceValid(nullptr, 48));
+    assert(!prevBootEvidenceValid(p, 47));
+    assert(!prevBootEvidenceValid(p, 49));
+    p[2] = 3;
+    assert(prevBootEvidenceValid(p, 48));
+    for (unsigned i = 0; i < 8; ++i) {
+        uint8_t saved = p[i];
+        p[i] = i == 0 ? 2 : i == 1 ? 4 : i == 2 ? 7 : 1;
+        assert(!prevBootEvidenceValid(p, 48));
+        p[i] = saved;
+    }
+    p[0] = 0;
+    assert(!prevBootEvidenceValid(p, 48));
+    p[0] = 1;
+    for (unsigned bit = 2; bit < 8; ++bit) {
+        p[2] = 1 | (1u << bit);
+        assert(!prevBootEvidenceValid(p, 48));
+    }
+    p[2] = 2;
+    assert(!prevBootEvidenceValid(p, 48));
+    p[2] = 0;
+    assert(!prevBootEvidenceValid(p, 48));
+    for (unsigned i = 8; i < 48; ++i) p[i] = 0;
+    for (unsigned probe = 0; probe <= 3; ++probe) {
+        p[1] = probe;
+        assert(prevBootEvidenceValid(p, 48));
+    }
+    for (unsigned i = 8; i < 48; ++i) {
+        p[i] = 1;
+        assert(!prevBootEvidenceValid(p, 48));
+        p[i] = 0;
+    }
+    for (uint8_t flags : {1, 2, 3}) {
+        p[2] = flags;
+        assert(!prevBootEvidenceValid(p, 48));
+    }
+    p[2] = 1;
+    p[15] = 1;
+    assert(prevBootEvidenceValid(p, 48));
+}
 
 int main(void)
 {
+    testPrevEvidence();
     assert(bootGuardHealthy("healthy; restart reason normal; health at 180 s (decided at 180 s)"));
     assert(!bootGuardHealthy("armed; restart reason normal; health at 180 s"));
     assert(!bootGuardHealthy("healthy; restart reason bootloader; health at 180 s"));

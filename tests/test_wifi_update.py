@@ -330,6 +330,52 @@ class Device(unittest.TestCase):
             with self.assertRaises(ValueError):
                 API['check'](state, MANIFEST)
 
+    def test_prev_boot_evidence(self):
+        boot = bytes([1, 1, 3, 0, 7, 0, 0, 0]) + bytes(range(8, 96))
+        guard = dict(attempts=0, trial=False, guard_healthy=True, boot_evidence=boot)
+
+        def read(**changes):
+            node = {'ota-status': {**guard, **changes}}
+            with patch.dict(API['status'].__globals__, service=lambda name: node):
+                return API['main'](['status'])
+
+        legacy = read()
+        fields = dict.fromkeys(('prev_bytes', 'prev_sha256', 'prev_reused_loaded'))
+        self.assertTrue(fields.keys().isdisjoint(legacy))
+        self.assertEqual(legacy['boot_source'], 'primary')
+        # DARWIN_OTA_PREV streamed and reused, LE64 crosses the 32-bit boundary.
+        raw = bytes.fromhex('0103010000000000 0d00000001000000') + bytes(range(32))
+        for flags in (1, 3):
+            data = raw[:2] + bytes([flags]) + raw[3:]
+            state = read(prev_boot_evidence=data)
+            expected = dict(prev_bytes=2**32 + 13, prev_sha256=bytes(range(32)).hex(),
+                            prev_reused_loaded=flags == 3)
+            self.assertEqual(state, {**legacy, **expected})
+            self.assertIs(state['prev_reused_loaded'], flags == 3)
+            self.assertEqual(state['write_provider'], 'unsupported')
+            with self.assertRaises(ValueError):
+                API['check'](state, MANIFEST)
+            self.assertEqual(read(boot_evidence=None, prev_boot_evidence=data),
+                             {**legacy, **API['evidence'](None), **expected})
+        for probe in range(4):
+            empty = bytes([1, probe]) + bytes(46)
+            self.assertEqual(read(prev_boot_evidence=empty), {**legacy, **fields})
+        invalid = [raw[:-1], raw + b'x', raw.hex(), None]
+        invalid.append(bytes([0]) + raw[1:])
+        for bit in range(2, 8):
+            invalid.append(raw[:2] + bytes([1 | (1 << bit)]) + raw[3:])
+        for flags in (0, 2):
+            invalid.append(raw[:2] + bytes([flags]) + raw[3:])
+        for i, value in enumerate([2, 4, 7, 1, 1, 1, 1, 1]):
+            invalid.append(raw[:i] + bytes([value]) + raw[i+1:])
+        for flags in (1, 2, 3):
+            invalid.append(bytes([1, 3, flags]) + bytes(45))
+        for i in range(8, 48):
+            invalid.append(empty[:i] + b'x' + empty[i+1:])
+        for value in invalid:
+            with self.subTest(value=value):
+                self.assertEqual(read(prev_boot_evidence=value), legacy)
+
     def test_sources(self):
         nodes = {'PianoBootMailbox': {'ota-status': STATUS}, 'AppleSmartBattery': {
             'CurrentCapacity': 50, 'MaxCapacity': 200, 'AdapterDetails': {'Description': 'PD PPS'},

@@ -80,6 +80,23 @@ def evidence(p):
                 prev_probe=probes[p[2]], next_event=None)
 
 
+def prev_evidence(p):
+    """Optional ota-status.prev_boot_evidence mirrors /chosen/piano-ota-prev-v1.
+
+    Keep prev_probe owned by boot_evidence. A valid but unmeasured record
+    reports nulls, while missing or malformed records add no status keys.
+    """
+    if (not isinstance(p, bytes) or len(p) != 48 or p[0] != 1 or p[1] > 3
+            or p[2] & ~3 or any(p[3:8])):
+        return {}
+    valid, reused = bool(p[2] & 1), bool(p[2] & 2)
+    length = int.from_bytes(p[8:16], 'little')
+    if valid != bool(length) or (not valid and (reused or any(p[16:]))):
+        return {}
+    return dict(prev_bytes=length or None, prev_sha256=p[16:].hex() if valid else None,
+                prev_reused_loaded=reused if valid else None)
+
+
 def status():
     # Live guard counters and boot observations cannot establish installation or recovery trust.
     snapshot = None
@@ -95,6 +112,7 @@ def status():
         guard = service('PianoBootMailbox')['ota-status']
         result.update({k: guard.get(k) for k in keys})
         snapshot = guard.get("boot_evidence")
+        result.update(prev_evidence(guard.get('prev_boot_evidence')))
     except UNAVAILABLE:
         pass
     try:

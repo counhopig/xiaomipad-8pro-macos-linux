@@ -117,6 +117,7 @@ private:
     bool      fFastbootPending;
     bool      fPmJoined;
     uint8_t   fEvidence[96];
+    uint8_t   fPrevEvidence[48];
 
     static int sdamRead8(void *ctx, stage0_u8 reg, stage0_u8 *val);
     static int sdamWrite8(void *ctx, stage0_u8 reg, stage0_u8 val);
@@ -194,11 +195,18 @@ bool PianoBootMailbox::start(IOService *provider)
     }
 
     bzero(fEvidence, sizeof(fEvidence));
+    bzero(fPrevEvidence, sizeof(fPrevEvidence));
     if (auto *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
         auto *data = OSDynamicCast(OSData, chosen->getProperty("piano-ota-v1"));
         if (data && data->getLength() == sizeof(fEvidence)) {
             memcpy(fEvidence, data->getBytesNoCopy(), sizeof(fEvidence));
             if (!bootEvidenceValid(fEvidence, sizeof(fEvidence))) bzero(fEvidence, sizeof(fEvidence));
+        }
+        data = OSDynamicCast(OSData, chosen->getProperty("piano-ota-prev-v1"));
+        if (data && data->getLength() == sizeof(fPrevEvidence)) {
+            memcpy(fPrevEvidence, data->getBytesNoCopy(), sizeof(fPrevEvidence));
+            if (!prevBootEvidenceValid(fPrevEvidence, sizeof(fPrevEvidence)))
+                bzero(fPrevEvidence, sizeof(fPrevEvidence));
         }
         chosen->release();
     }
@@ -316,6 +324,12 @@ bool PianoBootMailbox::serializeProperties(OSSerialize *stream) const
         if (fEvidence[0]) {
             if (auto *data = OSData::withBytes(fEvidence, sizeof(fEvidence))) {
                 ota->setObject("boot_evidence", data);
+                data->release();
+            }
+        }
+        if (fPrevEvidence[0]) {
+            if (auto *data = OSData::withBytes(fPrevEvidence, sizeof(fPrevEvidence))) {
+                ota->setObject("prev_boot_evidence", data);
                 data->release();
             }
         }

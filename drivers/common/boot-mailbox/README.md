@@ -27,9 +27,39 @@ larger of the macOS and BOOT.BIN counts. `selector` uses Stage 0 target IDs
 visible even after acknowledgement until the installer clears it.
 
 The PREV threshold also occurs on a second primary attempt. Login can clear
-both counts. The loader does not export its actual choice, so `active_bundle`
-is null. Root digest, generation, known-good and recovery evidence are
-unavailable. Preflight therefore blocks verification. Writes remain unsupported.
+both counts. Neither counter identifies the running bundle. The mailbox
+caches two independent, optional OSData records at startup. It omits a
+missing or malformed record without changing the other.
+
+| Device tree property | `ota-status` key | Size | Observation |
+| --- | --- | --- | --- |
+| `/chosen/piano-ota-v1` | `boot_evidence` | 96 bytes | Loader source, loaded bundle, ESP identity, VERSION claim and probes |
+| `/chosen/piano-ota-prev-v1` | `prev_boot_evidence` | 48 bytes | PREV probe and optional measurement |
+
+The PREV record uses the byte layout of `DARWIN_OTA_PREV`.
+
+| Byte offsets | Encoding |
+| --- | --- |
+| 0 | Version 1 |
+| 1 | Probe as in OTA v1 (0 unknown, 1 absent, 2 present, 3 compatible) |
+| 2 | Bit 0 marks a valid measurement. Bit 1 indicates reuse of the loaded digest and requires bit 0. Other bits are zero. |
+| 3–7 | Reserved, all zero |
+| 8–15 | Little-endian unsigned byte count, positive for a valid measurement |
+| 16–47 | Raw SHA-256 digest |
+
+With bit 0 clear, the count and digest must both be zero. The probe can
+still report a compatible ID even when measurement failed.
+
+Wi-Fi preflight reports `prev_bytes`, lowercase `prev_sha256` and
+`prev_reused_loaded` for this record. A streamed measurement yields
+`false` for reuse and a reused measurement yields `true`. All three
+values are null when unmeasured. Older loaders omit the record and
+preflight omits all three keys. The original `prev_probe` still comes
+from `boot_evidence`.
+
+These boot-time observations cannot establish the installed generation,
+known-good state or recovery readiness. Preflight blocks verification
+without those inputs and continues to report writes as unsupported.
 
 ## Host Tests
 
