@@ -1440,7 +1440,7 @@ run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fn
 
 [[test]]
 name = "boot-switch"
-paths = ["tools/boot-switch/", "boot/menu/", "boot/stage0/", "boards/piano/board.toml", "tests/boot/", "kernel/patches/xnu-12377.121.6/series", "kernel/patches/xnu-12377.121.6/local/arm64-read-boot-guard-in-kernel.patch"]
+paths = ["drivers/common/boot-mailbox/BootEvidence.h", "tools/boot-switch/", "boot/menu/", "boot/stage0/", "boards/piano/board.toml", "tests/boot/", "kernel/patches/xnu-12377.121.6/series", "kernel/patches/xnu-12377.121.6/local/arm64-read-boot-guard-in-kernel.patch"]
 run = "python3 tests/boot/test_boot_switch.py"
 
 [[test]]

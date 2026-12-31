@@ -127,6 +127,7 @@ class BootSwitchTests(unittest.TestCase):
         stub.write_text(r"""
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 typedef const void *CFTypeRef, *CFStringRef, *CFDictionaryRef, *CFMutableDictionaryRef, *CFNumberRef;
 typedef int io_service_t, kern_return_t;
 enum { kIOMainPortDefault, kIOReturnNotPrivileged, kCFNumberIntType };
@@ -135,6 +136,11 @@ enum { kIOMainPortDefault, kIOReturnNotPrivileged, kCFNumberIntType };
 #define kCFAllocatorDefault NULL
 #define kCFStringEncodingUTF8 0
 static int yes, no, dict, number, zero;
+typedef const void *CFDataRef;
+static unsigned char raw[128];
+#define CFDataGetTypeID() 4
+#define CFDataGetBytePtr(d) ((const unsigned char *)(d))
+#define CFDataGetLength(d) (strlen(getenv("RAW")) / 2)
 #define kCFBooleanTrue (&yes)
 #define kCFBooleanFalse (&no)
 #define CFRelease(p) ((void)(p))
@@ -150,6 +156,7 @@ static int yes, no, dict, number, zero;
 #define CFNumberIsFloatType(n) 0
 #define CFNumberGetValue(n, type, out) (*(out) = *(const int *)(n), 1)
 static int CFGetTypeID(CFTypeRef v) {
+    if (v == raw) return 4;
     return v == &dict ? 1 : v == &number || v == &zero ? 2 : 3;
 }
 static int IORegistryEntryCreateCFProperties(int s, CFMutableDictionaryRef *d, void *a, int flags) {
@@ -161,6 +168,14 @@ static int IORegistryEntryCreateCFProperties(int s, CFMutableDictionaryRef *d, v
 static CFTypeRef CFDictionaryGetValue(CFDictionaryRef d, CFStringRef key) {
     (void)d;
     if (getenv("MISSING") && !strcmp(key, getenv("MISSING"))) return NULL;
+    if (!strcmp(key, "boot_evidence")) {
+        const char *hex = getenv("RAW");
+        if (!hex) return NULL;
+        if (getenv("WRONG")) return &zero;
+        for (size_t i = 0; i < sizeof(raw) && i < strlen(hex)/2; ++i)
+            if (sscanf(hex + 2*i, "%2hhx", raw + i) != 1) abort();
+        return raw;
+    }
     if (!strcmp(key, "ota-status")) return &dict;
     if (!strcmp(key, "guard_healthy")) return getenv("BAD_TYPE") ? &zero : &yes;
     if (!strcmp(key, "bundle_attempts") || !strcmp(key, "attempts")) return &number;
@@ -180,6 +195,22 @@ static CFTypeRef CFDictionaryGetValue(CFDictionaryRef d, CFStringRef key) {
             return subprocess.run([exe, '--ota-status', *extra], env={**os.environ, **env},
                                   capture_output=True, text=True)
 
+        raw = bytes([1, 2, 3, 0, 7, 0, 0, 0]) + (2**32 + 13).to_bytes(8, 'little') + bytes(range(80))
+        expected = dict(boot_source='prev', prev_probe='compatible', next_event=None,
+                        loaded_bytes=2**32 + 13, loaded_sha256=raw[32:64].hex(),
+                        esp_partition_uuid=raw[16:32].hex(), esp_root_code_sha256=raw[64:].hex())
+        empty = dict.fromkeys(expected)
+        invalid = [raw[:-1], raw + b'x', bytes(96)]
+        for offset, value in ((0, 2), (1, 6), (2, 4), (3, 1), (4, 8), (7, 128), (4, 6), (4, 5), (4, 3)):
+            invalid.append(raw[:offset] + bytes([value]) + raw[offset+1:])
+        for data, fields in [(raw, expected), *((v, empty) for v in invalid)]:
+            state = json.loads(run(RAW=data.hex()).stdout)
+            self.assertFalse(state['prev_latched'])
+            self.assertEqual(state['attempts'], 0)
+            self.assertEqual({k: state[k] for k in fields}, fields)
+            self.assertEqual(state['write_provider'], 'unsupported')
+        wrong = json.loads(run(RAW=raw.hex(), WRONG='1').stdout)
+        self.assertEqual({k: wrong[k] for k in empty}, empty)
         for count in (0, 1, 2, 15):
             result = run(COUNT=str(count))
             self.assertEqual(result.returncode, 0, result.stderr)

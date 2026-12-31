@@ -27,6 +27,7 @@
 
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
+#include "../../drivers/common/boot-mailbox/BootEvidence.h"
 #include <IOKit/IOKitLib.h>
 #endif
 
@@ -589,6 +590,36 @@ static int ota_bool(CFDictionaryRef d, CFStringRef key)
     return value == kCFBooleanTrue ? 1 : value == kCFBooleanFalse ? 0 : -1;
 }
 
+static const char *ota_hex(char out[67], const uint8_t *p, unsigned n, int valid)
+{
+    if (!valid) return "null";
+    out[0] = '"';
+    for (unsigned i = 0; i < n; ++i) snprintf(out + 1 + 2*i, 3, "%02x", (unsigned)p[i]);
+    out[1 + 2*n] = '"';
+    out[2 + 2*n] = '\0';
+    return out;
+}
+
+static int print_evidence(CFDataRef data)
+{
+    static const char *const sources[] = {"null", "\"primary\"", "\"prev\"", "\"embedded\"", "\"custom\"", "\"next\""};
+    static const char *const probes[] = {"null", "\"absent\"", "\"present\"", "\"compatible\""};
+    static const uint8_t empty[96] = {0};
+    const uint8_t *p = empty;
+    if (!data) return puts("}") < 0;
+    if (CFGetTypeID(data) == CFDataGetTypeID() &&
+        bootEvidenceValid(CFDataGetBytePtr(data), CFDataGetLength(data))) p = CFDataGetBytePtr(data);
+    char uuid[67], loaded[67], root[67], length[21] = "null";
+    unsigned long long bytes = 0;
+    for (int i = 15; i >= 8; --i) bytes = bytes * 256 + p[i];
+    if (bytes) snprintf(length, sizeof(length), "%llu", bytes);
+    return printf(",\"boot_source\":%s,\"loaded_bytes\":%s,\"loaded_sha256\":%s,"
+                  "\"esp_partition_uuid\":%s,\"esp_root_code_sha256\":%s,"
+                  "\"prev_probe\":%s,\"next_event\":null}\n", sources[p[1]], length,
+                  ota_hex(loaded, p + 32, 32, p[4] & 2), ota_hex(uuid, p + 16, 16, p[4] & 1),
+                  ota_hex(root, p + 64, 32, p[4] & 4), probes[p[2]]) < 0;
+}
+
 static int print_ota_status(CFDictionaryRef d)
 {
     if (!d || CFGetTypeID(d) != CFDictionaryGetTypeID()) return 1;
@@ -612,9 +643,10 @@ static int print_ota_status(CFDictionaryRef d)
     return printf("{\"guard_healthy\":%s,\"attempts\":%d,\"macos_attempts\":%d,"
                   "\"bundle_attempts\":%d,\"prev_latched\":%s,\"active_bundle\":null,"
                   "\"trial\":%s,\"trial_acked\":%s,\"selector\":%d,\"fastboot\":%s,"
-                  "\"write_provider\":\"unsupported\"}\n",
+                  "\"write_provider\":\"unsupported\"",
                   boolean[healthy], attempts, macos, bundle, boolean[prev], boolean[trial],
-                  boolean[acked], selector, boolean[fastboot]) < 0;
+                  boolean[acked], selector, boolean[fastboot]) < 0 ||
+           print_evidence(CFDictionaryGetValue(d, CFSTR("boot_evidence")));
 }
 
 static int macos_ota_status(void)

@@ -92,6 +92,7 @@ def version():
         PROJECT / 'tools/build-support/utilities.py',
         PROJECT / 'boot/stage0/handoff.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
+        PROJECT / 'drivers/common/boot-mailbox/BootEvidence.h',
         PROJECT / 'tools/boot-switch/build.py',
         *(p for name in ('gop-shot', 'bench', 'torch', 'virt', 'camera-extension', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar', 'diag', 'video-service')
           for p in pc['sources'](PROJECT / 'userland' / name)
