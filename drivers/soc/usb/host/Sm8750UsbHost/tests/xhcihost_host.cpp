@@ -12,7 +12,10 @@
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../Sm8750Dwc3 xhcihost_host.cpp -o /tmp/xhcihost_host && /tmp/xhcihost_host
 #include "XhciHost.h"
 #include "AppleDmaReadback.h"
+#include "AppleWatch.h"
+#include "../../../../../common/irq/Sm8750Irq.h"
 #include <cstdio>
+#include <cstdarg>
 #include <cstring>
 #include <map>
 #include <string>
@@ -993,8 +996,183 @@ void testQmpOrientation()
 
 }  // namespace
 
+static void stormDiagnostics()
+{
+  struct Fake {
+    bool powered = true, host = true;
+    std::map<uint64_t, uint32_t> regs;
+    unsigned reads = 0;
+    bool glueClocked() { return powered; }
+    uint32_t rd(uint64_t pa)
+    {
+      CHECK(powered);
+      ++reads;
+      if (pa == kXhci + kGctl) return (host ? kPrtcapHost : kPrtcapDevice) << kGctlPrtcapShift;
+      CHECK(host);
+      return regs.at(pa);
+    }
+  } fake;
+  Xhci x;
+  x.sane = true;
+  x.capLength = 32;
+  x.rtsOff = 0x1000;
+  x.maxPorts = 2;
+  const auto at = xhciAt(x);
+  const auto ir = at.rt + kRtIr0;
+  fake.regs = {{at.op + kOpUsbSts, 0x18}, {ir + kIrIman, 3}, {ir + kIrErdp, 0x88},
+               {ir + kIrErdp + 4, 1}, {portscAt(x, 1), 0x201}, {portscAt(x, 2), 0x202}};
+  std::vector<std::string> lines;
+  auto log = [&](const char *fmt, auto... args) {
+    char buf[512];
+    std::snprintf(buf, sizeof buf, fmt, args...);
+    lines.emplace_back(buf);
+  };
+
+  StormReport r{};
+  r.begin();
+  auto guard = sm8750irq::stormGuard(100, 20000);
+  for (unsigned i = 0; i < 20000; ++i) CHECK(!guard.stray(1));
+  CHECK(!guard.stray(102) && guard.count == 1);
+  r.base = {110, 12, 3};
+  for (unsigned i = 1; i < 20000; ++i) CHECK(!guard.stray(202));
+  r.report(fake, x, 202, false, log);
+  CHECK(lines.empty() && !fake.reads);
+  CHECK(guard.stray(202) && guard.count == 20001);
+  r.mask = 198;
+  r.enable = 199;
+  r.capture(guard.count, guard.start, 202, 203, {20109, 13, 3});
+  CHECK(guard.stray(500) && guard.count == 20001);
+  r.mask = 250;
+  fake.powered = false;
+  r.report(fake, x, 250, false, log);
+  CHECK(lines.empty() && !fake.reads);
+  fake.powered = true;
+  for (unsigned i = 0; i < 10000; ++i) r.report(fake, x, 300 + i, false, log);
+  CHECK(lines.size() == 1 && fake.reads == 7);
+  CHECK(lines.at(0) == "SPI 133 stormed owner=host session=1 delta entries=20001 delivered=19999 strays=1 polls=0 "
+                       "ticks start=102 mask=198 enable=199 trip=202 masked=203 sample=300 valid=1 "
+                       "USBSTS=00000018 IMAN=00000003 ERDP=0x100000088 EHB=1 PORTSC=00000201,00000202");
+
+  // A teardown racing a trip must consume it without sampling a device or the next loan.
+  StormReport closing{};
+  closing.begin();
+  closing.capture(20001, 10, 50, 51, {20000, 0, 0});
+  fake.host = false;
+  closing.report(fake, x, 52, true, log);
+  CHECK(lines.size() == 2 && fake.reads == 8 && lines.back().find("valid=0") != std::string::npos);
+  closing.begin();
+  fake.host = true;
+  closing.report(fake, x, 60, false, log);
+  CHECK(lines.size() == 2 && fake.reads == 8 && closing.session == 2 && !closing.mask && !closing.enable);
+}
+
+static void watchBudget()
+{
+  AppleWatch w{};
+  AppleWatch::Summary out{};
+  AppleState s{};
+  unsigned lines = 0;
+  for (unsigned sec = 1; sec <= 3600; ++sec) {
+    s.portsc[0] ^= 1;
+    s.power ^= 1;
+    s.vidPid ^= 1;
+    if (sec % 30 == 2 || sec % 30 == 3) s.devices ^= 1;
+    if (!w.due(s, sec * 1000, out)) continue;
+    CHECK(sec % 30 == 0 && out.changes == 0x1c4 && out.suppressed == 29);
+    ++lines;
+  }
+  CHECK(lines == 120);
+  w = {};
+  s = {};
+  s.usbsts = kUsbStsEint;
+  s.pmsc[0] = kPmscL1sMask;
+  s.erdp = s.iman = s.mfindex = 1;
+  CHECK(!w.due(s, 29999, out) && w.due(s, 30000, out));
+  CHECK(!out.changes && !out.suppressed);
+  w = {};
+  s.usbcmd = s.portsc[1] = s.dcbaap = s.erstba = 1;
+  s.usbsts |= kUsbStsHse;
+  s.pmsc[0] = s.pmsc[1] = kPmscHle;
+  CHECK(!w.due(s, 1, out) && w.due(s, 30000, out) && out.changes == 0x63b && out.suppressed == 1);
+}
+
+// Exercise the actual retained-host poll branch and watch callers, including their choice of teardown mode.
+namespace gated {
+struct {
+  bool on;
+  unsigned reads;
+  bool glueClocked() { return on; }
+  uint32_t rd(uint64_t pa)
+  {
+    CHECK(on);
+    ++reads;
+    return pa == kXhci + kGctl ? kPrtcapHost << kGctlPrtcapShift : 0x88;
+  }
+} gHal;
+struct { StormReport report; } gNubIrq;
+struct { bool verbose; } gArgs;
+bool gSurveyDone = true;
+Xhci gKeptHost;
+AppleState sample;
+std::vector<std::string> logs;
+uint64_t ms;
+uint64_t mach_absolute_time() { return ms; }
+uint64_t nowMs() { return ms; }
+void stage(int, const char *) {}
+void appleLine(const char *, const AppleState &) {}
+void applePmLine(const char *) {}
+void unmapAll() {}
+AppleState appleState(const Xhci &) { CHECK(gHal.on); return sample; }
+void note(const char *fmt, ...)
+{
+  char line[512];
+  va_list args;
+  va_start(args, fmt);
+  std::vsnprintf(line, sizeof line, fmt, args);
+  va_end(args);
+  logs.emplace_back(line);
+}
+#include "WatchMethods.inc"
+
+void regressions()
+{
+  gKeptHost.sane = true;
+  gKeptHost.maxPorts = 2;
+  auto &r = gNubIrq.report;
+  r.begin();
+  r.capture(20001, 10, 20, 21, {20000, 0, 0});
+  for (ms = 22; ms < 1022; ++ms) retainedPoll();
+  CHECK(r.pending && logs.empty() && !gHal.reads);
+  gHal.on = true;
+  for (; ms < 2022; ++ms) retainedPoll();
+  CHECK(!r.pending && logs.size() == 1 && logs.front().find("valid=1 USBSTS=00000088") != std::string::npos);
+
+  logs.clear();
+  AppleWatch w{};
+  gHal.on = false;
+  appleWatchBegin(gKeptHost, w);
+  sample.power = 3;
+  sample.devices = 1;
+  sample.portsc[0] = 0x201;
+  gHal.on = true;
+  ms += 1000;
+  appleTick(gKeptHost, w);
+  CHECK(!w.accumulated.changes && !w.accumulated.suppressed);
+  sample.devices = 2;
+  ms += 1000;
+  appleTick(gKeptHost, w);
+  CHECK(w.accumulated.changes == 0x80 && w.accumulated.suppressed == 1);
+  ms += 30000;
+  appleTick(gKeptHost, w);
+  CHECK(logs.size() == 1 && logs.front().find("changes=0x80 suppressed=1 ") != std::string::npos);
+}
+}  // namespace gated
+
 int main()
 {
+  gated::regressions();
+  stormDiagnostics();
+  watchBudget();
   {
     Model m;
     m.deviceCanHalt = false;

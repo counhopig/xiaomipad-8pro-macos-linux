@@ -74,6 +74,7 @@
 #include "SmmuIdentity.h"
 #include <Sm8750SmmuLock.h>
 #include "AppleDmaReadback.h"
+#include "AppleWatch.h"
 #include "HostTrace.h"
 #include "NubInterrupt.h"
 #include "NubPowerPolicy.h"
@@ -103,7 +104,7 @@ volatile int32_t sm8750_usbhost_stage = 0;
 namespace {
 
 struct Args {
-  bool combo;
+  bool combo, verbose;
   uint32_t level, delay, xhci, qmp, spmi, watch, period;
   uint32_t diagnosticSeconds, back, csr, utmi, qmpOrient, reset, smmu, slots, attach, irq, probe, a2;   // levels 5 and 6 (a2: our own subclass, path A2)
   uint32_t handoff, debounce, uor;                                    // levels 3 and 4
@@ -129,6 +130,7 @@ void readArgs()
   gArgs.spmi = bootArg("sm8750-usbhost-spmi", 0);
   gArgs.watch = bootArg("sm8750-usbhost-watch", 300);
   if (gArgs.watch > 3600) gArgs.watch = 3600;
+  gArgs.verbose = bootArg("sm8750-usbhost-verbose", 0) != 0;
   gArgs.period = bootArg("sm8750-usbhost-period", 1000);
   if (gArgs.period < 100) gArgs.period = 100;
   if (gArgs.period > 60000) gArgs.period = 60000;
@@ -932,6 +934,7 @@ OSDefineMetaClassAndStructors(Sm8750UsbHostNub, IOService)
 namespace {
 
 constexpr const char *kStackGate = "Sm8750UsbHostStack";   // the IOResources gate of the stack's resource personalities
+sm8750irq::Waiter gPortWake;
 struct NubIrq {
   sm8750usbhost::NubSource<IOInterruptAction, OSObject, IOService> src;
   volatile bool polled, pollThread, lineTried;
@@ -939,16 +942,30 @@ struct NubIrq {
   sm8750irq::StormGuard storm;
   sm8750irq::Waiter pollWake;
   volatile uint64_t entries, strays, polls;
+  StormReport report;
+  StormReport::Counts counts() const
+  {
+    return {__atomic_load_n(&src.delivered, __ATOMIC_RELAXED), __atomic_load_n(&strays, __ATOMIC_RELAXED),
+            __atomic_load_n(&polls, __ATOMIC_RELAXED)};
+  }
   unsigned logged;   // registrations logged (the first few of a boot)
 };
 NubIrq gNubIrq;
+Xhci gKeptHost;
+bool gSurveyDone;
+void reportStorm(const Xhci &x, bool closing = false)
+{
+  gNubIrq.report.report(gHal, x, mach_absolute_time(), closing, note);
+}
 
 void lineMask()
 {
+  __atomic_store_n(&gNubIrq.report.mask, mach_absolute_time(), __ATOMIC_RELAXED);
   sm8750_usb_spi133_mask(sm8750usb::kSpiOwnerHost);
 }
 void lineUnmask()
 {
+  __atomic_store_n(&gNubIrq.report.enable, mach_absolute_time(), __ATOMIC_RELAXED);
   if (!gNubIrq.line.tripped) sm8750_usb_spi133_unmask(sm8750usb::kSpiOwnerHost);
 }
 void nubSleep(unsigned ms) { IOSleep(ms); }
@@ -974,18 +991,22 @@ void nubPrimary(void *)
 {
   NubIrq &q = gNubIrq;
   sm8750irq::bump(q.entries);
-  if (q.storm.stray(mach_absolute_time())) {
+  const uint64_t now = mach_absolute_time();
+  if (q.storm.stray(now)) {
     // A line that does not stop: off at the distributor for good (on every entry, in case an enable re-enabled it while the guard
     // tripped), and the poll thread takes the source over.
     const bool first = !q.line.tripped;
     q.line.tripped = true;
     sm8750_usb_spi133_trip(sm8750usb::kSpiOwnerHost);
     if (first) {
+      q.report.capture(q.storm.count, q.storm.start, now, mach_absolute_time(), q.counts());
       q.polled = true;
       q.pollWake.kick();
+      gPortWake.kick();
     }
     return;
   }
+  if (q.storm.count == 1) q.report.base = q.counts();
   if (!q.src.deliver()) {
     sm8750irq::bump(q.strays);
     lineMask();
@@ -997,6 +1018,11 @@ void nubPoll(void *, wait_result_t)
   NubIrq &q = gNubIrq;
   for (;;) {
     const uint32_t seen = q.pollWake.now();
+    // Standalone level 6 can keep Apple running past the survey. Only then is the page table ours.
+    if (__atomic_load_n(&gSurveyDone, __ATOMIC_ACQUIRE) && __atomic_load_n(&q.report.pending, __ATOMIC_ACQUIRE)) {
+      reportStorm(gKeptHost);
+      if (!__atomic_load_n(&q.report.pending, __ATOMIC_ACQUIRE)) unmapAll();
+    }
     if (!q.polled || !q.src.live()) {   // parked until an enable (or the storm fallback) kicks it
       q.pollWake.wait(seen, 60000);
       continue;
@@ -1023,7 +1049,7 @@ void startPollThread()
 const char *nubPath()
 {
   const NubIrq &q = gNubIrq;
-  return !q.polled ? "SPI 133 (shared mux)" : q.line.tripped ? "polled (SPI 133 stormed)" : gArgs.irq ? "polled (SPI 133 unavailable)" : "polled (sm8750-usbhost-irq=0)";
+  return !q.polled ? "SPI 133 (shared mux)" : q.line.tripped ? "polled (guard)" : gArgs.irq ? "polled (SPI 133 unavailable)" : "polled (sm8750-usbhost-irq=0)";
 }
 
 }  // namespace
@@ -1047,6 +1073,7 @@ IOReturn Sm8750UsbHostNub::registerInterrupt(int source, OSObject *target, IOInt
     q.lineTried = true;
     uint64_t window = 0;
     nanoseconds_to_absolutetime(100 * 1000 * 1000ull, &window);
+    q.report.begin();
     q.storm = sm8750irq::stormGuard(window, 20000);
     q.line.id = sm8750irq::intid(sm8750hw::kDwc3Spi);
     q.line.edge = false;
@@ -1375,10 +1402,6 @@ IOService *attachDirect(Sm8750UsbHostNub *nub)
   return driver;   // retained (allocation reference)
 }
 
-struct AppleState {
-  uint32_t usbcmd, usbsts, portsc[4], pmsc[2], hlpmc[2], power, devices, vidPid, mfindex, iman;
-  uint64_t dcbaap, erstba, erdp;
-};
 AppleState appleState(const Xhci &x)
 {
   AppleState s = {};
@@ -1523,42 +1546,42 @@ int appleUpBounded(uint64_t deadline, const Xhci &x)
   const uint64_t end = deadline < local ? deadline : local;
   while (!__atomic_load_n(&gAppleStarted, __ATOMIC_ACQUIRE) && nowMs() < end) {
     IOSleep(10);
+    reportStorm(x);
     traceSample(x);
   }
   const uint32_t result = __atomic_load_n(&gAppleStarted, __ATOMIC_ACQUIRE);
   return result == 1 ? 1 : result == 2 ? 0 : -1;
 }
 
-struct AppleWatch {
-  AppleState last;
-  uint64_t start, lastLine;
-};
 void appleWatchBegin(const Xhci &x, AppleWatch &w)
 {
   stage(33, "watch of Apple's xHCI (registers from our side, interrupt counts, IOUSBHostDevice services)");
-  w.last = appleState(x);
-  appleLine("+0 s", w.last);
+  reportStorm(x);
+  w = {};
+  if (gHal.glueClocked()) {
+    w.last = appleState(x);
+    w.seeded = true;
+    appleLine("+0 s", w.last);
+  }
   applePmLine("+0 s");
   w.start = w.lastLine = nowMs();
 }
-// One sample: a line when something changed, or every 30 s.
+// One summary per 30 s, even with continuous port churn. Detail uses the same budget.
 void appleTick(const Xhci &x, AppleWatch &w)
 {
+  reportStorm(x);
+  if (!gHal.glueClocked()) return;
   const AppleState s = appleState(x);
-  const AppleState &last = w.last;
-  const bool changed = s.usbcmd != last.usbcmd || (s.usbsts & ~kUsbStsEint) != (last.usbsts & ~kUsbStsEint) || s.portsc[0] != last.portsc[0] ||
-                       s.portsc[1] != last.portsc[1] || s.dcbaap != last.dcbaap || s.erstba != last.erstba || s.power != last.power ||
-                       s.devices != last.devices || s.vidPid != last.vidPid ||
-                       (((s.pmsc[0] ^ last.pmsc[0]) | (s.pmsc[1] ^ last.pmsc[1])) & ~kPmscL1sMask) != 0;   // L1S alone: the 30 s line
-  if (changed || nowMs() - w.lastLine >= 30000) {
-    char when[32];
-    const uint64_t at = nowMs() - w.start;
-    snprintf(when, sizeof when, "+%llu.%01llu s", (unsigned long long)(at / 1000), (unsigned long long)(at % 1000 / 100));
-    appleLine(when, s);
-    if (s.power != last.power) applePmLine(when);
-    w.lastLine = nowMs();
+  const uint64_t now = nowMs();
+  AppleWatch::Summary summary;
+  if (!w.seeded) { w.last = s; w.seeded = true; }
+  if (!w.due(s, now, summary)) return;
+  note("Apple xHCI +%llu s changes=%#x suppressed=%u PORTSC=%08x,%08x power=%u devices=%u",
+       (unsigned long long)((now - w.start) / 1000), summary.changes, summary.suppressed, s.portsc[0], s.portsc[1], s.power, s.devices);
+  if (gArgs.verbose) {
+    appleLine("summary", s);
+    if (summary.changes & AppleWatch::powerBit) applePmLine("summary");
   }
-  w.last = s;
 }
 // The end of Apple's session: the nub terminated (Apple's family stops its devices and the controller), then halted and reset.
 volatile uint32_t gAppleTerminated;
@@ -1573,8 +1596,11 @@ void appleTerminate(void *arg, wait_result_t)
 // completions are events), and the session's delivery is closed after it; an unconfirmed stop closes it too.
 bool appleDown(const Xhci &x)
 {
-  const auto closed = [](bool ok) {
-    if (!nubQuiesce(true)) {
+  reportStorm(x);
+  const auto closed = [&x](bool ok) {
+    const bool drained = nubQuiesce(true);
+    reportStorm(x, true);
+    if (!drained) {
       note("usb-a2b interrupt delivery drain unconfirmed; controller held");
       return false;
     }
@@ -1609,7 +1635,9 @@ void appleStack(const Xhci &x, uint32_t seconds)
   appleWatchBegin(x, w);
   const uint64_t end = gHostDeadline ? gHostDeadline : w.start + uint64_t(seconds) * 1000;
   while (nowMs() < end) {
-    IOSleep(gArgs.period);
+    const uint32_t seen = gPortWake.now();
+    reportStorm(x);
+    gPortWake.wait(seen, gArgs.period);
     appleTick(x, w);
   }
 }
@@ -1660,6 +1688,7 @@ __attribute__((noinline)) void hostSession(char *line, size_t size)
            st.usbsts, st.ok ? "ok" : st.why);
     }
   }
+  if (!gArgs.back) gKeptHost = x;
   appleStack(x, session);
   uint32_t vidPid = 0;
   const unsigned devices = usbDevices(&vidPid);
@@ -1675,7 +1704,6 @@ __attribute__((noinline)) void hostSession(char *line, size_t size)
 
 // ------------------------------------------------------------------------------------- levels 3 and 4: the port manager (H3/H4)
 // Altmode events are delivered by the existing PMIC GLINK owner.
-sm8750irq::Waiter gPortWake;
 DisplayPass gDisplay;
 IOSimpleLock *gPortLock;
 PortPins gPins;
@@ -1994,7 +2022,7 @@ bool liveDown(LiveHost &h)
   note("hand-off: host session %u ends after %llu s (%u port changes): back to device mode", h.sessions,
        (unsigned long long)((nowMs() - h.start) / 1000), h.changes);
   if (gArgs.handoff == 6) {
-    appleLine("at the end", appleState(h.x));
+    if (gHal.glueClocked()) appleLine("at the end", appleState(h.x));
     applePmLine("at the end");
     gReturnSafe = appleDown(h.x) && hostEnd(nullptr, h.sw, true);
   } else {
@@ -2097,6 +2125,7 @@ void portManager(IOService *self, PortLines &lines)
   bool first = true;   // the properties from the start ("waiting for Sm8750Power's DSP channel")
   for (;;) {
     const uint32_t seen = gPortWake.now();
+    reportStorm(gLive.x);
     const uint64_t now = nowMs();
     gRetry = 0;
     bool viewDirty = first;
@@ -2649,4 +2678,8 @@ void Sm8750UsbHost::run()
   unmapRegion(gCore);
   unmapRegion(gCnfg);
   unmapRegion(gObsv);
+  if (gKeptHost.sane) {
+    __atomic_store_n(&gSurveyDone, true, __ATOMIC_RELEASE);
+    gNubIrq.pollWake.kick();
+  }
 }

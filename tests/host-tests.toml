@@ -2438,6 +2438,13 @@ name = "usb-host-xhci"
 paths = ["drivers/soc/usb/host/", "drivers/soc/usb/Sm8750Dwc3/", "drivers/common/smmu/", "boards/piano/board.toml"]
 run = '''
 python3 drivers/soc/usb/host/board-header.py boards/piano/board.toml "$OUT/PianoUsbHostBoard.h"
+host=drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
+{
+  sed -n '/^void reportStorm(/,/^}/p; /^void appleWatchBegin(/,/^}/p; /^void appleTick(/,/^}/p' "$host"
+  echo 'void retainedPoll() { auto &q = gNubIrq;'
+  sed -n '/^    if (__atomic_load_n(&gSurveyDone,/,/^    }/p' "$host"
+  echo '}'
+} > "$OUT/WatchMethods.inc"
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" \
   -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/common/smmu \
   drivers/soc/usb/host/Sm8750UsbHost/tests/xhcihost_host.cpp -o "$OUT/t"
