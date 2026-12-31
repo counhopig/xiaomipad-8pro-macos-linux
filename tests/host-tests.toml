@@ -2895,10 +2895,10 @@ for mode in pipe stream closed unconnected duplicate missing single retry big sh
     esac
 done
 timeout 3 ./named Image initrd cpu-bad
-for value in 0 3 abc 1 +2 02 '2 ' ''; do
+for value in 0 3 5 8 abc 1 4 +2 02 04 4x '2 ' ''; do
     timeout 3 ./named Image initrd cpu-bad "$value"
 done
-for mode in one count spawn error int term off; do
+for mode in one count spawn error int term off four-count four-extra four-spawn2 four-spawn3 four-join four; do
     cp disk.img rw.img
     timeout -k 1 3 ./named Image initrd "smp-$mode" >console
     if [ "$mode" = off ]; then
@@ -2913,13 +2913,21 @@ for mode in one count spawn error int term off; do
             echo "$rm  rm.dtb" | sha256sum -c -
             nodes=cpu@0
             reg="0 9fd0000 0 10000 0 9fe0000 0 20000";;
-        count|spawn) continue;;
+        count|spawn|four-count|four-extra|four-spawn2|four-spawn3|four-join) continue;;
+        four)
+            test "$(fold -w1 console | sort | tr -d '\n')" = ABCD
+            nodes="cpu@0 cpu@1 cpu@2 cpu@3"
+            reg="0 9f70000 0 10000 0 9f80000 0 80000"
+            test "$(fdtget -tx linux.dtb /virtio_mmio@a000000 reg)" = "0 a000000 0 1000";;
         *)
             case "$(cat console)" in AB|BA) ;; *) exit 1;; esac
             nodes="cpu@0 cpu@1"
             reg="0 9fb0000 0 10000 0 9fc0000 0 40000";;
     esac
     for tree in linux.dtb rm.dtb; do
+        test "$(fdtget "$tree" /interrupt-controller compatible)" = arm,gic-v3
+        test "$(fdtget "$tree" /psci method)" = smc
+        test "$(fdtget -tx "$tree" /timer interrupts)" = "1 d f04 1 e f04 1 b f04 1 a f04"
         test "$(fdtget -tx "$tree" /interrupt-controller reg)" = "$reg"
         test "$(fdtget -l "$tree" /cpus | xargs)" = "$nodes"
         for node in $nodes; do

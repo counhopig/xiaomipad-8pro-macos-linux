@@ -62,8 +62,9 @@ int gh_ring(uint32_t, uint32_t);
 uint32_t mach_task_self_ = 71;
 static const char *mode;
 static int opens, releases, closes, creates, starts, runs, rings;
-static atomic_int stops, steps[2];
-static int spawned, outstanding;
+static atomic_int stops, steps[4];
+static unsigned spawned, fail_cpu;
+static int outstanding;
 static uint8_t *mapping;
 #define IS(name) (!strcmp(mode, name))
 
@@ -221,9 +222,14 @@ static int track_unmap(void *addr, size_t len)
 
 static int spawn(pthread_t *t, const pthread_attr_t *attr, void *(*func)(void *), void *arg)
 {
-    if (func == runner && IS("smp-spawn") && spawned++) {
-        while (!steps[0]) sched_yield();
-        return EAGAIN;
+    if (func == runner) {
+        assert(spawned < 4 && *(unsigned *)arg == spawned);
+        if (fail_cpu && spawned == fail_cpu) {
+            for (unsigned i = 0; i < spawned; ++i)
+                while (!steps[i]) sched_yield();
+            return EAGAIN;
+        }
+        ++spawned;
     }
     if (func == net_receive && IS("net-spawn")) return EAGAIN;
     if (func == receive && IS("hvc-spawn")) return EAGAIN;
@@ -234,8 +240,12 @@ static int spawn(pthread_t *t, const pthread_attr_t *attr, void *(*func)(void *)
 
 static int join_thread(pthread_t thread, void **value)
 {
+    if (fail_cpu) assert(finished == -1);
     int rc = pthread_join(thread, value);
     if (!rc) --outstanding;
+    // Report a failure on the first join after reaping the real thread.
+    static int injected;
+    if (IS("smp-four-join") && !injected++) return EINVAL;
     return rc;
 }
 
@@ -321,7 +331,8 @@ int IOConnectCallMethod(uint32_t connection, uint32_t selector, const uint64_t *
     }
     assert(clocks == 1 && reads == 3);
     ++starts;
-    *out = IS("cpus") ? 2 : IS("smp-count") ? 1 : requested;
+    *out = IS("cpus") ? 2 : IS("smp-count") ? 1 :
+           IS("smp-four-count") ? 3 : IS("smp-four-extra") ? 5 : requested;
     return IS("start");
 }
 
@@ -791,15 +802,15 @@ static bool smp_wait(atomic_int *counter, int target)
 static int smp_event(unsigned cpu, struct Sm8750GunyahEvent *e)
 {
     int step = ++steps[cpu];
-    if (IS("smp-spawn")) {
+    if (fail_cpu) {
         assert(smp_wait(&stops, 1));
         return 1;
     }
     // A reused counter could acquire the peer's *next* arrival, ordering the two traps.
-    static atomic_int arrived[2][10];
+    static atomic_int arrived[4][10];
     assert(step <= 9);
     arrived[cpu][step] = 1;
-    assert(smp_wait(&arrived[1 - cpu][step], 1));
+    for (unsigned i = 0; i < requested; ++i) assert(smp_wait(&arrived[i][step], 1));
     if (step == 1) {
         assert(!e->value);
         if (!cpu) smp_setup();
@@ -812,16 +823,18 @@ static int smp_event(unsigned cpu, struct Sm8750GunyahEvent *e)
         }
         *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventWrite, GUEST_UART, 4, 'A' + cpu};
     } else if (step <= 5) {
-        assert(e->value == (!cpu && step > 3));
-        if (cpu) {
+        assert(e->value == (cpu != 1 && step > 3));
+        if (cpu == 1) {
             smp_block((unsigned)step - 3);
             *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventWrite, BLOCK_BASE + VIRTIO_NOTIFY, 4, 0};
         } else {
-            *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventRead, BLOCK_BASE + 0x44, 4, 0};
+            // Read QueueReady on block, console and net while the queues are active.
+            uint64_t base = cpu == 0 ? BLOCK_BASE : cpu == 2 ? GUEST_VIRTIO : NET_BASE;
+            *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventRead, base + 0x44, 4, 0};
         }
     } else if (step == 6) {
-        assert(e->value == !cpu);
-        if (cpu) smp_block(3);
+        assert(e->value == (cpu != 1));
+        if (cpu == 1) smp_block(3);
         assert(smp_wait(&net_bells, 1));
         assert(smp_wait(&bells, 1));
         if (!cpu) {
@@ -833,15 +846,15 @@ static int smp_event(unsigned cpu, struct Sm8750GunyahEvent *e)
         *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventNone, 0, 0, 0};
     } else if (step == 7) {
         // No intervening synchronization between QueueReady and the peer's device reset.
-        *e = cpu ? (struct Sm8750GunyahEvent){kSm8750GunyahEventWrite, BLOCK_BASE + 0x70, 4, 0}
-                 : (struct Sm8750GunyahEvent){kSm8750GunyahEventRead, BLOCK_BASE + 0x44, 4, 2};
+        *e = cpu == 1 ? (struct Sm8750GunyahEvent){kSm8750GunyahEventWrite, BLOCK_BASE + 0x70, 4, 0}
+                      : (struct Sm8750GunyahEvent){kSm8750GunyahEventRead, BLOCK_BASE + 0x44, 4, 2};
     } else if (step == 8) {
         assert(e->value <= 1);
         *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventRead, BLOCK_BASE + 0x44, 4, 1};
     } else {
         assert(step == 9 && !e->value);
         if (!cpu) {
-            if (IS("smp-off")) {
+            if (IS("smp-off") || IS("smp-four") || IS("smp-four-join")) {
                 *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventExit, 0, 0, kSm8750GunyahExitOff};
                 return 0;
             }
@@ -888,7 +901,7 @@ int IOConnectTrap2(uint32_t connection, uint32_t index, uintptr_t first, uintptr
         *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventExit, 0, 0, kSm8750GunyahExitOff};
         return 0;
     }
-    if (requested == 2) return smp_event((unsigned)first, e);
+    if (requested > 1) return smp_event((unsigned)first, e);
     if (net_fd >= 0) return net_event(e);
     if (disk >= 0) return disk_event(e);
     if (hvc) return console_event(e);
@@ -987,6 +1000,10 @@ static int checked_launch(int argc, char **argv, int blocked)
         if (IS("collision")) assert(strstr(line, "Create (0xe00002bc)"));
         if (IS("start")) assert(strstr(line, "Start (0x1)"));
         if (IS("smp-count")) assert(strstr(line, "Start CPUs (0x1)"));
+        if (IS("smp-four-count")) assert(strstr(line, "Start CPUs (0x3)"));
+        if (IS("smp-four-extra")) assert(strstr(line, "Start CPUs (0x5)"));
+        if (IS("smp-four-join")) assert(strstr(line, "pthread_join vCPU"));
+        if (fail_cpu) assert(strstr(line, "pthread_create vCPU"));
         if (IS("smp-error")) assert(strstr(line, "Run (0x1)"));
         if (IS("mem-bad")) assert(strstr(line, "--mem-mb") && strstr(line, "512") && strstr(line, "2048"));
         if (IS("mem-length")) assert(strstr(line, "RAM length"));
@@ -994,7 +1011,7 @@ static int checked_launch(int argc, char **argv, int blocked)
         if (IS("mem-map") || IS("mem-unmap")) assert(strstr(line, "map RAM"));
         if (IS("mem-create")) assert(strstr(line, "Create (0xe00002bc)"));
         if (IS("mem-cap")) assert(strstr(line, "initramfs size"));
-        if (IS("cpu-bad")) assert(strstr(line, "--cpus"));
+        if (IS("cpu-bad")) assert(strstr(line, "specify --cpus 1, 2 or 4 once"));
         if (IS("cpus")) assert(strstr(line, "Start CPUs (0x2)"));
         if (IS("trap")) assert(strstr(line, "Run (0x1)"));
         if (IS("reset")) assert(strstr(line, "RM exit (0x2)"));
@@ -1116,24 +1133,29 @@ int main(int argc, char **argv)
     }
     if (IS("cpu-bad")) {
         char *args[] = {argv[0], argv[1], argv[2], "--cpus", argv[4], "--cpus", "2", NULL};
-        int duplicate = argc == 5 && !strcmp(argv[4], "1");
+        int duplicate = argc == 5 && (!strcmp(argv[4], "1") || !strcmp(argv[4], "4"));
         assert(checked_launch(duplicate ? 7 : argc, args, 0) == 2);
         assert(!opens && !creates);
         return 0;
     }
     if (!strncmp(mode, "smp-", 4)) {
+        assert(GUEST_UART == 0x09000000 && GUEST_VIRTIO == 0x0a000000);
+        int four = !strncmp(mode, "smp-four", 8);
+        fail_cpu = IS("smp-spawn") ? 1 : IS("smp-four-spawn2") ? 2 : IS("smp-four-spawn3") ? 3 : 0;
         assert(!socketpair(AF_UNIX, SOCK_DGRAM, 0, pair));
         assert(!pipe(feed) && dup2(feed[0], STDIN_FILENO) == STDIN_FILENO);
         char number[32];
         snprintf(number, sizeof number, "%d", pair[0]);
         char *args[] = {argv[0], "--net-fd", number, argv[1], argv[2],
                         IS("smp-one") ? "--disk" : "--disk-rw", IS("smp-one") ? "disk.img" : "rw.img",
-                        "--console", "--cpus", IS("smp-one") ? "1" : "2", NULL};
-        assert(checked_launch(10, args, 0) == !(IS("smp-off") || IS("smp-one")));
+                        "--console", "--cpus", IS("smp-one") ? "1" : four ? "4" : "2", NULL};
+        assert(checked_launch(10, args, 0) == !(IS("smp-off") || IS("smp-one") || IS("smp-four")));
         assert(creates == 1 && starts == 1 && stops == 1 && unmaps == 1 && closes == 1);
-        if (IS("smp-count")) assert(!steps[0] && !steps[1]);
-        else if (IS("smp-spawn")) assert(steps[0] == 1 && !steps[1]);
-        else if (!IS("smp-one")) assert(steps[0] == 9 && steps[1] == 9);
+        assert(requested == (IS("smp-one") ? 1u : four ? 4u : 2u));
+        int mismatch = IS("smp-count") || IS("smp-four-count") || IS("smp-four-extra");
+        assert(spawned == (mismatch ? 0 : fail_cpu ? fail_cpu : requested));
+        for (unsigned i = 0; i < 4; ++i)
+            assert(steps[i] == (i >= spawned || IS("smp-one") ? 0 : fail_cpu ? 1 : 9));
         close(pair[1]);
         close(feed[0]);
         close(feed[1]);

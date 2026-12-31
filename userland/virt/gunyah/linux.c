@@ -182,10 +182,11 @@ static void *runner(void *arg)
 
 static int run_cpus(void)
 {
-    pthread_t threads[2];
-    unsigned indices[2] = {0, 1}, count = 0;
+    pthread_t threads[4];
+    unsigned indices[4], count = 0;
     int ok = 1;
     while (count < requested && !finished) {
+        indices[count] = count;
         if (check("pthread_create vCPU", pthread_create(&threads[count], NULL, runner, &indices[count]))) {
             ok = 0;
             finish(0);
@@ -342,8 +343,9 @@ static int launch_guest(int argc, char **argv)
             }
             seen_memory = 1;
         } else if (!strcmp(argv[i], "--cpus")) {
-            if (seen_cpus || ++i == argc || (strcmp(argv[i], "1") && strcmp(argv[i], "2"))) {
-                report("specify --cpus 1 or 2 once", EINVAL);
+            if (seen_cpus || ++i == argc ||
+                (strcmp(argv[i], "1") && strcmp(argv[i], "2") && strcmp(argv[i], "4"))) {
+                report("specify --cpus 1, 2 or 4 once", EINVAL);
                 return 2;
             }
             seen_cpus = 1;
@@ -360,7 +362,7 @@ static int launch_guest(int argc, char **argv)
         } else break;
     }
     if (i != argc) {
-        report("Usage: gh-linux [--net-fd N] Image initramfs [--mem-mb N] [--cpus 1|2] [--console] [--disk|--disk-rw FILE] (or --net-fd N last)",
+        report("Usage: gh-linux [--net-fd N] Image initramfs [--mem-mb N] [--cpus 1|2|4] [--console] [--disk|--disk-rw FILE] (or --net-fd N last)",
                EINVAL);
         return 2;
     }
