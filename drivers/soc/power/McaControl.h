@@ -460,7 +460,7 @@ class McaControl {
         if (!sleepActive || sleepTarget.faultWithdraw) return;
         if (hvOwned) { phase = LowerHv; dueAt = now; return; }
         if (sleepTarget.allowCharge) {
-            if (bypassOwned) { phase = RestoreChg; dueAt = now; return; }
+            if (bypassOwned && fccSet <= sleepTarget.fccMa) { phase = RestoreChg; dueAt = now; return; }
             if (!sleepFccDone && (sleepForceSync || fccSet != sleepTarget.fccMa)) { phase = SleepFcc; dueAt = now; return; }
         } else {
             if (!sleepFccDone && (sleepForceSync || fccSet != 500u)) { phase = SleepFcc; dueAt = now; return; }
@@ -480,8 +480,8 @@ class McaControl {
         id = 0;
         possibleSleepIcl = 0;
         floorSync = false;
-        if (bypassOwned) { phase = RestoreChg; dueAt = 0; }
-        else if (fccOwned) { phase = LowerFcc; dueAt = 0; }
+        if (fccOwned) { phase = LowerFcc; dueAt = 0; }
+        else if (bypassOwned) { phase = RestoreChg; dueAt = 0; }
         else if (hvOwned) { phase = LowerHv; dueAt = 0; }
         else { phase = Idle; dueAt = 0; if (detached) resetAttach(); }
     }
@@ -506,7 +506,9 @@ class McaControl {
     void failure(uint64_t now, bool possible) {
         if (phase == RaiseFcc) {
             id = 0;
-            fccFailed = true;
+            if (sleepActive) { abortSleepHandover(now, possible, false); return; }
+            // A refused reduction must remain retryable on a new review.
+            if (!bypassOwned || fccGoal >= fccSet) fccFailed = true;
             phase = Idle;
             return;
         }
@@ -519,8 +521,9 @@ class McaControl {
                 else withdraw(now, possible, false);
             } else {
                 bypassOwned = true;
-                phase = RestoreChg;
-                dueAt = now + 2000;
+                // Never retry an enable on a timer after the pack may have reheated.
+                if (sleepActive) abortSleepHandover(now, possible, false);
+                else phase = Idle;
             }
             return;
         }
@@ -643,6 +646,7 @@ public:
     bool isPumpOp() const { return phase == PumpOp; }
     bool pumpUnresolved() const { return (isPumpOp() && pumpWriteOp) || (pumpDone && pumpDoneWrite); }
     bool settlingHv() const { return phase == AskHv || phase == HvSettle; }
+    bool releasingBypass() const { return phase == SetBypass && !bypassGoal; }
     bool settlingBypass() const { return phase == SetBypass || phase == RestoreChg; }
     bool hvGrace(uint64_t now) const { return hvMv == hvGoalMv && hvConfirmedAt && now >= hvConfirmedAt && now - hvConfirmedAt < 6000u; }
     bool bypassGrace(uint64_t now) const { return bypassChangedAt && now >= bypassChangedAt && now - bypassChangedAt < 4000u; }
@@ -701,7 +705,7 @@ public:
             case PumpOp: return "pump-io";
             case Raise: return "raising";
             case Verify: return "verifying";
-            case RaiseFcc: return "raising-fcc";
+            case RaiseFcc: return fccGoal < fccSet ? "lowering-fcc" : "raising-fcc";
             case SetBypass: return bypassGoal ? "entering-bypass" : "leaving-bypass";
             case AskHv: return hvKind == HvKind::Pps ? "asking-pps" : hvKind == HvKind::FixedPd12 ? "asking-12v" : hvKind == HvKind::Qc ? "asking-qc" : "asking-9v";
             case HvSettle: return hvKind == HvKind::Pps ? "settling-pps" : hvKind == HvKind::FixedPd12 ? "settling-12v" : hvKind == HvKind::Qc ? "settling-qc" : "settling-9v";
@@ -832,6 +836,8 @@ public:
         }
     }
     bool canToggleBypass(const McaDecision &d) const {
+        // An accepted vote consumes the review, even after its ACK clears busy().
+        if (bypassOwned && d.buckOffered) return false;
         // Disable charging before increasing ICL when already near a thermal float.
         return d.wantBypass != bypassOwned && !bypassFailed && (!d.wantBypass || verified >= 500 || d.thermalBypass());
     }
@@ -865,13 +871,16 @@ public:
                 return true;
             }
         }
-        if (canToggleBypass(d)) {
+        // Zero means no FCC vote at a low PD ceiling. canToggleBypass
+        // checks buckOffered separately to reject a consumed review.
+        const bool lower = bypassOwned && !d.wantBypass && d.fcc && d.fcc < fccSet;
+        if (!lower && canToggleBypass(d)) {
             bypassGoal = d.wantBypass;
             phase = SetBypass;
             dueAt = 0;
             return true;
         }
-        if (d.fcc && d.fcc != fccSet && !fccFailed && verified >= 500 && d.fcc >= 500 && d.fcc <= 4000) {
+        if (d.fcc && d.fcc != fccSet && (lower || !fccFailed) && verified >= 500 && d.fcc >= 500 && d.fcc <= 4000) {
             fccGoal = d.fcc;
             phase = RaiseFcc;
             dueAt = 0;

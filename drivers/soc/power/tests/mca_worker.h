@@ -683,6 +683,41 @@ static void shutdownSession() {
 }
 
 static void bypassFailures() {
+    // The actual worker consumes the review before the wire ACK. Neither
+    // that review nor an expired replacement can authorize 0x2003=1.
+    for (unsigned expiry : {0u, 1u, 2u}) {
+        reset();
+        control.syncAfterPump(500, 4000);
+        lastMcaReadings.icl = 500;
+        decision = {"thermal", 1500, 0, true};
+        decision.wantBypass = true;
+        decision.bypassReason = "thermal";
+        exchange(kPropChgEnable, 0);
+        McaDecision resume{"warm", 1500, 0, true};
+        resume.fcc = 1500;
+        decision = resume;
+        exchange(kPropFcc, 1500);
+        assert(decision.buckOffered && !decision.fcc && control.fccCurrent() == 1500);
+        assert(!serviceControl(nowMs, true) && control.isBypassOwned());
+        decision = resume;
+        if (expiry == 1) {
+            raiseUntil = nowMs;
+            assert(!serviceControl(nowMs, true) && control.isBypassOwned());
+            assert(!decision.safe && !strcmp(decision.reason, "expired"));
+        } else if (expiry == 2) {
+            raiseUntil = nowMs + 10;
+            deferCheck = true;
+            submit(kPropChgEnable, 1);
+            nowMs = raiseUntil;
+            assert(!checkWrite(packet, sizeof(packet), 0) && control.isBypassOwned());
+            deferCheck = false;
+            memset(packet, 0, sizeof packet);
+        } else {
+            exchange(kPropChgEnable, 1);
+            assert(!control.isBypassOwned());
+        }
+    }
+
     // Replay the stale mixed grants seen at the floor and immediately after
     // PPS settles. A NACK must consume the grant even inside transition grace.
     for (bool high : {false, true}) {

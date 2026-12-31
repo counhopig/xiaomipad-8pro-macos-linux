@@ -824,7 +824,7 @@ c++ -std=c++17 "${flags[@]}" "$power/tests/mca_policy.cpp" "$OUT/buck.o" -o "$OU
 "$OUT/policy"
 c++ -std=c++20 "${flags[@]}" -I"$power/PianoCharging/include" "$power/tests/piano_buck.cpp" "$OUT/buck.o" -o "$OUT/model"
 "$OUT/model"
-c++ -std=c++17 "${flags[@]}" "$power/tests/mca_control.cpp" -o "$OUT/control"
+c++ -std=c++17 "${flags[@]}" "$power/tests/mca_control.cpp" "$OUT/buck.o" -o "$OUT/control"
 "$OUT/control"
 mkdir -p "$OUT/IOKit"
 touch "$OUT/IOKit/IOLib.h" "$OUT/Sm8750TlmmPins.h"

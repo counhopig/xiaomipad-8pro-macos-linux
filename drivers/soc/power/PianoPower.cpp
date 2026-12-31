@@ -84,6 +84,7 @@ static McaMode mode;
 static bool cpBootOn;
 static McaPump mcaPump;
 static McaReadings lastMcaReadings;
+static McaThermalHistory thermalHistory;
 static bool hasLastMcaReadings;
 static uint32_t lastMcaReadingsGeneration, lastMcaReadingsEvent;
 static uint64_t lastMcaReadingsAt;
@@ -426,6 +427,7 @@ static void reportPolicy(McaDecision result, const McaReadings *m = nullptr,
                          const ChargeRequestSnapshot *reqPtr = nullptr) {
     if (mode == McaMode::Off) return;
     const ChargeRequestSnapshot reqSnap = reqPtr ? *reqPtr : readChargeRequest();
+    if (m && hasLastMcaReadings) thermalHistory.review(uptimeMs(), result);
     if (!m) policy.clearReport();
     if (!result.safe) policy.invalidate();
     if (active() && (control.blocked() || control.recovering())) result.next = 0;
@@ -496,6 +498,17 @@ static void reportPolicy(McaDecision result, const McaReadings *m = nullptr,
             OSString *s = OSString::withCString(value);
             if (s) { d->setObject(key,s); s->release(); }
         };
+        auto history = [&](const char *key, const McaThermalHistory::Source &s) {
+            if (!s.sampled) return;
+            char line[192];
+            snprintf(line, sizeof(line), "pd=%u entries=%u exits=%u durationMs=%llu peakValid=%u "
+                     "peakDeciC=%d enable=%u status=%u", unsigned(s.pd), s.entries, s.exits,
+                     (unsigned long long)s.duration(uptimeMs()), unsigned(s.havePeak), s.peakDeciC,
+                     s.enable, s.status);
+            text(key, line);
+        };
+        history("ThermalBypass", thermalHistory.current);
+        history("PreviousThermalBypass", thermalHistory.previous);
         text("Mode",active() ? "active" : "observe");
         if (active()) {
             text("State",control.state());
@@ -804,6 +817,7 @@ static void dispatch(const Frame &f, uint64_t now) {
 #endif
         int change = sm8750_contract_receive(&c, now, f.bytes, f.size);
 #if PIANO_POWER_USE_BQ27Z561
+        if (prior != c.seq) thermalHistory.observe(now, c);
         mcaPump.observeSource(c);
         if (prior != c.seq) sourceTrace(now,true);
         if (change < 0 || c.notify_pending) busInput.cancel(c);
@@ -1158,6 +1172,7 @@ static const McaReadings *takeBusInput(PbmState &b, InputStatus &input, Sm8750Ch
     if (stable && sample.linked && sample.status_valid && sample.connected && sample.sink &&
         !sample.notify_pending && !sample.connector_event && !sample.quarantined &&
         sm8750_contract_status_fresh(&sample, now)) {
+        thermalHistory.sample(now, sample, m, health);
         lastMcaReadings = m;
         hasLastMcaReadings = true;
         lastMcaReadingsGeneration = sample.generation;

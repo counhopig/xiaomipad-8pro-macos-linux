@@ -389,6 +389,44 @@ static void floatVoltage() {
 }
 
 static void thermalHysteresis() {
+    for (bool unplug : {false, true}) {
+        Rig r;
+        McaThermalHistory history;
+        r.follow(1500, 1450000);
+        r.now += 1ull << 32;
+        auto sample = [&](int temp) {
+            r.health.pack[0].tempDeciC = temp;
+            auto d = r.step(500);
+            assert(d.safe);
+            history.sample(r.now, r.c, r.data, r.health);
+            history.review(r.now, d);
+            r.bypassOwned = d.wantBypass;
+            r.data.enable = !r.bypassOwned;
+            r.data.status = r.bypassOwned ? 6 : 2;
+        };
+        sample(460);
+        ++r.c.generation;
+        sample(431);
+        sample(430);
+        sample(470);
+        sample(450);
+        assert(history.current.entries == 2 && history.current.exits == 1);
+        if (unplug) {
+            r.c.connected = 0;
+            history.observe(r.now + 500, r.c);
+            history.observe(r.now + 600, r.c);
+            r.c.connected = 1;
+        }
+        r.c.pd = 0;
+        r.data.enable = 1;
+        r.data.status = 2;
+        r.health.pack[0].tempDeciC = 310;
+        history.sample(r.now + (unplug ? 800 : 500), r.c, r.data, r.health);
+        const auto &prev = history.previous;
+        assert(prev.entries == 2 && prev.exits == 1 && prev.duration(r.now + 9000) == 2000);
+        assert(prev.peakDeciC == 470 && prev.enable == 0 && prev.status == 6);
+        assert(!history.current.entries && history.current.peakDeciC == 376 && history.current.enable);
+    }
     // A charger pause is tolerated during a transition. An emergency still requires handback.
     for (unsigned source : {0u, 1u, 2u}) {
         for (int temp : {0, 52}) {

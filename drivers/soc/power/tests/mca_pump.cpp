@@ -1641,6 +1641,61 @@ static void hotUnplugSingleFlag() {
         memset(&Bus::reg[PIANO_CP_REG_STAT_FIRST], 0, 10);
     };
 
+    // Online BUSOCP + VBUS_ERRORHI and each individual flag. Preserve the
+    // preceding switching poll, never the stopped converter's 5 mA ADC.
+    for (unsigned flags : {3u, 1u, 2u}) {
+        Session s;
+        s.reach("cc");
+        s.tick();
+        s.tick();
+        char before[320]{};
+        auto check = [&]() {
+            bool seen = false, stat = false, flag = false;
+            s.pump.report([](const char *, unsigned) {}, [&](const char *key, const char *value) {
+                if (!strcmp(key, "LastHealthySwitching")) {
+                    seen = true;
+                    if (!*before) snprintf(before, sizeof(before), "%s", value);
+                    else assert(!strcmp(before, value));
+                }
+                if (!strcmp(key, "FaultStat")) stat = !strcmp(value, "00003e2000");
+                if (!strcmp(key, "FaultFlag"))
+                    flag = !strcmp(value, flags == 3 ? "0080000010" : flags == 1 ? "0080000000" : "0000000010");
+            });
+            assert(seen && (Bus::on() || (stat && flag)));
+        };
+        check();
+        char prefix[64];
+        snprintf(prefix, sizeof(prefix), "ms=%llu ibatTargetMa=", (unsigned long long)s.now);
+        assert(!strncmp(before, prefix, strlen(prefix)));
+        assert(strstr(before, "ibatTargetMa=9600 ibusTargetMa=4800 reqMv=8200 reqMa=4000 ocpMa=6750"));
+        assert(strstr(before, "buckIclMa=0 buckFccMa=500 buckIbusMa=-1 vbusMv=8197") && strstr(before, "ibusMa=1000 voutMv=3900 vbatMv=3900"));
+        assert(strstr(before, "gaugeMv=3900/3900 gaugeMa=600/600"));
+        uint8_t fault[10] = {0, 0, 0x3e, 0x20};
+        if (flags & 1) fault[6] = 0x80;
+        if (flags & 2) fault[9] = 0x10;
+        writeStat(fault);
+        Bus::adc(PIANO_CP_ADC_IBUS, 2);
+        Bus::adc(PIANO_CP_ADC_VBUS, 2609);
+        Bus::adc(PIANO_CP_ADC_VOUT, 3368);
+        Bus::adc(PIANO_CP_ADC_VBAT, 3362);
+        s.packs.pack[0].voltageMv = 4242;
+        s.packs.pack[0].currentMa = 5125;
+        s.packs.pack[1].currentMa = 5169;
+        s.tick();
+        assert(s.latch && !Bus::on() && !s.pump.retryHold());
+        check();
+        clearStat();
+        s.tick(PIANO_CP_GUARD_MS);
+        assert(s.returns == 1 && s.latch && strstr(s.pump.traceText(), "handback-5v-ok"));
+        check();
+        s.source.connected = s.source.sink = 0;
+        s.sample.uv = s.sample.ua = 0;
+        s.tick();
+        s.tick(3000);
+        assert(!s.latch);
+        check();
+    }
+
     // 1. Cuktech 47 W hot unplug (st=0000222000, fl=0000000008, VBUS=165 mV):
     //    VBUS_ERRORLO alone must be ignored as hw-detach-ignored so replug starts a 2nd session.
     {

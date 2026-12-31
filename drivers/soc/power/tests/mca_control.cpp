@@ -453,6 +453,95 @@ static void bypass() {
     assert(thermal.ctl.canToggleBypass(hold) && thermal.ctl.offer(hold));
     sendProp(thermal, kPropChgEnable, 0);
     assert(thermal.reply() && thermal.ctl.isBypassOwned() && thermal.ctl.expected() == 100);
+    auto paused = [&](unsigned fcc) {
+        Supply t;
+        t.follow(500);
+        McaDecision charge{"charge", 1500, 0, true};
+        charge.fcc = fcc;
+        assert(t.ctl.offer(charge));
+        sendProp(t, kPropFcc, fcc);
+        assert(t.reply() && t.ctl.fccCurrent() == fcc);
+        charge.wantBypass = true;
+        charge.bypassReason = "thermal";
+        charge.fcc = 0;
+        assert(t.ctl.offer(charge));
+        sendProp(t, kPropChgEnable, 0);
+        assert(t.reply() && t.ctl.isBypassOwned());
+        return t;
+    };
+    McaDecision warm{"warm", 1500, 0, true};
+    warm.fcc = 1500;
+    auto consumed = warm;
+    consumed.fcc = 0;
+    consumed.buckOffered = true;
+    for (unsigned target : {1500u, 4000u}) {
+        auto t = paused(1500);
+        auto resume = warm;
+        resume.fcc = target;
+        assert(t.ctl.offer(resume));
+        sendProp(t, kPropChgEnable, 1);
+        assert(t.reply() && !t.ctl.isBypassOwned());
+    }
+    {
+        auto t = paused(4000);
+        t.ctl.beginSleepHandover({true, false, 500, 1500, "sleep-pd-5v"}, t.now);
+        sendProp(t, kPropFcc, 1500);
+        assert(t.reply() && t.ctl.isBypassOwned());
+        sendProp(t, kPropChgEnable, 1);
+        assert(t.reply() && t.ctl.sleepHandedOver());
+    }
+    enum Case { Ack, Nack, Timeout, Expired, Reheat, Unplug, Critical, Sleep, SleepNack };
+    for (auto test : {Ack, Nack, Timeout, Expired, Reheat, Unplug, Critical, Sleep, SleepNack}) {
+        auto t = paused(4000);
+        assert(t.ctl.offer(warm));
+        sendProp(t, kPropFcc, 1500);
+        assert(t.ctl.isBypassOwned() && t.ctl.fccCurrent() == 4000 && !t.ctl.offer(warm));
+        if (test == Sleep || test == SleepNack) {
+            t.ctl.beginSleepHandover({false, false, 500, 500, "sleep-thermal-bypass"}, t.now);
+            assert(t.reply(0, test == SleepNack));
+            if (test == Sleep) {
+                sendProp(t, kPropFcc, 500);
+                assert(t.reply() && t.ctl.sleepHandedOver());
+                t.ctl.noteWake();
+                assert(t.ctl.isBypassOwned());
+                continue;
+            }
+            assert(t.ctl.sleepFaulted());
+        } else if (test == Unplug || test == Critical || test == Expired) {
+            if (test == Unplug) t.ctl.noteDetach();
+            t.ctl.withdraw(t.now, test != Expired, test == Unplug);
+            assert(!t.reply());
+        }
+        if (test == SleepNack || test == Unplug || test == Critical || test == Expired) {
+            t.restore(500);
+            assert(t.ctl.isBypassOwned());
+            sendProp(t, kPropFcc, 500);
+            assert(t.reply());
+            sendProp(t, kPropChgEnable, 1);
+            assert(t.reply() && !t.ctl.dirty());
+            continue;
+        }
+        if (test == Timeout) {
+            t.now += 3000;
+            t.ctl.expire(t.now, true);
+            assert(!t.reply());
+        } else assert(t.reply(0, test == Nack));
+        assert(!t.ctl.busy() && t.ctl.isBypassOwned() && !t.ctl.offer(consumed));
+        if (test == Nack || test == Timeout) {
+            assert(t.ctl.fccCurrent() == 4000 && t.ctl.offer(warm));
+            sendProp(t, kPropFcc, 1500);
+            assert(t.reply() && !t.ctl.offer(consumed));
+        }
+        assert(t.ctl.fccCurrent() == 1500 && !t.ctl.due(t.now));
+        if (test == Reheat) {
+            auto hot = hold;
+            hot.next = 0;
+            assert(!t.ctl.offer(hot) && t.ctl.isBypassOwned());
+        }
+        assert(t.ctl.offer(warm));
+        sendProp(t, kPropChgEnable, 1);
+        assert(t.reply() && !t.ctl.isBypassOwned());
+    }
     Supply nack;
     assert(nack.ctl.offer(hold));
     sendProp(nack, kPropChgEnable, 0);
@@ -1341,6 +1430,61 @@ static void sleepHandoverPolicy() {
     auto h = mkHealth();
     auto t = computeSleepHandover(pdC, &pdM, &h, 3000u, true, false, false, false, false, false, false, false, false);
     assert(t.allowCharge && !t.faultWithdraw && t.iclMa == 3000u && t.fccMa == 3000u);
+    // A 5 V / 1 A PD supply is already at its ceiling after sleep. A
+    // fresh zero FCC vote must still allow thermal bypass to end.
+    {
+        Supply s;
+        McaPolicy policy;
+        UsbcPanState port{};
+        port.subscribed = 1;
+        auto c = pdC;
+        c.initialized = 1;
+        c.enabled = 0xd8050000;
+        c.status_flags = 11u << 16;
+        c.source_pdo[0] = piano_contract_firmware_pdo_word(5000, 5000, 1000);
+        c.rdo = (1u << 28) | (100u << 10) | 100u;
+        c.protocol = SM8750_CONTRACT_FIXED;
+        c.object = 1;
+        c.mv = 5000;
+        c.ma = c.source_ma = 1000;
+        auto m = pdM;
+        m.uv = 5000000;
+        m.icl = m.aicl = 1000;
+        m.ua = 600000;
+        auto packs = h;
+        auto plan = computeSleepHandover(c, &m, &packs, extractFixed5vMa(c, nullptr),
+                                         true, false, false, false, false, false, false, false, false);
+        assert(plan.allowCharge && plan.fccMa == 1000 && plan.iclMa == 1000);
+        s.ctl.beginSleepHandover(plan, s.now);
+        auto ack = [&](uint32_t property, uint32_t value) {
+            uint32_t prop, val;
+            sendOp(s, prop, val);
+            assert(prop == property && val == value && s.reply(value));
+        };
+        ack(kPropFcc, 1000);
+        ack(kPropIcl, 1000);
+        assert(s.ctl.sleepHandedOver());
+        s.ctl.noteWake();
+        assert(s.ctl.expected() == 1000 && s.ctl.fccCurrent() == 1000);
+        auto review = [&](int temp) {
+            packs.pack[0].tempDeciC = temp;
+            s.now += 2000;
+            c.updated_ms = s.now;
+            ++c.seq;
+            return policy.evaluate(c, port, m, packs, s.now, s.ctl.expected(), 0, false,
+                                   nullptr, false, false, false, HvKind::None, false, s.ctl.isBypassOwned());
+        };
+        auto hot = review(460);
+        assert(hot.thermalBypass() && s.ctl.offer(hot));
+        ack(kPropChgEnable, 0);
+        m.enable = 0;
+        m.status = 6;
+        auto cool = review(430);
+        assert(cool.safe && !cool.wantBypass && !cool.fcc && !cool.next && !cool.buckOffered);
+        assert(s.ctl.offer(cool));
+        ack(kPropChgEnable, 1);
+        assert(!s.ctl.isBypassOwned() && s.ctl.fccCurrent() == 1000);
+    }
     // A fresh sleep snapshot can precede the next active policy review.
     auto reduced = pdM;
     reduced.fv = 4520;

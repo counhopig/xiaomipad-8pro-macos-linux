@@ -129,7 +129,9 @@ static uint64_t pumpDeadline(uint64_t now, uint32_t prop, uint32_t val) {
 static int sendControl(const uint8_t *p, unsigned n) {
     const bool write = pbat_le32(p+8) == 2;
     const uint32_t prop = pbat_le32(p+12), val = pbat_le32(p+20);
-    const bool raise = write && !isFloorWrite(prop, val);
+    // A reviewed enable must expire with its grant even though emergency
+    // RestoreChg uses the same wire value on the independent floor ticket.
+    const bool raise = write && (control.releasingBypass() || !isFloorWrite(prop, val));
     IOLockLock(runtime.lock);
     bool valid = runtime.up && runtime.epoch == session.epoch;
     // Lower inherits the Inspect window. Only a new Inspect under the
@@ -303,7 +305,8 @@ static bool serviceControl(uint64_t now, bool ready) {
     // A fresh grant cannot authorize a previous decision's deferred write. If a send
     // was already possible, keep its accounting but bar retry after an 'again' callback.
     const bool invalidVote = !sleepMode && !control.isPumpOp() && control.writing() &&
-        !isFloorWrite(control.targetProp(), control.target()) && (!permit || !decision.buckOffered);
+        (control.releasingBypass() || !isFloorWrite(control.targetProp(), control.target())) &&
+        (!permit || !decision.buckOffered);
     if (invalidVote && possible) runtime.ticket.until = 0;
     const bool unsafe = decision.mustWithdraw(inTransition(now), stale) || (invalidVote && !possible);
     // An incomplete refresh can replace the verdict but keep the last complete sample.

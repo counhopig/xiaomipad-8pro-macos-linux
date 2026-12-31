@@ -513,6 +513,7 @@ class McaPump {
     McaPumpOffer offer_{};
     uint32_t peakBusMw_ = 0, peakVbusMv_ = 0, peakIbusMa_ = 0;
     int32_t peakIbatMa_ = 0;
+    char lastSwitching_[320]{};
 
     // Pending MCA operations serialized through McaControl::PumpOp
     uint32_t wantIcl_ = 0xffffffffu, wantFcc_ = 0xffffffffu;
@@ -1515,6 +1516,21 @@ public:
         // Check mayStart before deciding (never start 2:1 pump while host holds 12 V Fixed PD)
         mayStartCached_ = !hwLatch_.latched && hostHvMv_ <= 10000u && piano_cp_may_start(&cfg_, &y, &drv_, &st_) != 0;
 
+        // Pair the poll with the settings *before* regulation changes them.
+        if (sameSession && connected && healthy && ioOk && hw_.switching() && drv_.switching &&
+            drv_.stat_valid && !drv_.faults && !drv_.lost && drv_.adc.valid && y.gauges_valid &&
+            poll == Sc8541Hw::PollResult::Quiet && !hwLatch_.latched) {
+            const auto &adc = drv_.adc;
+            snprintf(lastSwitching_, sizeof(lastSwitching_),
+                     "ms=%llu ibatTargetMa=%u ibusTargetMa=%u reqMv=%u reqMa=%u ocpMa=%u "
+                     "buckIclMa=%u buckFccMa=%u buckIbusMa=%d vbusMv=%d ibusMa=%d voutMv=%d "
+                     "vbatMv=%d gaugeMv=%d/%d gaugeMa=%d/%d",
+                     (unsigned long long)now, st_.ibat_target_ma, st_.ibus_target_ma, st_.req_mv, st_.req_ma,
+                     drv_.busocp_ma, setIcl_, setFcc_, y.buck_ibus_valid ? int(y.buck_ibus_ma) : -1,
+                     adc.vbus_mv, adc.ibus_ma, adc.vout_mv, adc.vbat_mv, a.voltageMv, b.voltageMv,
+                     a.currentMa, b.currentMa);
+        }
+
         const uint8_t was = st_.state;
         const auto oldOcp = st_.busocp_ma;
         const auto oldSet = st_.busocp_set;
@@ -1762,6 +1778,7 @@ public:
         put("IbatTargetMa", plan_.ibat_target_ma);
         put("IbusTargetMa", plan_.ibus_target_ma);
         put("BusOcpMa", hw_.busOcpMa());
+        if (*lastSwitching_) text("LastHealthySwitching", lastSwitching_);
         put("PeakBusMw", peakBusMw_);
         put("PeakVbusMv", peakVbusMv_);
         put("PeakIbusMa", peakIbusMa_);

@@ -131,6 +131,54 @@ struct McaDecision {
     // removed. Never enter a cycle of raising, sagging and retrying.
     static McaDecision inhibit(const char *reason) { return {reason,0,0,false,true}; }
 };
+// Count thermal policy transitions separately from the firmware readings.
+// An RDO renegotiation changes contract generation without changing sources.
+struct McaThermalHistory {
+    struct Source {
+        uint64_t elapsed = 0, since = 0;
+        unsigned entries = 0, exits = 0, enable = 0, status = 0;
+        int peakDeciC = 0;
+        bool sampled = false, havePeak = false, holding = false, pd = false;
+
+        uint64_t duration(uint64_t now) const {
+            return elapsed + (holding && now >= since ? now - since : 0);
+        }
+    } current, previous;
+
+    void observe(uint64_t now, const Sm8750ChargeContract &c) {
+        if (!c.status_valid || !current.sampled) return;
+        if (c.connected && c.sink && current.pd == bool(c.pd)) return;
+        previous = current;
+        previous.elapsed = current.duration(now);
+        previous.holding = false; // Detach closes the interval without claiming a cool recovery.
+        current = {};
+    }
+    void sample(uint64_t now, const Sm8750ChargeContract &c, const McaReadings &m, const McaProtection &h) {
+        observe(now, c);
+        if (!c.status_valid || !c.connected || !c.sink) return;
+        current.sampled = true;
+        current.pd = c.pd;
+        current.enable = m.enable;
+        current.status = m.status;
+        for (const auto &p : h.pack) {
+            if (!p.ok || bq27z561::hasSentinel(p) || (p.status & bq27z561::kStatusInit)) continue;
+            if (!current.havePeak || p.tempDeciC > current.peakDeciC) current.peakDeciC = p.tempDeciC;
+            current.havePeak = true;
+        }
+    }
+    void review(uint64_t now, const McaDecision &d) {
+        if (!current.sampled || !d.safe || current.holding == d.thermalBypass()) return;
+        if (current.holding) {
+            current.elapsed = current.duration(now);
+            ++current.exits;
+        } else {
+            current.since = now;
+            ++current.entries;
+        }
+        current.holding = d.thermalBypass();
+    }
+};
+
 class McaPolicy {
     bool primed = false, held = false, thermalHold = false, manualBypassLow = false;
     uint32_t generation = 0, seq = 0, limit = 0;
