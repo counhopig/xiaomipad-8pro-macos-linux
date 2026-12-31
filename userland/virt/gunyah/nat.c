@@ -18,7 +18,7 @@ static void input(int guest, struct mapping *map, uint64_t now)
     if (nat_frame(frame, &len, NAT_MAX) == NAT_REPLY)
         send(guest, frame, len, MSG_DONTWAIT);
     else
-        udp_out(map, frame, len, now);
+        udp_out(map, frame, len, now, guest);
 }
 
 int nat_loop(int guest, int (*stop)(void))
@@ -47,8 +47,11 @@ int nat_loop(int guest, int (*stop)(void))
         for (int i = 0; i < UDP_SLOTS; i++) {
             struct mapping *m = &map[i];
             if (m->fd < 0) continue;
-            if (now - m->last >= 60000000000ULL ||
-                (p[i + 1].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            int error = p[i + 1].revents & (POLLERR | POLLHUP | POLLNVAL);
+            if (i >= UDP_PEERS) {
+                int failed = error || now - m->last >= 5000000000ULL;
+                if (failed || p[i + 1].revents & POLLIN) dns_in(m, guest, failed);
+            } else if (error || now - m->last >= 60000000000ULL) {
                 close(m->fd);
                 m->fd = -1;
             } else if (p[i + 1].revents & POLLIN)

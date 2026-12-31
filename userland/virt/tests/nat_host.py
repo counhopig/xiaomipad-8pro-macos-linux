@@ -303,6 +303,13 @@ void test_peer(struct sockaddr_in *peer)
     peer->sin_port = htons(ports[port - 7007]);
 }
 
+struct sockaddr_in test_resolver(void)
+{
+    if (tick == 125) return (struct sockaddr_in){0};
+    return (struct sockaddr_in){.sin_family = AF_INET, .sin_port = htons(ports[0]),
+                                .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+}
+
 static int count(void)
 {
     int n = 0;
@@ -424,6 +431,92 @@ def relay(exe, guest, child, ctrl, command, a, b):
         barrier()
         assert tick(119) == base + 64
         assert outbound(a, b"reuse") == first
+
+        def dns(data, sport=4053):
+            guest.send(packet(data, sport, RIP, 53))
+
+        def expect(data, sport=4053):
+            assert guest.recv(2048) == reverse(data, sport, RIP, 53)
+
+        def header(flags=0x100, answers=0, additional=0, tx=0x1234):
+            return pack("!6H", tx, flags, 1, answers, 0, additional)
+
+        def ask(query):
+            dns(query)
+            data, addr = a.recvfrom(2048)
+            assert data[2:] == query[2:]
+            return data[:2], addr
+
+        local = b"\x07GaTeWaY\x05PiAnO\0"
+        domain = b"\x03www\x07example\0"
+        inet = pack("!HH", 1, 1)
+        question = domain + inet
+        rr = pack("!HHHIH", 0xc00c, 1, 1, 0, 4)
+        query = header() + question
+        dns(header() + local + inet)
+        expect(header(0x8180, 1) + local + inet + rr + RIP)
+        v6 = local + pack("!HH", 28, 1)
+        dns(header() + v6)
+        expect(header(0x8180) + v6)
+        for bad in ([query[:i] for i in range(len(query))] +
+                    [replace(query, i, pack("!H", val)) for i, val in
+                     [(2, 0x8100), (2, 0x900), (4, 0), (4, 2), (6, 1), (8, 1), (10, 1)]] +
+                    [header() + local + inet[:-1] + b"\x03",
+                     header() + b"\xc0\x0c" + inet,
+                     header() + bytes([192]) + bytes(193) + inet,
+                     header() + b"\x40" + bytes(65) + inet,
+                     header() + (b"\x3f" + bytes(63)) * 4 + b"\0" + inet]):
+            dns(bad)
+            barrier()
+        assert tick(119) == base + 64
+
+        tx, addr = ask(query)
+        good = header(0x8180, 1) + question + rr + PUBLIC
+        forged = tx + header(0x8183)[2:] + question
+        b.sendto(forged, addr)
+        a.sendto(bytes([tx[0] ^ 1]) + forged[1:], addr)
+        a.sendto(replace(forged, 13, b"x"), addr)
+        a.sendto(replace(forged, len(forged) - 3, b"\x1c"), addr)
+        a.sendto(tx + query[2:], addr)
+        a.sendto(tx + good[2:], addr)
+        expect(good)
+        tx, addr = ask(query)
+        nx = header(0x8183) + question
+        a.sendto(tx + nx[2:], addr)
+        expect(nx)
+
+        for advertised, length, truncated in [(0, 513, True), (600, 601, True),
+                                              (4096, 1232, False), (4096, 1400, True)]:
+            opt = pack("!BHHIH", 0, 41, advertised, 0, 0)
+            tx, addr = ask(header(additional=1) + question + opt if advertised else query)
+            padding = length - len(query) - 12
+            reply = (header(0x8180, 1) + question +
+                     pack("!HHHIH", 0xc00c, 65280, 1, 0, padding) + bytes(padding))
+            a.sendto(tx + reply[2:], addr)
+            expect(header(0x8380) + question if truncated else reply)
+
+        # Saturate DNS independently of all 64 existing public UDP mappings.
+        for i in range(32):
+            dns(query, 5000 + i)
+            assert a.recvfrom(2048)[0][2:] == query[2:]
+        failure = header(0x8182) + question
+        dns(query)
+        expect(failure)
+        tick(123)
+        barrier()
+        assert tick(123) == base + 96
+        tick(124)
+        assert {guest.recv(2048) for _ in range(32)} == {
+            reverse(failure, 5000 + i, RIP, 53) for i in range(32)}
+        assert tick(124) == base + 64
+        assert outbound(a, b"reuse") == first
+        tick(125)
+        dns(query)
+        expect(failure)
+        barrier()
+        assert tick(125) == base + 64
+        tick(126)
+        ask(query)  # Stop with a pending request. Helper checks all fds on exit.
         ctrl.send(b"\xff")
         assert proc.wait(timeout=3) == 0
     finally:
@@ -436,10 +529,11 @@ with TemporaryDirectory() as tmp, ExitStack() as stack:
     exe = Path(tmp) / "loop"
     run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
          "-fno-sanitize-recover=all", "-DNAT_TEST", "-Dpoll=test_poll", "-Dclock_gettime=test_clock", "-I", src,
-         *(src / name for name in ("frame.c", "dhcp.c", "nat.c", "udp.c")),
+         *(src / name for name in ("frame.c", "dhcp.c", "nat.c", "udp.c", "dns.c")),
          "-x", "c", "-", "-o", exe], input=LOOP.encode(), check=True)
     sockets = [*socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM),
                *socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM),
                *(socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2))]
     relay(exe, *(stack.enter_context(s) for s in sockets))
 print("gh-nat passed connected UDP relay, filtering, expiry, capacity and teardown")
+print("gh-nat passed DNS local records, relay, filtering, truncation and expiry")

@@ -18,14 +18,21 @@ enum { DHCP_SIZE = 300 };
 const uint8_t *nat_dhcp(uint8_t *boot, size_t n, size_t capacity);
 
 // Stage 13c. One fixed guest, 64 connected UDP peers, 60 seconds idle.
-enum { UDP_SLOTS = 64, UDP_HEADER = NAT_ETH + 28 };
+enum { UDP_PEERS = 64, UDP_SLOTS = UDP_PEERS + 32, UDP_HEADER = NAT_ETH + 28 };
 struct mapping {
+    uint8_t query[12 + 255 + 4]; // Original header and uncompressed question
+    uint16_t end, limit, id;
     int fd;
     uint64_t last;
     uint8_t tuple[8]; // remote address, guest port, remote port in wire order
 };
-void udp_out(struct mapping *map, const uint8_t *frame, size_t len, uint64_t now);
+void udp_out(struct mapping *map, uint8_t *frame, size_t len, uint64_t now, int guest);
 void udp_in(struct mapping *m, int guest, uint64_t now);
+struct sockaddr_in;
+int udp_connect(struct sockaddr_in peer);
+void udp_reply(struct mapping *m, int guest, const uint8_t *data, size_t size);
+void dns_out(struct mapping *slots, int guest, uint8_t *key, size_t n, uint64_t now);
+void dns_in(struct mapping *m, int guest, int failed);
 // Caller owns the connected Unix datagram endpoint.
 int nat_loop(int guest, int (*stop)(void));
 

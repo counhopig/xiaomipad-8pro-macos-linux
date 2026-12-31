@@ -40,6 +40,11 @@ static int open_peer(const uint8_t *key)
     extern void test_peer(struct sockaddr_in *);
     test_peer(&peer);
 #endif
+    return udp_connect(peer);
+}
+
+int udp_connect(struct sockaddr_in peer)
+{
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return -1;
     if (fcntl(fd, F_SETFL, O_NONBLOCK) ||
@@ -64,7 +69,7 @@ static uint16_t sum(const uint8_t *p, size_t n, uint32_t acc)
     return (uint16_t)~acc;
 }
 
-void udp_out(struct mapping *map, const uint8_t *frame, size_t len, uint64_t now)
+void udp_out(struct mapping *map, uint8_t *frame, size_t len, uint64_t now, int guest)
 {
     static const uint8_t link[] = {2,0,0,0,0,2, 2,0,0,0,0,3, 8,0};
     if (len < UDP_HEADER || len > NAT_MAX || memcmp(frame, link, NAT_ETH)) return;
@@ -75,11 +80,16 @@ void udp_out(struct mapping *map, const uint8_t *frame, size_t len, uint64_t now
         n < 8 || n + 20 != word(ip + 2) || NAT_ETH + 20 + n > len ||
         memcmp(ip + 12, guest_ip, 4) || sum(ip, 20, 0) ||
         !word(udp) || !word(udp + 2) ||
-        (word(udp + 6) && sum(ip + 12, n + 8, 17 + n)) || !allowed(key))
+        (word(udp + 6) && sum(ip + 12, n + 8, 17 + n)))
         return;
+    if (!memcmp(key, router_ip, 4) && word(udp + 2) == 53) {
+        dns_out(map + UDP_PEERS, guest, frame + NAT_ETH + 16, n - 8, now);
+        return;
+    }
+    if (!allowed(key)) return;
 
     struct mapping *m = NULL;
-    for (int i = 0; i < UDP_SLOTS; i++) {
+    for (int i = 0; i < UDP_PEERS; i++) {
         if (map[i].fd < 0) m = &map[i];
         else if (!memcmp(map[i].tuple, key, 8)) {
             m = &map[i];
@@ -108,11 +118,18 @@ static void put(uint8_t *p, uint16_t value)
 
 void udp_in(struct mapping *m, int guest, uint64_t now)
 {
-    uint8_t frame[NAT_MAX + 1] = {2,0,0,0,0,3, 2,0,0,0,0,2, 8,0, 0x45};
-    uint8_t *ip = frame + NAT_ETH, *udp = ip + 20;
-    ssize_t size = recv(m->fd, udp + 8, sizeof frame - UDP_HEADER, 0);
+    uint8_t data[NAT_MAX - UDP_HEADER + 1];
+    ssize_t size = recv(m->fd, data, sizeof data, 0);
     if (size < 0 || size > NAT_MAX - UDP_HEADER) return;
     m->last = now;
+    udp_reply(m, guest, data, size);
+}
+
+void udp_reply(struct mapping *m, int guest, const uint8_t *data, size_t size)
+{
+    uint8_t frame[NAT_MAX + 1] = {2,0,0,0,0,3, 2,0,0,0,0,2, 8,0, 0x45};
+    uint8_t *ip = frame + NAT_ETH, *udp = ip + 20;
+    memcpy(udp + 8, data, size);
     size_t n = size + 8;
     put(ip + 2, 20 + n);
     ip[8] = 64;
