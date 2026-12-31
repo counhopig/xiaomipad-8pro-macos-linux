@@ -3,6 +3,7 @@
 #include "../GuestTree.h"
 #include "../../../drivers/soc/virt/Sm8750GunyahNamed.h"
 #include <errno.h>
+#include <stdatomic.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/stat.h>
@@ -21,12 +22,29 @@ static uint8_t parcel[2 * unit];
 static uint32_t client;
 static sigset_t signals;
 static int hvc;
+static int termination_signal;
 static int stopped, wakeup[2] = {-1, -1};
 
+// One best-effort write, even when stderr shares a full pipe with stdout.
+static int report(const char *step, unsigned long long code)
+{
+    static atomic_flag sent = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set(&sent)) return 1;
+    char line[160];
+    int n = snprintf(line, sizeof line, "gh-linux: %s (%#llx)\n", step, code);
+    int flags = fcntl(STDERR_FILENO, F_GETFL);
+    if (flags < 0 || fcntl(STDERR_FILENO, F_SETFL, flags | O_NONBLOCK)) return 1;
+    if (n > 0 && (size_t)n < sizeof line) (void)write(STDERR_FILENO, line, (size_t)n);
+    (void)fcntl(STDERR_FILENO, F_SETFL, flags);
+    return 1;
+}
+static int check(const char *step, int rc) { return rc && report(step, (unsigned)rc); }
+#define SYS(call) ((call) < 0 && report(#call, errno))
+#define LOAD(fd, dst, len) (errno = 0, read(fd, dst, len) == (len) || !report("read " #fd, errno ? errno : EIO))
 static off_t regular_size(int fd)
 {
     struct stat st;
-    return fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) ? st.st_size : 0;
+    return !SYS(fstat(fd, &st)) && S_ISREG(st.st_mode) ? st.st_size : 0;
 }
 
 static int prepare(uint8_t *mem, off_t n)
@@ -49,10 +67,10 @@ static int transmit(const uint8_t *data, size_t bytes)
     while (bytes) {
         ssize_t n = write(STDOUT_FILENO, data, bytes);
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (poll(fds, 2, -1) < 0 || fds[1].revents) return 0;
+            if (SYS(poll(fds, 2, -1)) || fds[1].revents) return 0;
             continue;
         }
-        if (n <= 0) return 0;
+        if (n <= 0) return !report("stdout", n ? errno : EIO);
         data += n;
         bytes -= (size_t)n;
     }
@@ -64,9 +82,9 @@ static int transmit(const uint8_t *data, size_t bytes)
 static int run(void)
 {
     struct Sm8750GunyahEvent e = {0};
-    while (!gh_run(client, 0, &e)) {
+    while (!check("Run", gh_run(client, 0, &e))) {
         if (e.event == kSm8750GunyahEventNone) continue;
-        if (e.event == kSm8750GunyahEventExit) return e.value == kSm8750GunyahExitOff;
+        if (e.event == kSm8750GunyahEventExit) return e.value == kSm8750GunyahExitOff || !report("RM exit", e.value);
         if (hvc && e.address >= GUEST_VIRTIO && e.address < GUEST_VIRTIO + 4096) {
             if (!access_console(&e)) break;
             continue;
@@ -79,6 +97,7 @@ static int run(void)
             e.value = 0;
         } else break;
     }
+    report("MMIO event", e.event);
     return 0;
 }
 
@@ -88,7 +107,8 @@ static void *wait_stop(void *unused)
     (void)unused;
     int sig = 0, error = sigwait(&signals, &sig);
     close(wakeup[1]);
-    stopped = !gh_stop(client) && !error && sig == SIGUSR1;
+    stopped = !check("Stop", gh_stop(client)) && !check("sigwait", error);
+    if (!error && sig != SIGUSR1) termination_signal = sig;
     return NULL;
 }
 
@@ -98,22 +118,23 @@ static int serve(uint8_t *mem, pthread_t waiter, int flags)
     console.shared = &shared;
     pthread_t reader;
     int started = 0, ok = 0;
-    int connected = hvc && !pipe(kick);
+    int connected = hvc && !SYS(pipe(kick));
     if (!hvc || connected) {
         if (!hvc || (!fcntl(kick[0], F_SETFL, O_NONBLOCK) &&
                      !fcntl(kick[1], F_SETFL, O_NONBLOCK) &&
                      !fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) &&
-                     !pthread_create(&reader, NULL, receive, NULL))) {
+                     !check("pthread_create reader", pthread_create(&reader, NULL, receive, NULL)))) {
             started = hvc;
             ok = run();
         }
+        else report("console fcntl", errno);
     }
     pthread_kill(waiter, SIGUSR1);
-    if (started && pthread_join(reader, NULL)) ok = 0;
+    if (started && check("pthread_join reader", pthread_join(reader, NULL))) ok = 0;
     if (connected) {
         close(kick[0]);
         close(kick[1]);
-        if (fcntl(STDIN_FILENO, F_SETFL, flags)) ok = 0;
+        if (SYS(fcntl(STDIN_FILENO, F_SETFL, flags))) ok = 0;
     }
     return ok && !failed;
 }
@@ -122,61 +143,64 @@ static int boot(int image, int archive)
 {
     off_t bytes = regular_size(image), n = regular_size(archive);
     uint64_t header[8];
-    if (bytes < 64 || bytes > dt || n <= 0 || n > ram - initrd || read(image, header, 64) != 64 ||
+    if (bytes < 64 || bytes > dt || n <= 0 || n > ram - initrd || !LOAD(image, header, 64) ||
         memcmp(&header[7], "ARM\x64", 4) || header[1] || header[2] < (uint64_t)bytes ||
-        header[2] > dt || (header[3] & 1)) return 1;
+        header[2] > dt || (header[3] & 1)) return report("Image header or initramfs size", EINVAL);
     sigemptyset(&signals);
     sigaddset(&signals, SIGINT);
     sigaddset(&signals, SIGTERM);
     sigaddset(&signals, SIGUSR1);
-    if (pthread_sigmask(SIG_BLOCK, &signals, NULL) || signal(SIGPIPE, SIG_IGN) == SIG_ERR) return 1;
+    if (check("pthread_sigmask signals", pthread_sigmask(SIG_BLOCK, &signals, NULL))) return 1;
     void *hole = mmap(NULL, ram + unit, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (hole == MAP_FAILED || munmap(hole, ram + unit)) return 1;
+    if (hole == MAP_FAILED || munmap(hole, ram + unit)) return report("map RAM", errno);
     uintptr_t address = ((uintptr_t)hole + unit - 1) & ~(uintptr_t)(unit - 1);
     int rc = gh_open(&client);
     if (rc) {
-        fprintf(stderr, "Need type 1 Gunyah driver and hypervisor entitlement (%#x)\n", (unsigned)rc);
+        report("Open type 1 Gunyah (hypervisor entitlement)", (unsigned)rc);
         return 1;
     }
     int ok = 0;
-    if (!gh_create(client, ram, address)) {
+    if (!check("Create", gh_create(client, ram, address))) {
         uint64_t cpus = 0;
         pthread_t waiter;
         int flags = fcntl(STDOUT_FILENO, F_GETFL);
+        if (flags < 0) report("stdout F_GETFL", errno);
         int in = hvc ? fcntl(STDIN_FILENO, F_GETFL) : 0;
         uint8_t *mem = (uint8_t *)address;
         memcpy(mem, header, 64);
-        if (flags >= 0 && in >= 0 && read(image, mem + 64, bytes - 64) == bytes - 64 &&
-            read(archive, mem + initrd, n) == n && prepare(mem, n) &&
-            !gh_start(client, parcel, sizeof parcel, &cpus) && cpus == 1 &&
-            !pipe(wakeup) && !pthread_create(&waiter, NULL, wait_stop, NULL)) {
-            if (!fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK))
+        if (flags >= 0 && (in >= 0 || !report("stdin F_GETFL", errno)) && LOAD(image, mem + 64, bytes - 64) &&
+            LOAD(archive, mem + initrd, n) && (prepare(mem, n) || !report("build_tree", EINVAL)) &&
+            !check("Start", gh_start(client, parcel, sizeof parcel, &cpus)) && (cpus == 1 || !report("Start CPUs", cpus)) &&
+            !SYS(pipe(wakeup)) && !check("pthread_create waiter", pthread_create(&waiter, NULL, wait_stop, NULL))) {
+            if (!SYS(fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK)))
                 ok = serve(mem, waiter, in);
             else pthread_kill(waiter, SIGUSR1);
-            if (fcntl(STDOUT_FILENO, F_SETFL, flags)) ok = 0;
-            if (pthread_join(waiter, NULL) || !stopped) ok = 0;
+            if (check("pthread_join waiter", pthread_join(waiter, NULL)) || !stopped) ok = 0;
+            else if (check("termination signal", termination_signal)) ok = 0;
+            if (SYS(fcntl(STDOUT_FILENO, F_SETFL, flags))) ok = 0;
         } else {
             if (wakeup[1] >= 0) close(wakeup[1]);
             gh_stop(client);
         }
         if (wakeup[0] >= 0) close(wakeup[0]);
-        if (munmap((void *)address, ram)) ok = 0;
+        if (SYS(munmap((void *)address, ram))) ok = 0;
     }
-    if (gh_close(client)) ok = 0;
+    if (check("Close", gh_close(client))) ok = 0;
     return !ok;
 }
 
 int main(int argc, char **argv)
 {
+    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) return report("signal SIGPIPE", errno);
     hvc = argc == 4 && !strcmp(argv[3], "--console");
     if (argc != 3 && !hvc) {
-        fprintf(stderr, "Usage: %s Image initramfs [--console]\n", argv[0]);
+        report("Usage: gh-linux Image initramfs [--console]", EINVAL);
         return 2;
     }
     int image = open(argv[1], O_RDONLY | O_NONBLOCK);
-    if (image < 0) return 1;
+    if (image < 0) return report("open Image", errno);
     int archive = open(argv[2], O_RDONLY | O_NONBLOCK);
-    int rc = boot(image, archive);
+    int rc = archive < 0 ? report("open initramfs", errno) : boot(image, archive);
     if (archive >= 0) close(archive);
     close(image);
     return rc;

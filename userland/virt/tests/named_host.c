@@ -9,9 +9,13 @@ static int track_unmap(void *addr, size_t len);
 #include <pthread.h>
 static int spawn(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 #define pthread_create spawn
+#include <signal.h>
+static int notify_waiter(pthread_t, int);
+#define pthread_kill notify_waiter
 #define main launch
 #include "../gunyah/linux.c"
 #undef main
+#undef pthread_kill
 #undef pthread_create
 #undef munmap
 #include <assert.h>
@@ -25,6 +29,16 @@ static int opens, releases, closes, creates, starts, runs, rings;
 static atomic_int stops;
 static uint8_t *mapping;
 #define IS(name) (!strcmp(mode, name))
+
+static int notify_waiter(pthread_t waiter, int sig)
+{
+    if (IS("late-term") || IS("late-int") || IS("late-full")) {
+        assert(sig == SIGUSR1 && runs == 4 && !atomic_load(&stops));
+        assert(!kill(getpid(), IS("late-int") ? SIGINT : SIGTERM));
+        while (!atomic_load(&stops)) sched_yield();
+    }
+    return pthread_kill(waiter, sig);
+}
 
 static int track_unmap(void *addr, size_t len)
 {
@@ -94,7 +108,7 @@ int IOConnectCallScalarMethod(uint32_t connection, uint32_t selector, const uint
     }
     assert(selector == kSm8750GunyahNamedCreate && count == 2 && in[0] == ram && !(in[1] % unit));
     ++creates;
-    if (IS("collision")) return 1;
+    if (IS("collision")) return (int)0xe00002bc;
     mapping = mmap((void *)in[1], ram, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED_NOREPLACE, -1, 0);
     assert(mapping == (void *)in[1]);
     return 0;
@@ -262,6 +276,56 @@ int IOConnectTrap2(uint32_t connection, uint32_t index, uintptr_t first, uintptr
     return 0;
 }
 
+static int checked_launch(int argc, char **argv, int blocked)
+{
+    int saved = dup(STDERR_FILENO), diag[2];
+    assert(saved >= 0 && !pipe(diag));
+    // Exercise full and readerless stderr without masking teardown failures.
+    if (IS("interrupt")) close(diag[0]);
+    int full = IS("signal") || IS("late-full");
+    if (full) {
+        int flags = fcntl(diag[1], F_GETFL);
+        assert(flags >= 0 && !fcntl(diag[1], F_SETFL, flags | O_NONBLOCK));
+        while (write(diag[1], "x", 1) == 1) {}
+        assert(errno == EAGAIN && !fcntl(diag[1], F_SETFL, flags));
+    }
+    assert(dup2(blocked ? STDOUT_FILENO : diag[1], STDERR_FILENO) == STDERR_FILENO);
+    int rc = launch(argc, argv);
+    assert(dup2(saved, STDERR_FILENO) == STDERR_FILENO);
+    close(saved);
+    assert(!(fcntl(diag[1], F_GETFL) & O_NONBLOCK));
+    close(diag[1]);
+    if (IS("interrupt")) return rc;
+    char line[256] = {0};
+    ssize_t n = read(diag[0], line, sizeof line - 1);
+    close(diag[0]);
+    if (!strncmp(mode, "late-", 5)) {
+        assert(rc == 1 && atomic_load(&stops) == 1 && unmaps == 1 && closes == 1);
+        if (!full) assert(!strcmp(line, IS("late-int") ? "gh-linux: termination signal (0x2)\n" :
+                                                       "gh-linux: termination signal (0xf)\n"));
+    }
+    if (full) assert(n > 0 && line[0] == 'x');
+    else if (!rc || blocked) assert(n == 0);
+    else {
+        assert(n > 0 && strstr(line, "gh-linux: ") == line);
+        if (IS("bad") && !strcmp(argv[1], "missing")) assert(strstr(line, "open Image (0x2)"));
+        if (IS("bad") && !strcmp(argv[2], "missing")) assert(strstr(line, "open initramfs (0x2)"));
+        if (IS("bad") && !strcmp(argv[2], "initrd") && !strcmp(argv[1], "Image"))
+            assert(strstr(line, "Image header or initramfs size (0x16)"));
+        if (IS("absent")) assert(strstr(line, "Open") && strstr(line, "0xffffffff"));
+        if (IS("denied")) assert(strstr(line, "Open") && strstr(line, "0x1"));
+        if (IS("collision")) assert(strstr(line, "Create (0xe00002bc)"));
+        if (IS("start")) assert(strstr(line, "Start (0x1)"));
+        if (IS("cpus")) assert(strstr(line, "Start CPUs (0x2)"));
+        if (IS("trap")) assert(strstr(line, "Run (0x1)"));
+        if (IS("reset")) assert(strstr(line, "RM exit (0x2)"));
+        if (IS("hvc-ring")) assert(strstr(line, "Ring (0x1)"));
+        if (IS("stop")) assert(strstr(line, "Stop (0x1)"));
+        if (IS("close")) assert(strstr(line, "Close (0x1)"));
+    }
+    return rc;
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 4);
@@ -285,7 +349,7 @@ int main(int argc, char **argv)
         if (IS("hvc-tx")) close(feed[1]);
         argv[3] = "--console";
         int ok = IS("hvc-tx") || IS("hvc-rx") || IS("hvc-bounds") || IS("hvc-empty") || IS("hvc-direction");
-        assert(launch(4, argv) == !ok);
+        assert(checked_launch(4, argv, blocked) == !ok);
         assert(!(fcntl(fd, F_GETFL) & O_NONBLOCK));
         assert(starts == 1 && closes == 1 && unmaps == 1 && atomic_load(&stops) == 1);
         if (IS("hvc-spawn")) assert(!runs);
@@ -293,7 +357,7 @@ int main(int argc, char **argv)
         if (IS("hvc-ring")) assert(atomic_load(&bells) == 1 && runs == 2);
         return 0;
     }
-    assert(launch(3, argv) == !IS("off"));
+    assert(checked_launch(3, argv, blocked) == !IS("off"));
     if (blocked) {
         assert(runs == 3 && !pthread_join(sender, NULL));
         assert(!(fcntl(ends[1], F_GETFL) & O_NONBLOCK));

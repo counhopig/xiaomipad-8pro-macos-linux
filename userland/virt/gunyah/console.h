@@ -12,7 +12,7 @@ static size_t pos, end;
 static void interrupt(struct device *d)
 {
     (void)d;
-    if (gh_ring(client, GUEST_BELL)) failed = 1;
+    if (check("Ring", gh_ring(client, GUEST_BELL))) failed = 1;
 }
 
 static void notify(struct device *d, unsigned index)
@@ -101,6 +101,7 @@ static void *receive(void *unused)
         fds[0].fd = kick[0];
     }
     // Route asynchronous errors through the sole Stop owner.
+    if (!failed) report("console input", errno);
     failed = 1;
     kill(getpid(), SIGTERM);
     return NULL;
