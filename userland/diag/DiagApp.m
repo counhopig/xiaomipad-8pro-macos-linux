@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 #import <CoreBluetooth/CoreBluetooth.h>
 #import "DiagCore.h"
+#include "BluetoothState.h"
 #import "KeyboardTest.h"
 
 #pragma mark - Interactive Touch Canvas View
@@ -280,8 +281,8 @@
     (void)notification;
     _audio = [DiagAudioEngine new];
     _bleFound = [NSMutableDictionary dictionary];
-    if (CBManager.authorization == CBManagerAuthorizationAllowedAlways)
-        _ble = [[CBCentralManager alloc] initWithDelegate:self queue:dispatch_get_main_queue()];
+    _ble = [[CBCentralManager alloc] initWithDelegate:self queue:dispatch_get_main_queue()
+        options:@{CBCentralManagerOptionShowPowerAlertKey: @NO}];
     _items = [DiagCore collectAllSnapshots];
     _selectedIndex = 0;
 
@@ -497,24 +498,25 @@
                 [_touchCanvas gestureSummary]];
         }
         if ([it.key isEqualToString:@"bluetooth"] && _ble) {
-            NSString *state = @"正在初始化";
-            switch (_ble.state) {
-                case CBManagerStatePoweredOn:
-                    state = @"已开启";
-                    it.status = DiagStatusOK;
-                    it.summary = _bleFound.count ? [NSString stringWithFormat:@"蓝牙已开启 · 发现 %lu 个 BLE 设备", (unsigned long)_bleFound.count] : @"蓝牙已开启 · BLE 就绪";
+            DiagBleState ble = diagBle(CBManager.authorization, _ble.state);
+            NSString *state = @"正在初始化蓝牙";
+            switch (ble) {
+                case BleWaiting: state = @"等待蓝牙权限 · 请在系统提示中允许"; break;
+                case BleDenied: state = @"请在系统设置 → 隐私与安全性 → 蓝牙中允许访问"; break;
+                case BleRestricted: state = @"蓝牙权限受限 · 请检查系统设置 → 隐私与安全性 → 蓝牙"; break;
+                case BleOff: state = @"蓝牙已关闭"; break;
+                case BleUnsupported: state = @"系统未提供 BLE 扫描"; break;
+                case BleResetting: state = @"蓝牙服务正在重启"; break;
+                case BleStarting: break;
+                case BleOn:
+                    state = _bleFound.count ? [NSString stringWithFormat:@"蓝牙已开启 · 发现 %lu 个 BLE 设备", (unsigned long)_bleFound.count] : @"蓝牙已开启 · BLE 就绪";
                     break;
-                case CBManagerStatePoweredOff:
-                    state = @"蓝牙已关闭";
-                    it.status = DiagStatusUnavailable;
-                    it.summary = state;
-                    break;
-                case CBManagerStateUnauthorized: state = @"未授权扫描，请检查隐私与安全性 → 蓝牙"; break;
-                case CBManagerStateUnsupported: state = @"系统未提供 BLE 扫描"; break;
-                case CBManagerStateResetting: state = @"蓝牙服务正在重启"; break;
-                default: break;
             }
             it.details = [it.details stringByAppendingFormat:@"\nCoreBluetooth · %@", state];
+            if (it.status == DiagStatusOK && ble != BleOn)
+                it.summary = [@"控制器就绪 · " stringByAppendingString:state];
+            else if (it.status != DiagStatusWarn) it.summary = state;
+            it.status = diagBluetoothStatus(it.status, ble);
         }
         if (it.status == DiagStatusOK) ok++;
         else if (it.status == DiagStatusWarn) warn++;
@@ -619,6 +621,11 @@
         b1.bezelStyle = NSBezelStyleRounded;
         b1.frame = NSMakeRect(0, y, 200, 30);
         [_interactiveHost addSubview:b1];
+        if ([cur.key isEqualToString:@"torch"]) {
+            NSButton *flash = [NSButton buttonWithTitle:@"手动闪光测试 (100 ms)" target:self action:@selector(onFlash:)];
+            flash.frame = NSMakeRect(210, y, 200, 30);
+            [_interactiveHost addSubview:flash];
+        }
     } else if ([cur.key isEqualToString:@"storage"]) {
         NSButton *b1 = [NSButton buttonWithTitle:@"运行 64 MiB UFS 顺序读写测速" target:self action:@selector(onRunStorageBench:)];
         b1.bezelStyle = NSBezelStyleRounded;
@@ -783,11 +790,7 @@
     (void)sender;
     if (_bleScanning) return;
     [_bleFound removeAllObjects];
-    if (!_ble) {
-        _ble = [[CBCentralManager alloc] initWithDelegate:self queue:dispatch_get_main_queue()];
-        _bleScanning = YES;
-        [self appendActionLog:@"正在初始化 CoreBluetooth 并扫描 BLE 外设 (8 秒)..."];
-    } else if (_ble.state == CBManagerStatePoweredOn) {
+    if (_ble.state == CBManagerStatePoweredOn) {
         [self startBleScanNow];
     } else {
         _bleScanning = YES;
@@ -832,6 +835,20 @@
     _bleFound[uid] = RSSI;
     NSString *name = peripheral.name ?: advertisementData[CBAdvertisementDataLocalNameKey] ?: @"<未命名 BLE>";
     [self appendActionLog:[NSString stringWithFormat:@"  BLE %@ dBm  %@ (%@)", RSSI, name, [uid substringToIndex:8]]];
+}
+
+// One explicit click requests a timed pulse at piano-torch's minimum current.
+- (void)onFlash:(id)sender {
+    (void)sender;
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:@"/usr/local/bin/piano-torch"];
+    task.arguments = @[@"flash", @"25", @"100"];
+    task.terminationHandler = ^(NSTask *done) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self appendActionLog:done.terminationStatus ? @"闪光请求失败" : @"闪光请求已排队 · 请目视确认是否发光"];
+        });
+    };
+    if (![task launchAndReturnError:nil]) [self appendActionLog:@"无法启动 piano-torch"];
 }
 
 - (void)onRefreshCamera:(id)sender {

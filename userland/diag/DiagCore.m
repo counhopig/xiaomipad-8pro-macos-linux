@@ -3,6 +3,7 @@
 #import "DiagCore.h"
 #import "../menubar/PowerTelemetry.h"
 #include "CameraState.h"
+#include "DeviceState.h"
 #include "InputState.h"
 #include "Recording.h"
 #include "StorageBenchmark.h"
@@ -46,6 +47,14 @@ static io_service_t findService(const char *className) {
     return IOServiceGetMatchingService(kIOMainPortDefault, match);
 }
 
+static id serviceProperty(const char *name, CFStringRef key) {
+    io_service_t service = findService(name);
+    if (!service) return nil;
+    id value = CFBridgingRelease(IORegistryEntryCreateCFProperty(service, key, kCFAllocatorDefault, 0));
+    IOObjectRelease(service);
+    return value;
+}
+
 // Follow just the cover's own service chain. An unrelated USB trackpad must never
 // satisfy the check. Return the number of links observed, including partial results.
 static unsigned trackpadDepth(io_registry_entry_t parent, unsigned depth) {
@@ -73,6 +82,17 @@ static NSDictionary *copyServiceProps(io_service_t svc) {
     if (kr != KERN_SUCCESS || !dict) return @{};
     NSDictionary *result = CFBridgingRelease(dict);
     return [result isKindOfClass:[NSDictionary class]] ? result : @{};
+}
+
+// Sm8750Bluetooth starts without registering. Search its unique keys in the
+// service plane instead of walking every registry object on the main thread.
+static id driverProperty(CFStringRef key) {
+    io_registry_entry_t root = IORegistryGetRootEntry(kIOMainPortDefault);
+    if (!root) return nil;
+    id value = CFBridgingRelease(IORegistryEntrySearchCFProperty(root, kIOServicePlane, key,
+        kCFAllocatorDefault, kIORegistryIterateRecursively));
+    IOObjectRelease(root);
+    return value;
 }
 
 static NSString *propStr(NSDictionary *d, NSString *k) {
@@ -243,7 +263,9 @@ static BOOL appendChargePolicy(NSMutableString *s, NSMutableDictionary *metrics,
     BOOL blocked = NO;
     if (data[@"LpdEnableRaw"] || data[@"LpdStatusRaw"] || [reason isEqual:@"liquid"] || data[@"ModelCharge"]) {
         blocked = appendLiquidProtection(s, record, data);
-        warn = warn || blocked;
+        NSNumber *enable = record[@"lpdEnableRaw"], *status = record[@"lpdStatusRaw"];
+        // Stock OS4 disables LPD. Still withhold advice when dryness is unknown.
+        warn |= diagLiquidWarning(enable ? enable.longLongValue : -1, status ? status.longLongValue : -1);
     }
     if (known) appendBuckModel(s, record, data, active);
     // Honor the worker's protection failures independently of PM and
@@ -1082,15 +1104,28 @@ static BOOL hasIPv4(NSString *ifName) {
                      [props[@"local-mac-address"] length] == 6;
     appendKV(det, @"H4 radio", published ? @"已注册" : @"未读取到传输属性");
     IOBluetoothHostController *ctrl = [IOBluetoothHostController defaultController];
-    if (ctrl) {
-        BOOL on = ctrl.powerState == kBluetoothHCIPowerStateON;
-        appendKV(det, @"Controller", on ? @"ON" : @"未开启");
-        item.status = on ? DiagStatusOK : DiagStatusUnavailable;
-        item.summary = on ? @"蓝牙已开启" : @"系统未报告开启，请检查蓝牙开关";
-    } else {
-        item.status = published ? DiagStatusOK : DiagStatusUnavailable;
-        item.summary = published ? @"蓝牙服务已注册 · 可扫描验证 BLE" : @"无法读取控制器 · 可扫描验证 BLE";
-    }
+    BOOL on = ctrl && ctrl.powerState == kBluetoothHCIPowerStateON;
+    id host = driverProperty(CFSTR("sm8750-bt-host-ready"));
+    bool ready = false;
+    BOOL known = cfReadBool((__bridge CFTypeRef)host, &ready);
+    id raw = driverProperty(CFSTR("sm8750-bt-state"));
+    NSString *state = [raw isKindOfClass:NSString.class] ? raw : nil;
+    io_service_t hci = findService("IOBluetoothHCIController");
+    BOOL stack = serviceProperty("IOResources", CFSTR("Sm8750BluetoothStack")) != nil;
+    BOOL failed = [state hasPrefix:@"FAILED"];
+    BOOL h4 = !failed && diagH4(known ? (int)ready : -1, stack, hci != IO_OBJECT_NULL);
+    appendKV(det, @"HCI", hci ? @"已注册" : @"未发现");
+    if (hci) IOObjectRelease(hci);
+    appendKV(det, @"H4 主机", h4 ? @"就绪" : known ? @"未就绪" : @"未知");
+    appendKV(det, @"Sm8750Bluetooth", state);
+    appendKV(det, @"IOBluetooth", on ? @"ON" : @"未确认开启");
+    if (failed) {
+        item.status = DiagStatusWarn;
+        item.summary = @"H4 控制器初始化失败";
+    } else if (on || h4) {
+        item.status = DiagStatusOK;
+        item.summary = on ? @"蓝牙已开启" : @"H4 控制器就绪 · 开关状态未确认";
+    } else item.summary = published ? @"H4 服务已注册 · 控制器状态未确认" : @"无法确认蓝牙控制器状态";
     appendKV(det, @"检测依据", @"服务注册和系统电源状态，连接能力需另行验证");
     item.details = det;
     return item;
@@ -1210,7 +1245,7 @@ static BOOL hasIPv4(NSString *ifName) {
                  pack[@"SOC"], pack[@"VoltageMV"], pack[@"CurrentMA"], [pack[@"TempDeciC"] doubleValue] / 10.0]);
     }
 
-    int64_t cpuDeci = 0, gpuDeci = 0, xoMc = 0, cpuBoardMc = 0, capPct = 0;
+    int64_t cpuDeci = 0, gpuDeci = 0, xoMc = 0, cpuBoardMc = 0, capPct = -1, stage = -1;
     BOOL hasCpu = propInt64(tp, @"hottest-cpu-deci-c", &cpuDeci);
     [det appendString:@"\n[Thermal (Sm8750Thermal)]\n"];
     if (tp.count > 0) {
@@ -1227,6 +1262,8 @@ static BOOL hasIPv4(NSString *ifName) {
         if (hasGpu) appendKV(det, @"GPU Temp", [NSString stringWithFormat:@"%.1f °C", (double)gpuDeci / 10.0]);
         if (hasXo) appendKV(det, @"XO Temp", [NSString stringWithFormat:@"%.1f °C", (double)xoMc / 1000.0]);
         if (hasCpuBoard) appendKV(det, @"CPU Board NTC", [NSString stringWithFormat:@"%.1f °C", (double)cpuBoardMc / 1000.0]);
+        if (propInt64(tp, @"thermal-state", &stage))
+            appendKV(det, @"系统热压力", [@(stage) stringValue]);
         if (propInt64(tp, @"cpu-speed-limit", &capPct)) appendKV(det, @"CPU Speed Limit", [NSString stringWithFormat:@"%lld%%", capPct]);
         appendKV(det, @"CPU0 / CPU1 Freq", [NSString stringWithFormat:@"%@ / %@ kHz",
                  propStr(tp, @"cpu0-target-khz") ?: @"-", propStr(tp, @"cpu1-target-khz") ?: @"-"]);
@@ -1256,10 +1293,14 @@ static BOOL hasIPv4(NSString *ifName) {
     appendKV(det, @"SC8541 启动探测", pumpState);
 
     BOOL inputOK = power.sourceKnown && (!power.online || display.source == StatusPowerInput);
-    item.status = (packsOK && cap >= 0 && hasCpu && inputOK && !policyWarning) ? DiagStatusOK : DiagStatusWarn;
+    BOOL low = [bp[@"AtWarnLevel"] isEqual:@YES], critical = [bp[@"AtCriticalLevel"] isEqual:@YES];
+    BOOL alarm = diagPowerWarning(low, critical, capPct, stage);
+    if (low || critical) appendKV(det, @"电池电量告警", critical ? @"极低" : @"低");
+    item.status = (!alarm && packsOK && cap >= 0 && hasCpu && inputOK && !policyWarning) ? DiagStatusOK : DiagStatusWarn;
     NSString *battery = cap >= 0 ? [NSString stringWithFormat:@"电量 %lld%% · 净功率 %@", cap, net] : @"电量未上报";
     NSString *cpu = hasCpu ? [NSString stringWithFormat:@"CPU %.1f°C", cpuDeci / 10.0] : @"CPU 温度未上报";
-    item.summary = [NSString stringWithFormat:@"%@ · %@", battery, cpu];
+    item.summary = stage >= 2 ? (stage == 2 ? @"系统热压力严重 (Serious)" : @"系统热压力危急 (Critical)")
+                              : [NSString stringWithFormat:@"%@ · %@", battery, cpu];
     item.details = det;
     return item;
 }
@@ -1272,33 +1313,40 @@ static BOOL hasIPv4(NSString *ifName) {
         discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureDeviceTypeExternal]
                               mediaType:AVMediaTypeVideo
                                position:AVCaptureDevicePositionUnspecified];
-    NSUInteger builtIn = 0, external = 0;
+    DiagCameras counts = {0};
     for (AVCaptureDevice *device in sess.devices) {
-        if ([device.deviceType isEqualToString:AVCaptureDeviceTypeBuiltInWideAngleCamera]) ++builtIn;
-        else if ([device.deviceType isEqualToString:AVCaptureDeviceTypeExternal]) ++external;
+        BOOL builtIn = [device.deviceType isEqualToString:AVCaptureDeviceTypeBuiltInWideAngleCamera];
+        if (builtIn || [device.deviceType isEqualToString:AVCaptureDeviceTypeExternal])
+            diagCountCamera(&counts, builtIn, pianoCameraMask(device.uniqueID), [device.uniqueID isEqual:PIANO_PATTERN_ID]);
     }
+    unsigned piano = counts.piano, builtIn = counts.otherBuiltIn, external = counts.otherExternal;
     io_service_t camera = findService("Sm8750Camera");
     NSDictionary *props = copyServiceProps(camera);
     if (camera) IOObjectRelease(camera);
     NSString *survey = propStr(props, @"sm8750-camera-survey");
     int64_t loads = -1;
     propInt64(props, @"sm8750-camera-loads", &loads);
-    NSMutableDictionary *metrics = [@{@"builtInVideoDevices": @(builtIn), @"externalVideoDevices": @(external)} mutableCopy];
+    NSMutableDictionary *metrics = diagCameraMetrics(counts);
     if (survey.length) metrics[@"controllerSurvey"] = survey;
     if (loads >= 0) metrics[@"controllerLoads"] = @(loads);
     item.metrics = metrics;
 
-    switch (diagCamera(builtIn > 0, external > 0, survey.UTF8String, loads)) {
+    switch (diagCamera(piano, builtIn > 0, external > 0, survey.UTF8String, loads)) {
         case CameraReadError:
             item.status = DiagStatusWarn;
             item.summary = @"相机寄存器读取不完整";
+            break;
+        case CameraPair:
+        case CameraPartial:
+            item.status = piano == 3 ? DiagStatusOK : DiagStatusWarn;
+            item.summary = piano == 3 ? @"已枚举前后摄像头 · 未测试取景" : @"仅枚举到一个平板摄像头 · 未测试取景";
             break;
         case CameraBuiltIn:
             item.status = DiagStatusOK;
             item.summary = @"已枚举内置视频设备 · 未测试取景";
             break;
         case CameraExternalOnly:
-            item.summary = @"仅枚举到外接视频设备 · 内置摄像头未测";
+            item.summary = @"仅发现其他 External 设备 · 来源未确认";
             break;
         case CameraPinsOnly:
             item.summary = @"已读取相机时钟和引脚 · 未检测到视频设备";
@@ -1308,9 +1356,11 @@ static BOOL hasIPv4(NSString *ifName) {
             break;
     }
     item.details = [NSString stringWithFormat:
-        @"AVFoundation 设备数    内置 %lu    外接 %lu\n"
+        @"PianoCameraExtension    前置 %@    后置 %@\n"
+        @"其他 AVFoundation 设备    内置 %lu    External %lu\n"
         @"控制器检查    %@    寄存器读取次数    %@\n"
         @"本项只枚举视频设备并查看启动检查记录，不拍照。读到引脚状态无法确认传感器型号或画面。",
+        piano & 1 ? @"已枚举" : @"未发现", piano & 2 ? @"已枚举" : @"未发现",
         (unsigned long)builtIn, (unsigned long)external, survey ?: @"无记录", loads >= 0 ? [@(loads) stringValue] : @"未知"];
     return item;
 }
@@ -1324,21 +1374,26 @@ static BOOL hasIPv4(NSString *ifName) {
     if (torch) IOObjectRelease(torch);
     int64_t level = 0;
     propInt64(props, @"sm8750-torch", &level);
-    BOOL reported = [props[@"sm8750-torch-survey"] isKindOfClass:[NSString class]] &&
-                    [props[@"sm8750-torch-survey"] length] > 0;
+    NSString *survey = propStr(props, @"sm8750-torch-survey");
     NSString *state = [props[@"sm8750-torch-state"] isKindOfClass:[NSString class]] ? props[@"sm8750-torch-state"] : nil;
-    item.metrics = @{@"driverLevel": @(level), @"surveyReported": @(reported),
+    item.metrics = @{@"driverLevel": @(level), @"surveyReported": @(survey.length > 0),
                      @"stateReported": @(state.length > 0), @"lightTested": @NO};
-    // Keep the default N/A for optical output. A report can also describe an absent module.
-    switch (diagTorch(level, reported, state.length > 0)) {
+    switch (diagTorch(level, survey.UTF8String, state.UTF8String)) {
         case TorchReadOnly: item.summary = @"已收到只读检查报告 · 未点灯"; break;
-        case TorchStateOnly: item.summary = @"已收到驱动状态 · 未验证发光"; break;
+        case TorchReady:
+            item.status = DiagStatusOK;
+            item.summary = @"控制器就绪 · 发光需手动闪光测试";
+            break;
+        case TorchFault:
+            item.status = DiagStatusWarn;
+            item.summary = @"闪光灯控制异常或不可写";
+            break;
         case TorchNoResult: item.summary = @"驱动已注册 · 暂无完整报告"; break;
         case TorchUnknown: item.summary = @"无可用的闪光灯检查记录"; break;
     }
     item.details = [NSString stringWithFormat:
         @"控制器报告    %@\n驱动状态    %@\n本项只读取记录，未发出点灯指令。报告本身不能证明灯珠能发光。",
-        reported ? @"已收到" : @"无记录", state ?: @"未知"];
+        survey ?: @"无记录", state ?: @"未知"];
     return item;
 }
 
@@ -1350,20 +1405,24 @@ static BOOL hasIPv4(NSString *ifName) {
 
     struct statvfs vfs = {0};
     double totalGb = 0.0, freeGb = 0.0;
-    if (statvfs("/", &vfs) == 0) {
+    BOOL volume = statvfs("/", &vfs) == 0;
+    if (volume) {
         totalGb = (double)vfs.f_blocks * (double)vfs.f_frsize / 1e9;
         freeGb = (double)vfs.f_bavail * (double)vfs.f_frsize / 1e9;
     }
 
     io_service_t ufs = findService("NativeUfs");
+    id root = serviceProperty("IOResources", CFSTR("NativeUfsRoot"));
+    BOOL failed = serviceProperty("NativeRamBlock", CFSTR("DataStoreUnavailable")) != nil;
+    BOOL online = diagUfs(ufs != IO_OBJECT_NULL, root ? (int)[root isEqual:@YES] : -1, failed);
     io_service_t dwc3 = findService("Sm8750Dwc3");
     io_service_t usbh = findService("Sm8750UsbHost");
     if (ufs != IO_OBJECT_NULL) IOObjectRelease(ufs);
     if (dwc3 != IO_OBJECT_NULL) IOObjectRelease(dwc3);
     if (usbh != IO_OBJECT_NULL) IOObjectRelease(usbh);
 
-    appendKV(det, @"NativeUfs (UFS 4.0)", ufs != IO_OBJECT_NULL ? @"在线" : @"未发现");
-    appendKV(det, @"Root Volume", [NSString stringWithFormat:@"可用 %.1f GB / 总计 %.1f GB", freeGb, totalGb]);
+    appendKV(det, @"NativeUfs (UFS 4.0)", online ? @"在线" : @"未确认可用");
+    appendKV(det, @"Root Volume", volume ? [NSString stringWithFormat:@"可用 %.1f GB / 总计 %.1f GB", freeGb, totalGb] : @"容量未知");
     appendKV(det, @"Sm8750Dwc3 (Gadget)", dwc3 != IO_OBJECT_NULL ? @"在线" : @"未发现");
     appendKV(det, @"Sm8750UsbHost", usbh != IO_OBJECT_NULL ? @"在线" : @"未发现");
 
@@ -1389,10 +1448,11 @@ static BOOL hasIPv4(NSString *ifName) {
     [det appendFormat:@"\n[USB Host Devices (%lu)]\n", (unsigned long)usbDevs.count];
     for (NSString *u in usbDevs) [det appendFormat:@"  %@\n", u];
 
-    item.status = (ufs != IO_OBJECT_NULL) ? DiagStatusOK : DiagStatusWarn;
+    item.status = online && volume ? DiagStatusOK : DiagStatusWarn;
     NSString *usb = !enumerated ? @"无法枚举 USB 外设" : usbDevs.count
         ? [NSString stringWithFormat:@"USB 外设 %lu 个", (unsigned long)usbDevs.count] : @"未连接 USB 外设";
-    item.summary = [NSString stringWithFormat:@"UFS 可用 %.1f GB · %@", freeGb, usb];
+    NSString *disk = volume ? [NSString stringWithFormat:@"根卷可用 %.1f GB", freeGb] : @"根卷容量未知";
+    item.summary = [NSString stringWithFormat:@"%@ · %@", online ? disk : @"UFS 未确认可用", usb];
     item.details = det;
     return item;
 }

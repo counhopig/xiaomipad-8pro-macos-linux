@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1
 // Exercise HardwareDiag and hardware-diag reports without querying a service.
 #import "DiagCore.h"
+#include "CameraState.h"
 #include <assert.h>
 
 @interface DiagCore (PowerTests)
@@ -223,7 +224,7 @@ static void checkModel(NSDictionary *sample) {
     data = [@{@"Mode": @"observe", @"Reason": @"source", @"LpdStatusRaw": @0, @"LpdEnableRaw": @1} mutableCopy];
     assert(reportWithPolicy(sample, data, NO).status == DiagStatusOK);
     [data setObject:@0 forKey:@"LpdEnableRaw"];
-    assert(reportWithPolicy(sample, data, NO).status == DiagStatusWarn);
+    assert(reportWithPolicy(sample, data, NO).status == DiagStatusOK);
     [data removeObjectForKey:@"LpdEnableRaw"];
     for (NSNumber *alarm in @[@1, @256, @4294967295ULL]) {
         [data setObject:alarm forKey:@"LpdStatusRaw"];
@@ -367,6 +368,67 @@ static void checkPolicy(NSDictionary *sample) {
     assert([NSJSONSerialization isValidJSONObject:[DiagCore formatJsonReport:@[item]]]);
 }
 
+static void checkStockPower(void) {
+    NSMutableDictionary *battery = [@{@"CurrentCapacity": @75, @"Temperature": @3160,
+        @"AtWarnLevel": @NO, @"AtCriticalLevel": @NO,
+        @"PowerTelemetryData": @{@"AppleRawExternalConnected": @YES, @"SystemVoltageIn": @5000,
+            @"SystemCurrentIn": @486, @"SystemPowerIn": @2430, @"BatteryPower": @(-1635),
+            @"SystemLoad": @4065, @"InputLimitRequestMa": @500}} mutableCopy];
+    NSMutableDictionary *policy = [@{@"Mode": @"active", @"Reason": @"demand", @"State": @"supervising",
+        @"Supervised": @1, @"Inhibited": @0, @"Unanswered": @0, @"ExpectedMa": @500,
+        @"CeilingMa": @1500, @"LpdEnableRaw": @0, @"LpdStatusRaw": @0} mutableCopy];
+    NSDictionary *gauges = @{@"GaugePackA": @{@"Ok": @YES}, @"GaugePackB": @{@"Ok": @YES},
+                             @"PianoChargePolicy": policy};
+    NSMutableDictionary *thermal = [@{@"hottest-cpu-deci-c": @806, @"cpu-speed-limit": @100} mutableCopy];
+    DiagItem *(^snapshot)(void) = ^{
+        return [DiagCore powerReportWithBattery:battery gauges:gauges thermal:thermal pump:@{}];
+    };
+    DiagItem *item = snapshot();
+    assert(item.status == DiagStatusOK && [item.details containsString:@"检测未启用，无法判断接口是否干燥"]);
+    assert(!item.metrics[@"chargePolicy"][@"ceilingMa"]);
+    assert([item.metrics[@"batteryNetMw"] isEqual:@(-1635)]);
+    for (NSString *key in @[@"AtWarnLevel", @"AtCriticalLevel"]) {
+        battery[key] = @YES;
+        assert(snapshot().status == DiagStatusWarn);
+        battery[key] = @NO;
+    }
+    for (NSString *key in @[@"LpdStatusRaw", @"Inhibited", @"Unanswered"]) {
+        policy[key] = @1;
+        assert(snapshot().status == DiagStatusWarn);
+        policy[key] = @0;
+    }
+    // TSENS 3/2 hot trip in envelope_governor.cpp. Fair and Serious both publish level 5.
+    thermal[@"thermal-warning-level"] = @5;
+    thermal[@"thermal-state"] = @1;
+    assert(snapshot().status == DiagStatusOK);
+    thermal[@"thermal-state"] = @2;
+    item = snapshot();
+    assert(item.status == DiagStatusWarn && [item.summary containsString:@"Serious"]);
+    thermal[@"thermal-state"] = @3;
+    thermal[@"thermal-warning-level"] = @10;
+    item = snapshot();
+    assert(item.status == DiagStatusWarn && [item.summary containsString:@"Critical"]);
+    thermal[@"thermal-state"] = @0;
+    thermal[@"thermal-warning-level"] = @0;
+    thermal[@"cpu-speed-limit"] = @80;
+    assert(snapshot().status == DiagStatusWarn);
+}
+
+static void checkCameraJson(NSArray<NSString *> *ids, unsigned others, BOOL pair) {
+    DiagCameras counts = {0};
+    for (NSString *uid in ids)
+        diagCountCamera(&counts, false, pianoCameraMask(uid), [uid isEqual:PIANO_PATTERN_ID]);
+    DiagItem *camera = [DiagItem new];
+    camera.key = @"camera";
+    camera.metrics = diagCameraMetrics(counts);
+    NSDictionary *json = [DiagCore formatJsonReport:@[camera]];
+    assert([NSJSONSerialization isValidJSONObject:json]);
+    NSDictionary *m = json[@"items"][0][@"metrics"];
+    assert([m[@"externalVideoDevices"] isEqual:@(ids.count)] && [m[@"builtInVideoDevices"] isEqual:@0]);
+    assert([m[@"otherExternalVideoDevices"] isEqual:@(others)] && [m[@"otherBuiltInVideoDevices"] isEqual:@0]);
+    assert([m[@"pianoFront"] isEqual:@(pair)] && [m[@"pianoRear"] isEqual:@(pair)]);
+}
+
 int main(void) {
     @autoreleasepool {
         // A request and a raw AICL status are independent of the measured current.
@@ -375,6 +437,15 @@ int main(void) {
             @"BatteryPower": @(-1000), @"SystemLoad": @2981,
             @"InputLimitRequestMa": @100, @"AICLStatusRaw": @100,
             @"USBPowerOperationMode": @3, @"ActiveRDO": @319074604} mutableCopy];
+        assert(pianoCameraMask(@"6A1F2A8E-4C2B-4E8F-9B57-50494E4F0002") == 1);
+        assert(pianoCameraMask(@"6A1F2A8E-4C2B-4E8F-9B57-50494E4F0003") == 2);
+        assert(!pianoCameraMask(PIANO_PATTERN_ID));
+        assert(!pianoCameraMask(@"USB Webcam"));
+        assert(!pianoCameraMask(@"6A1F2A8E-4C2B-4E8F-9B57-50494E4F0004"));
+        checkCameraJson(@[PIANO_FRONT_ID, PIANO_REAR_ID], 0, YES);
+        checkCameraJson(@[PIANO_FRONT_ID, PIANO_REAR_ID, @"USB Webcam"], 1, YES);
+        checkCameraJson(@[PIANO_PATTERN_ID], 0, NO);
+        checkStockPower();
         checkPolicy(limits);
         checkModel(limits);
         DiagItem *bus = report(limits);
