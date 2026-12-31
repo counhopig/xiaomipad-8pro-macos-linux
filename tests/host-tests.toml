@@ -2880,6 +2880,11 @@ if fdtget -l linux.dtb /gunyah-vm-config; then exit 1; fi
 '''
 
 [[test]]
+name = "guest-kernel-oci"
+paths = ["userland/virt/guest/", "userland/virt/tests/kernel_oci.py"]
+run = "python3 -B userland/virt/tests/kernel_oci.py"
+
+[[test]]
 name = "piano-virt-devices"
 paths = ["userland/virt/"]
 run = '''
