@@ -265,7 +265,7 @@ index 08f07b8..b56b407 100644
    }
  
 +  if (!EFI_ERROR (Status) && (Entry->Type == UniXNUEntryLinux)) {
-+    Status = PianoTransplantLinuxFdt (Tree);
++    Status = PianoTransplantLinuxFdt (Entry, Tree);
 +  }
 +
    if (!EFI_ERROR (Status)) {
@@ -320,7 +320,7 @@ index e3a1220..f20cd5e 100644
    //
    // Injection, after kits are merged in.
    //
-@@ -314,6 +320,92 @@ UniXNUConfigLoad (
+@@ -314,6 +320,93 @@ UniXNUConfigLoad (
    OUT UNIXNU_CONFIG   *Config
    );
  
@@ -399,7 +399,8 @@ index e3a1220..f20cd5e 100644
 +
 +EFI_STATUS
 +PianoTransplantLinuxFdt (
-+  IN OUT VOID  *Tree
++  IN CONST UNIXNU_ENTRY  *Entry,
++  IN OUT VOID            *Tree
 +  );
 +
 +EFI_STATUS
@@ -413,7 +414,7 @@ index e3a1220..f20cd5e 100644
  // ---------------------------------------------------------------------------
  // Volumes and files (Volume.c)
  // ---------------------------------------------------------------------------
-@@ -617,6 +709,66 @@ UniXNUUiOcLikeDrawStatus (
+@@ -617,6 +710,66 @@ UniXNUUiOcLikeDrawStatus (
    IN CONST CHAR16   *Text
    );
  

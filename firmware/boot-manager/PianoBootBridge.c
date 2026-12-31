@@ -9,6 +9,7 @@
 // Hardware reference: Linux sm8750-piano.dts, pmk8550.dtsi (nvmem-reboot-mode,
 // reboot-reason@48), drivers/spmi/spmi-pmic-arb.c (v7) and
 // drivers/watchdog/gunyah_wdt.c.
+#ifndef PIANO_BRIDGE_HOST_TEST
 #include <PiDxe.h>
 
 #include "Internal.h"
@@ -110,13 +111,119 @@ EFI_HANDLE PianoFindPartitionByName(CONST CHAR8 *Name)
     return Match;
 }
 
-EFI_STATUS PianoTransplantLinuxFdt(VOID *Tree)
+#endif
+
+// MemoryInitPei.c AddHob emits ordered resource and allocation records for
+// each Kernel split. Require both descriptions, with no holes or overlaps.
+STATIC BOOLEAN KernelHobs(VOID *List, struct lfdt_span Span, BOOLEAN Resources)
+{
+    UINT64 Next = Span.start;
+    for (VOID *Hob = List; !END_OF_HOB_LIST(Hob); Hob = GET_NEXT_HOB(Hob)) {
+        UINT64 Base, Length;
+        BOOLEAN Allowed;
+        if (GET_HOB_LENGTH(Hob) < sizeof(EFI_HOB_GENERIC_HEADER) || (GET_HOB_LENGTH(Hob) & 7)) return FALSE;
+        if (Resources) {
+            EFI_HOB_RESOURCE_DESCRIPTOR *R = Hob;
+            if (GET_HOB_TYPE(Hob) != EFI_HOB_TYPE_RESOURCE_DESCRIPTOR) continue;
+            if (GET_HOB_LENGTH(Hob) < sizeof(*R)) return FALSE;
+            Base = R->PhysicalStart;
+            Length = R->ResourceLength;
+            Allowed = R->ResourceType == EFI_RESOURCE_SYSTEM_MEMORY;
+        } else {
+            EFI_HOB_MEMORY_ALLOCATION *A = Hob;
+            if (GET_HOB_TYPE(Hob) != EFI_HOB_TYPE_MEMORY_ALLOCATION) continue;
+            if (GET_HOB_LENGTH(Hob) < sizeof(*A)) return FALSE;
+            Base = A->AllocDescriptor.MemoryBaseAddress;
+            Length = A->AllocDescriptor.MemoryLength;
+            Allowed = GET_HOB_LENGTH(Hob) == sizeof(*A) && IsZeroGuid(&A->AllocDescriptor.Name) &&
+                      (A->AllocDescriptor.MemoryType == EfiBootServicesData ||
+                       A->AllocDescriptor.MemoryType == EfiReservedMemoryType);
+        }
+        if (Length > ~Base) return FALSE;
+        if (Base >= Span.end || Base + Length <= Span.start) continue;
+        if (!Allowed || !Length || ((Base | Length) & 4095) ||
+            (Next == Span.start ? Base > Next : Base != Next)) return FALSE;
+        Next = Base + Length;
+    }
+    return Next >= Span.end;
+}
+
+STATIC BOOLEAN SnapshotTail(struct handoff *Handoff, struct lfdt_span Ram, struct lfdt_span Fdt,
+                            UINT8 *Buffer, UINTN Length)
+{
+    UINT8 Header[64];
+    struct lfdt_span Image = {PIANO_KERNEL_LOAD, PIANO_KERNEL_LOAD + sizeof(Header)};
+    struct lfdt_span Tail = {Ram.end - Length, Ram.end};
+    VOID *List = GetHobList();
+    if (!List || !KernelHobs(List, Image, TRUE) || !KernelHobs(List, Image, FALSE) ||
+        !KernelHobs(List, Tail, TRUE) || !KernelHobs(List, Tail, FALSE)) return FALSE;
+
+    // Probe once, then allow two attempts for map growth from AllocatePool.
+    // Cap scratch memory at 1 MiB even if firmware reports an invalid size.
+    UINTN Bytes = 0, Key, Stride;
+    UINT32 Version;
+    EFI_STATUS Status = gBS->GetMemoryMap(&Bytes, NULL, &Key, &Stride, &Version);
+    for (UINTN Try = 0; Try < 2 && Status == EFI_BUFFER_TOO_SMALL; ++Try) {
+        if (!Bytes || Bytes > 512 * 1024) return FALSE;
+        UINTN Capacity = Bytes * 2;
+        EFI_MEMORY_DESCRIPTOR *Map = AllocatePool(Capacity);
+        if (!Map) return FALSE;
+        Bytes = Capacity;
+        Status = gBS->GetMemoryMap(&Bytes, Map, &Key, &Stride, &Version);
+        if (Status == EFI_SUCCESS && Version == EFI_MEMORY_DESCRIPTOR_VERSION && Bytes <= Capacity &&
+            lfdt_mapped(Image, Map, Bytes, Stride) && lfdt_mapped(Tail, Map, Bytes, Stride)) {
+            CopyMem(Header, (VOID *)(UINTN)Image.start, sizeof(Header));
+            UINT64 Size = lfdt_le32(Header + 16) | ((UINT64)lfdt_le32(Header + 20) << 32);
+            UINTN Address = (UINTN)Handoff;
+            // arm64 Image header in boot-hook.py compose_with_android.
+            if (lfdt_le32(Header + 56) == 0x644d5241 && Size >= sizeof(Header) &&
+                lfdt_initrd_safe(Ram, Image.start, PIANO_INITRD_TOP, Size, Fdt) &&
+                Address >= Image.start && Address - Image.start <= Size &&
+                Handoff->size <= Size - (Address - Image.start)) {
+                CopyMem(Buffer, (VOID *)(UINTN)Tail.start, Length);
+                FreePool(Map);
+                return TRUE;
+            }
+        }
+        FreePool(Map);
+    }
+    return FALSE;
+}
+
+STATIC int RecoverInstallerSerial(CONST UNIXNU_ENTRY *Entry, struct handoff *Handoff, VOID *Tree)
+{
+    if (!mHandoffSeen || !mHaveAndroid || !Entry || Entry->Type != UniXNUEntryLinux ||
+        !Entry->Volume || !bh_str_eq(Entry->Id, BOOT_INSTALLER_ENTRY) ||
+        !boot_installer_paths_match(Entry->Path, Entry->Initrd, Entry->Dtb, Entry->ArgsFile)) return 0;
+
+    INT32 Chosen = lfdt_subnode_offset(Tree, 0, "chosen"), Size = 0;
+    CONST CHAR8 *Args = Chosen < 0 ? NULL : FdtGetProp(Tree, Chosen, "piano,abl-bootargs", &Size);
+    struct lfdt_span Ram;
+    if (!lfdt_needs_serial(Args, Size) || !lfdt_initrd(Handoff->fdt, &Ram)) return 0;
+
+    UINTN Base = (UINTN)Handoff->fdt;
+    struct lfdt_span Fdt = {Base, Base + FdtTotalSize(Handoff->fdt)};
+    if (!PIANO_KERNEL_LOAD || !lfdt_initrd_safe(Ram, PIANO_KERNEL_LOAD, PIANO_INITRD_TOP, 64, Fdt)) return 0;
+    // Linux init/main.c: maximum text, footer and three bytes of alignment slack.
+    UINTN Length = MIN(Ram.end - Ram.start, 32766 + 20 + 3);
+    UINT8 *Buffer = AllocatePool(Length);
+    if (!Buffer) return 0;
+    int Result = 0;
+    if (SnapshotTail(Handoff, Ram, Fdt, Buffer, Length)) {
+        Result = lfdt_append_serial(Tree, Chosen, Args, Size, Buffer, Length, Ram);
+    }
+    FreePool(Buffer);
+    return Result;
+}
+
+EFI_STATUS PianoTransplantLinuxFdt(CONST UNIXNU_ENTRY *Entry, VOID *Tree)
 {
     struct handoff *Handoff = GetEntryHandoff();
     if (!HANDOFF_HAS(Handoff, fdt) || Handoff->fdt == NULL || lfdt_check_header(Handoff->fdt) != 0) {
         MenuCheckpoint("Menu linux FDT missing in handoff\n");
         if (lfdt_copy_bootargs(NULL, Tree) != 0) return EFI_VOLUME_CORRUPTED;
-    } else if (linux_fdt_transplant(Handoff->fdt, Tree) != 0) {
+    } else if (linux_fdt_transplant(Handoff->fdt, Tree) != 0 ||
+               RecoverInstallerSerial(Entry, Handoff, Tree) != 0) {
         MenuCheckpoint("Menu linux FDT transplant failed\n");
         return EFI_VOLUME_CORRUPTED;
     } else {
@@ -129,6 +236,7 @@ EFI_STATUS PianoTransplantLinuxFdt(VOID *Tree)
     return EFI_SUCCESS;
 }
 
+#ifndef PIANO_BRIDGE_HOST_TEST
 EFI_STATUS PianoLoadEntryArgs(
     EFI_HANDLE Volume, CONST CHAR16 *ArgsFile, CONST CHAR16 *ExtraArgs, CHAR16 **OutOptions)
 {
@@ -489,3 +597,4 @@ VOID PianoApplyStage0Handoff(UNIXNU_CONFIG *Config)
         AsciiStrCpyS(Config->Notice, sizeof(Config->Notice), Decision.notice);
     }
 }
+#endif

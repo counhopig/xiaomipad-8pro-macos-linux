@@ -366,8 +366,301 @@ static void test_append(void)
     check("/chosen", key, flag, sizeof(flag));
 }
 
+// Compile the actual transplant path with synthetic EFI services and RAM.
+#include <stdlib.h>
+#include "../BootHandoff.h"
+#define PIANO_BRIDGE_HOST_TEST
+#define EFI_MEMORY_DESCRIPTOR_VERSION 1
+#define STATIC static
+#define CONST const
+#define VOID void
+#define TRUE 1
+#define FALSE 0
+#define MIN(a,b) ((a)<(b)?(a):(b))
+typedef uint8_t UINT8, BOOLEAN;
+typedef uint32_t UINT32;
+typedef int32_t INT32;
+typedef uint64_t UINT64;
+typedef uintptr_t UINTN;
+typedef char CHAR8;
+typedef int EFI_STATUS;
+typedef lfdt_desc EFI_MEMORY_DESCRIPTOR;
+enum { EFI_SUCCESS, EFI_VOLUME_CORRUPTED, EFI_BUFFER_TOO_SMALL, UniXNUEntryLinux,
+       EfiBootServicesData = 4, EfiReservedMemoryType = 0 };
+typedef struct {
+    const char *Id;
+    int Type, Volume;
+    const stage0_u16 *Path, *Initrd, *Dtb, *ArgsFile;
+} UNIXNU_ENTRY;
+typedef struct { uint32_t type, len; } EFI_HOB_GENERIC_HEADER;
+typedef struct {
+    EFI_HOB_GENERIC_HEADER h;
+    UINT64 PhysicalStart, ResourceLength, ResourceType;
+} EFI_HOB_RESOURCE_DESCRIPTOR;
+typedef struct {
+    EFI_HOB_GENERIC_HEADER h;
+    struct { UINT64 MemoryBaseAddress, MemoryLength, MemoryType, Name; } AllocDescriptor;
+} EFI_HOB_MEMORY_ALLOCATION;
+enum { EFI_HOB_TYPE_RESOURCE_DESCRIPTOR = 1, EFI_HOB_TYPE_MEMORY_ALLOCATION, EFI_RESOURCE_SYSTEM_MEMORY };
+#define GET_HOB_TYPE(p) (((EFI_HOB_GENERIC_HEADER *)(p))->type)
+#define GET_HOB_LENGTH(p) (((EFI_HOB_GENERIC_HEADER *)(p))->len)
+#define END_OF_HOB_LIST(p) (!GET_HOB_TYPE(p))
+#define GET_NEXT_HOB(p) ((uint8_t *)(p) + GET_HOB_LENGTH(p))
+#define IsZeroGuid(p) (*(p) == 0)
+static struct {
+    EFI_HOB_RESOURCE_DESCRIPTOR r;
+    EFI_HOB_MEMORY_ALLOCATION a[2];
+    EFI_HOB_GENERIC_HEADER end;
+} hobs;
+#define GetHobList() (&hobs.r)
+#define FdtGetProp fdt_getprop
+#define FdtTotalSize(p) (sizeof(abl))
+#define MenuCheckpoint(msg) ((void)0)
+#define HANDOFF_HAS(p,field) ((p) != NULL)
+struct handoff { const void *fdt; unsigned size; };
+enum { HANDOFF_OFFSET = 80 };
+static _Alignas(4096) struct {
+    uint8_t header[64], padding[HANDOFF_OFFSET - 64];
+    struct handoff handoff;
+    uint8_t rest[12 * 4096 - HANDOFF_OFFSET - sizeof(struct handoff)];
+} memory;
+#define PIANO_KERNEL_LOAD ((UINTN)&memory)
+#define PIANO_INITRD_TOP (PIANO_KERNEL_LOAD + sizeof(memory))
+static struct handoff *record;
+#define GetEntryHandoff() record
+static int mHaveAndroid, mHandoffSeen, mInstalledOs;
+static int reads, calls, pools, fail_alloc, retries, map_version = 1;
+static size_t probe_size = sizeof(lfdt_desc)*2;
+static struct { lfdt_desc d; uint64_t extra; } descriptors[2];
+
+static void *AllocatePool(size_t n)
+{
+    if (fail_alloc == pools + 1) return NULL;
+    ++pools;
+    return malloc(n);
+}
+
+static void FreePool(void *p)
+{
+    assert(p && pools > 0);
+    --pools;
+    free(p);
+}
+
+static int map_memory(UINTN *bytes, lfdt_desc *map, UINTN *k, UINTN *stride, UINT32 *version)
+{
+    ++calls;
+    *version = map_version;
+    *k = 1;
+    *stride = sizeof(*descriptors);
+    if (map && calls > retries + 1) {
+        assert(*bytes >= sizeof(descriptors));
+        memcpy(map, descriptors, sizeof(descriptors));
+        *bytes = sizeof(descriptors);
+        return EFI_SUCCESS;
+    }
+    *bytes = probe_size;
+    return EFI_BUFFER_TOO_SMALL;
+}
+
+static struct services { int (*GetMemoryMap)(UINTN *, lfdt_desc *, UINTN *, UINTN *, UINT32 *); }
+    services = {map_memory}, *gBS = &services;
+
+static void CopyMem(void *dstp, const void *src, size_t n)
+{
+    if (!reads) assert(src == memory.header && n == 64);
+    else assert(reads == 1 && n == 32789 && (UINTN)src == PIANO_INITRD_TOP - 17 - n);
+    ++reads;
+    memcpy(dstp, src, n);
+}
+
+#include "../PianoBootBridge.c"
+
+#define FLAG "hwid.project=9 bootconfig"
+#define PATH u"\\EFI\\installer\\fixture\\"
+static UNIXNU_ENTRY installer = {"installer", UniXNUEntryLinux, 1, PATH u"Image",
+                                 PATH u"initramfs.img", PATH u"piano.dtb", PATH u"cmdline"};
+
+static void bridge_input(UNIXNU_ENTRY *entry, UINTN address, const char *args,
+                         int maps, int copies, const char *expected)
+{
+    calls = reads = 0;
+    empty();
+    int a = fdt_add_subnode(abl, 0, "chosen"), c = fdt_add_subnode(dst, 0, "chosen");
+    uint64_t start = __builtin_bswap64(address);
+    uint64_t end = __builtin_bswap64(PIANO_INITRD_TOP - 17);
+    assert(!fdt_setprop(abl, a, "bootargs", args, strlen(args)+1));
+    assert(!fdt_setprop(abl, a, "linux,initrd-start", &start, 8));
+    assert(!fdt_setprop(abl, a, "linux,initrd-end", &end, 8));
+    assert(!fdt_setprop(dst, c, "bootargs", "linux", 6));
+    assert(!fdt_setprop(dst, c, "linux,initrd-start", "test", 4));
+    assert(!fdt_setprop(dst, c, "linux,initrd-end", "more", 4));
+    assert(!fdt_setprop(dst, c, key, "stale", 6));
+    uint8_t before[sizeof(abl)];
+    memcpy(before, abl, sizeof(abl));
+    assert(PianoTransplantLinuxFdt(entry, dst) == EFI_SUCCESS);
+    assert(!pools && calls == maps && reads == copies);
+    check("/chosen", key, expected, expected ? strlen(expected)+1 : 0);
+    check("/chosen", "bootargs", "linux", 6);
+    check("/chosen", "linux,initrd-start", "test", 4);
+    check("/chosen", "linux,initrd-end", "more", 4);
+    assert(!memcmp(before, abl, sizeof(abl)));
+}
+
+static void bridge_case(const char *args, int maps, int copies, const char *expected)
+{
+    bridge_input(&installer, PIANO_KERNEL_LOAD + 8192, args, maps, copies, expected);
+}
+
+static void test_bridge(void)
+{
+    UINTN base = PIANO_KERNEL_LOAD;
+    hobs.r = (EFI_HOB_RESOURCE_DESCRIPTOR){{1,sizeof(hobs.r)},base,sizeof(memory),3};
+    for (unsigned i = 0; i < 2; ++i) {
+        UINTN address = base + 6*4096*i;
+        hobs.a[i] = (EFI_HOB_MEMORY_ALLOCATION){{2,sizeof(hobs.a[i])},{address,6*4096,4*i,0}};
+        descriptors[i].d = (lfdt_desc){4*i,0,address,0,6,8};
+    }
+    record = &memory.handoff;
+    *record = (struct handoff){abl,sizeof(*record)};
+    mHandoffSeen = mHaveAndroid = 1;
+    le32(memory.header+16, 8192);
+    le32(memory.header+56, 0x644d5241);
+    const char cfg[] = "androidboot.flash.locked=0\n" GOOD;
+    unsigned len = pack(cfg, strlen(cfg));
+    uint8_t *payload = memory.rest + sizeof(memory.rest) - 17 - len;
+    memcpy(payload, tail, len);
+    bridge_case(FLAG, 2, 2, FLAG " " GOOD);
+    *payload ^= 1;
+    bridge_case(FLAG, 2, 2, FLAG);
+    *payload ^= 1;
+    map_version = 0;
+    bridge_case(FLAG, 2, 0, FLAG);
+    map_version = 1;
+    probe_size = SIZE_MAX;
+    bridge_case(FLAG, 1, 0, FLAG);
+    probe_size = 0;
+    bridge_case(FLAG, 1, 0, FLAG);
+    probe_size = sizeof(descriptors);
+    retries = 1;
+    bridge_case(FLAG, 3, 2, FLAG " " GOOD);
+    retries = 2;
+    bridge_case(FLAG, 3, 0, FLAG);
+    retries = 0;
+    for (fail_alloc = 2; fail_alloc; --fail_alloc) bridge_case(FLAG, fail_alloc-1, 0, FLAG);
+
+    memory.header[56] ^= 1;
+    bridge_case(FLAG, 2, 1, FLAG);
+    memory.header[56] ^= 1;
+    const unsigned sizes[] = {0,64,HANDOFF_OFFSET,8193};
+    for (unsigned i = 0; i < sizeof(sizes)/sizeof(*sizes); ++i) {
+        le32(memory.header+16, sizes[i]);
+        bridge_case(FLAG, 2, 1, FLAG);
+    }
+    le32(memory.header+16, 8192);
+    le32(memory.header+20, 1);
+    bridge_case(FLAG, 2, 1, FLAG);
+    le32(memory.header+20, 0);
+    bridge_input(&installer, base + 8193, FLAG, 0, 0, FLAG);
+
+    // Exclude just the header, then just the end of the tail.
+    EFI_HOB_RESOURCE_DESCRIPTOR resource = hobs.r;
+    hobs.r.PhysicalStart += 4096;
+    hobs.r.ResourceLength -= 4096;
+    bridge_case(FLAG, 0, 0, FLAG);
+    hobs.r.PhysicalStart = base;
+    bridge_case(FLAG, 0, 0, FLAG);
+    hobs.r = resource;
+
+    EFI_HOB_MEMORY_ALLOCATION first = hobs.a[0], last = hobs.a[1];
+    hobs.a[0].AllocDescriptor.MemoryBaseAddress += 4096;
+    hobs.a[0].AllocDescriptor.MemoryLength -= 4096;
+    bridge_case(FLAG, 0, 0, FLAG);
+    hobs.a[0] = first;
+    hobs.a[1].AllocDescriptor.MemoryLength -= 4096;
+    bridge_case(FLAG, 0, 0, FLAG);
+    hobs.a[1] = last;
+
+    // An unrelated aligned allocation wraps to zero after full coverage.
+    hobs.a[0].AllocDescriptor.MemoryLength = sizeof(memory);
+    hobs.a[1].AllocDescriptor.MemoryBaseAddress = PIANO_INITRD_TOP;
+    hobs.a[1].AllocDescriptor.MemoryLength = 0 - PIANO_INITRD_TOP;
+    bridge_case(FLAG, 0, 0, FLAG);
+    hobs.a[0] = first;
+    hobs.a[1] = last;
+
+    lfdt_desc head = descriptors[0].d;
+    descriptors[0].d.PhysicalStart += 4096;
+    descriptors[0].d.NumberOfPages--;
+    bridge_case(FLAG, 2, 0, FLAG);
+    descriptors[0].d.PhysicalStart = base; // Interior gap, same final end.
+    bridge_case(FLAG, 2, 0, FLAG);
+    descriptors[0].d = head;
+    descriptors[0].d.NumberOfPages += 1ULL << 52;
+    bridge_case(FLAG, 2, 0, FLAG);
+    descriptors[0].d = head;
+
+    for (unsigned i = 0; i < 2; ++i) {
+        lfdt_desc saved = descriptors[i].d;
+        descriptors[i].d.Type = 11;
+        bridge_case(FLAG, 2, 0, FLAG);
+        descriptors[i].d = saved;
+        EFI_HOB_MEMORY_ALLOCATION original = hobs.a[i];
+        hobs.a[i].AllocDescriptor.MemoryType = 7;
+        bridge_case(FLAG, 0, 0, FLAG);
+        hobs.a[i].AllocDescriptor.MemoryType = 4;
+        hobs.a[i].AllocDescriptor.MemoryLength = UINT64_MAX;
+        bridge_case(FLAG, 0, 0, FLAG);
+        hobs.a[i] = original;
+    }
+    hobs.a[1].AllocDescriptor.MemoryBaseAddress += 4096;
+    bridge_case(FLAG, 0, 0, FLAG);
+    hobs.a[1].AllocDescriptor.MemoryBaseAddress -= 8192;
+    hobs.a[1].AllocDescriptor.MemoryLength += 4096;
+    bridge_case(FLAG, 0, 0, FLAG);
+    hobs.a[1] = last;
+    hobs.a[1].AllocDescriptor.Name = 1;
+    bridge_case(FLAG, 0, 0, FLAG);
+    hobs.a[1].AllocDescriptor.Name = 0;
+    hobs.a[1].h.len = 8;
+    bridge_case(FLAG, 0, 0, FLAG);
+    hobs.a[1].h.len = sizeof(hobs.a[1]);
+    hobs.r.h.len = 0;
+    bridge_case(FLAG, 0, 0, FLAG);
+    hobs.r.h.len = 8;
+    bridge_case(FLAG, 0, 0, FLAG);
+    hobs.r.h.len = sizeof(hobs.r);
+    hobs.r.ResourceType = 0;
+    bridge_case(FLAG, 0, 0, FLAG);
+    hobs.r.ResourceType = EFI_RESOURCE_SYSTEM_MEMORY;
+    bridge_case("v2", 0, 0, "v2");
+    bridge_case(FLAG " " ASSIGN, 0, 0, FLAG " " ASSIGN);
+    bridge_input(NULL, base + 8192, FLAG, 0, 0, FLAG);
+    installer.Type = 0;
+    bridge_case(FLAG, 0, 0, FLAG);
+    installer.Type = UniXNUEntryLinux;
+    installer.Volume = 0;
+    bridge_case(FLAG, 0, 0, FLAG);
+    installer.Volume = 1;
+    installer.Id = "linux";
+    bridge_case(FLAG, 0, 0, FLAG);
+    installer.Id = "installer";
+    installer.Path = NULL;
+    bridge_case(FLAG, 0, 0, FLAG);
+    installer.Path = PATH u"Image";
+    mHaveAndroid = 0;
+    bridge_case(FLAG, 0, 0, FLAG);
+    mHaveAndroid = 1;
+    mHandoffSeen = 0;
+    bridge_case(FLAG, 0, 0, FLAG);
+    mHandoffSeen = 1;
+    record = NULL;
+    bridge_case(FLAG, 0, 0, NULL);
+}
+
 int main(void)
 {
+    test_bridge();
     test_bounds();
     test_spans();
     test_footer();

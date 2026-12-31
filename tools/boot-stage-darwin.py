@@ -35,6 +35,8 @@ def render_boot_board_header(board_cfg):
         ("PIANO_INPUT_GPIO_PPID", inp["gpio_ppid"], "U"),
         ("PIANO_INPUT_GPIO_VOL_DOWN_BIT", inp["gpio_vol_down_bit"], "U"),
         ("PIANO_INPUT_GPIO_VOL_UP_BIT", inp["gpio_vol_up_bit"], "U"),
+        ("PIANO_KERNEL_LOAD", stage0.get("kernel_load", 0), "ULL"),
+        ("PIANO_INITRD_TOP", stage0.get("initrd_top", 0), "ULL"),
         ("PIANO_MAILBOX_BASE", mailbox, "UL"),
         ("PIANO_SDAM_PPID", sdam_ppid, "U"),
         ("PIANO_SDAM_OFFSET", sdam_offset, "U"),

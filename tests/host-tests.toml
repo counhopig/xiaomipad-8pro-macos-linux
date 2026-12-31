@@ -1400,7 +1400,9 @@ run = "python3 tests/installer/test_self_image.py"
 
 [[test]]
 name = "installer-fdt-bootargs"
-paths = ["firmware/boot-manager/LinuxFdtTransplant.h", "firmware/boot-manager/tests/test_fdt_bootargs.c", "boot/installer/installer-self-image"]
+paths = ["firmware/boot-manager/LinuxFdtTransplant.h", "firmware/boot-manager/tests/test_fdt_bootargs.c",
+         "firmware/boot-manager/PianoBootBridge.c", "firmware/boot-manager/unixnu-boot-manager.patch",
+         "tools/boot-stage-darwin.py", "boot/installer/installer-self-image"]
 run = '''
 [ -f "$(cc -print-file-name=libfdt.so)" ] || ln -sf "$(cc -print-file-name=libfdt.so.1)" "$OUT/libfdt.so"
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all firmware/boot-manager/tests/test_fdt_bootargs.c -L"$OUT" -lfdt -o "$OUT/fdt-bootargs"
