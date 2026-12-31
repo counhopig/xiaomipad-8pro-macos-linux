@@ -11,6 +11,12 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <time.h>
+#ifdef __APPLE__
+#include <stdlib.h>
+#else
+#include <sys/random.h>
+#endif
 
 int gh_open(uint32_t *), gh_stop(uint32_t), gh_close(uint32_t);
 int gh_create(uint32_t, uint64_t, uint64_t);
@@ -54,19 +60,50 @@ static off_t regular_size(int fd)
     return !SYS(fstat(fd, &st)) && S_ISREG(st.st_mode) ? st.st_size : 0;
 }
 
-static int prepare(uint8_t *mem, off_t n)
+static int boot_seed(uint8_t *seed)
+{
+#ifdef __APPLE__
+    arc4random_buf(seed, guest_seed_bytes);
+#else
+    for (size_t done = 0; done < guest_seed_bytes;) {
+        ssize_t n = getrandom(seed + done, guest_seed_bytes - done, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return !report("getrandom", n ? errno : EIO);
+        done += (size_t)n;
+    }
+#endif
+    return 1;
+}
+
+static int prepare_trees(uint8_t *out, off_t n, struct named_boot boot)
 {
     // dev 95acd47e examples/check.rs handoff: x0 = 0x88000000, x1..3 = 0, branch to 0x80000000.
     _Static_assert(GUEST_RAM == 0x80000000 && GUEST_RAM + dt == 0x88000000, "entry addresses");
     const uint32_t entry[] = {0xd2b10000, 0xaa1f03e1, 0xaa1f03e2, 0xaa1f03e3, 0xd2b00004, 0xd61f0080};
     memcpy(parcel, entry, sizeof entry);
-    unsigned mask = hvc | (disk >= 0) << 1 | (net_fd >= 0) << 2;
-    const struct named_boot boot = {0x40200000, GUEST_RAM + initrd, GUEST_RAM + initrd + (uint64_t)n, mask};
+    boot.image = 0x40200000;
+    boot.initrd = GUEST_RAM + initrd;
+    boot.end = boot.initrd + (uint64_t)n;
+    boot.slots = hvc | (disk >= 0) << 1 | (net_fd >= 0) << 2;
     const unsigned slots = 3;
     return build_tree(&boot, parcel + unit, unit, sizeof parcel, 0, SM8750_GUNYAH_RAM_LABEL, requested, slots, NULL) &&
-           build_tree(&boot, mem + dt, unit, ram_bytes, 0, 0, requested, slots,
+           build_tree(&boot, out, unit, ram_bytes, 0, 0, requested, slots,
                       hvc ? "earlycon=uart8250,mmio32,0x09000000 console=hvc0 rdinit=/init" :
                       "earlycon=uart8250,mmio32,0x09000000 keep_bootcon rdinit=/init");
+}
+
+static int prepare(uint8_t *mem, off_t n)
+{
+    struct timespec ts;
+    uint8_t seed[guest_seed_bytes];
+    char utc[guest_utc_digits + 1];
+    if (SYS(clock_gettime(CLOCK_REALTIME, &ts))) return 0;
+    if (ts.tv_sec < GUEST_UTC_MIN || ts.tv_sec > GUEST_UTC_MAX)
+        return !report("host UTC", ERANGE);
+    if (snprintf(utc, sizeof utc, "%lld", (long long)ts.tv_sec) != guest_utc_digits || !boot_seed(seed))
+        return 0;
+    struct named_boot boot = {.rng_seed = seed, .rng_seed_len = sizeof seed, .utc_seconds = utc};
+    return prepare_trees(mem + dt, n, boot);
 }
 
 // The waiter hangs up the pipe even if Stop must wait for a running vCPU.

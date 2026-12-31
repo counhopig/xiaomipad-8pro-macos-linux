@@ -32,9 +32,17 @@ static ssize_t test_send(int, const void *, size_t, int);
 static ssize_t test_recv(int, void *, size_t, int);
 #define send test_send
 #define recv test_recv
+#include <time.h>
+#include <sys/random.h>
+static int test_clock(clockid_t, struct timespec *);
+static ssize_t test_random(void *, size_t, unsigned);
+#define clock_gettime test_clock
+#define getrandom test_random
 #define main launch
 #include "../gunyah/linux.c"
 #undef main
+#undef getrandom
+#undef clock_gettime
 #undef send
 #undef recv
 #undef pread
@@ -48,7 +56,6 @@ static ssize_t test_recv(int, void *, size_t, int);
 #undef mmap
 #include <assert.h>
 #include <stdatomic.h>
-#include <time.h>
 #include <stdlib.h>
 
 int gh_ring(uint32_t, uint32_t);
@@ -59,6 +66,38 @@ static atomic_int stops, steps[2];
 static int spawned, outstanding;
 static uint8_t *mapping;
 #define IS(name) (!strcmp(mode, name))
+
+static int clocks, reads;
+static int test_clock(clockid_t id, struct timespec *ts)
+{
+    assert(id == CLOCK_REALTIME);
+    ++clocks;
+    ts->tv_sec = IS("boot-negative") ? -1 : IS("boot-before") ? 1704067199 :
+                 IS("boot-after") ? 4102444801LL : IS("chosen") ?
+                 (clocks == 1 ? 1704067200 : 4102444800LL) : 1798711200;
+    if (!IS("boot-clock")) return 0;
+    errno = EIO;
+    return -1;
+}
+
+static ssize_t test_random(void *p, size_t size, unsigned flags)
+{
+    int step = reads++ % 3;
+    assert(!flags && size == (step == 2 ? 25 : 32));
+    if (!step) {
+        errno = EINTR;
+        return -1;
+    }
+    if (step == 2 && IS("boot-error")) {
+        errno = EIO;
+        return -1;
+    }
+    if (step == 2 && IS("boot-zero")) return 0;
+    size_t n = step == 1 ? 7 : size;
+    for (size_t i = 0; i < n; ++i)
+        ((uint8_t *)p)[i] = (uint8_t)((clocks - 1) * 32 + 32 - size + i);
+    return (ssize_t)n;
+}
 
 static int opened[3], files;
 static int write_calls, sync_calls;
@@ -280,6 +319,7 @@ int IOConnectCallMethod(uint32_t connection, uint32_t selector, const uint64_t *
         dump("rm.dtb", p + unit);
         dump("linux.dtb", mapping + dt);
     }
+    assert(clocks == 1 && reads == 3);
     ++starts;
     *out = IS("cpus") ? 2 : IS("smp-count") ? 1 : requested;
     return IS("start");
@@ -930,6 +970,11 @@ static int checked_launch(int argc, char **argv, int blocked)
     else if (!rc || blocked) assert(n == 0);
     else {
         assert(n > 0 && strstr(line, "gh-linux: ") == line);
+        if (!strncmp(mode, "boot-", 5)) {
+            const char *expected = IS("boot-clock") ? "gh-linux: clock_gettime(CLOCK_REALTIME, &ts) (0x5)\n" :
+                reads ? "gh-linux: getrandom (0x5)\n" : "gh-linux: host UTC (0x22)\n";
+            assert(n == (ssize_t)strlen(expected) && !strcmp(line, expected));
+        }
         if (IS("bad") && !strcmp(argv[1], "missing")) assert(strstr(line, "open Image (0x2)"));
         if (IS("bad") && !strcmp(argv[2], "missing")) assert(strstr(line, "open initramfs (0x2)"));
         if (IS("bad") && !strcmp(argv[2], "initrd") && !strcmp(argv[1], "Image"))
@@ -960,10 +1005,75 @@ static int checked_launch(int argc, char **argv, int blocked)
     return rc;
 }
 
+static void chosen_tests(void)
+{
+    uint8_t *mem = calloc(1, dt + unit);
+    assert(mem);
+    if (IS("legacy")) {
+        for (requested = 1; requested <= 2; ++requested) {
+            for (unsigned mask = 0; mask < 8; ++mask) {
+                hvc = mask & 1;
+                disk = mask & 2 ? 4 : -1;
+                net_fd = mask & 4 ? 5 : -1;
+                memset(parcel, 0, sizeof parcel);
+                memset(mem + dt, 0, unit);
+                assert(prepare_trees(mem + dt, 5, (struct named_boot){0}));
+                assert(fwrite(parcel + unit, unit, 1, stdout) == 1);
+                assert(fwrite(mem + dt, unit, 1, stdout) == 1);
+            }
+        }
+        free(mem);
+        return;
+    }
+    assert(prepare_trees(mem + dt, 5, (struct named_boot){0}));
+    dump("legacy.dtb", mem + dt);
+    dump("legacy-rm.dtb", parcel + unit);
+    assert(prepare(mem, 5));
+    dump("first.dtb", mem + dt);
+    dump("rm.dtb", parcel + unit);
+    assert(prepare(mem, 5) && clocks == 2 && reads == 6);
+    dump("second.dtb", mem + dt);
+    dump("rm2.dtb", parcel + unit);
+
+    uint8_t bytes[33] = {0};
+    struct named_boot boot = {.rng_seed = bytes, .rng_seed_len = 32};
+    assert(prepare_trees(mem + dt, 5, boot));
+    dump("seed.dtb", mem + dt);
+    boot.rng_seed_len = 0;
+    assert(!prepare_trees(mem + dt, 5, boot));
+    boot.rng_seed_len = 31;
+    assert(!prepare_trees(mem + dt, 5, boot));
+    boot.rng_seed_len = 33;
+    assert(!prepare_trees(mem + dt, 5, boot));
+    boot.rng_seed = NULL;
+    assert(!prepare_trees(mem + dt, 5, boot));
+    boot.rng_seed_len = 0;
+    boot.utc_seconds = "1798711200";
+    assert(prepare_trees(mem + dt, 5, boot));
+    dump("time.dtb", mem + dt);
+    const char *bad[] = {"", "-1", "1704067199", "4102444801", "179871120", "17987112000",
+                         "+798711200", "179871120/", "179871120:", "9999999999", "1798711200 "};
+    for (unsigned i = 0; i < sizeof bad / sizeof *bad; ++i) {
+        boot.utc_seconds = bad[i];
+        assert(!prepare_trees(mem + dt, 5, boot));
+    }
+    free(mem);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 4 || argc == 5);
     mode = argv[3];
+    if (IS("chosen") || IS("legacy")) {
+        chosen_tests();
+        return 0;
+    }
+    if (!strncmp(mode, "boot-", 5)) {
+        assert(checked_launch(3, argv, 0) == 1);
+        assert(clocks == 1 && reads == (IS("boot-error") || IS("boot-zero") ? 3 : 0));
+        assert(!starts && !runs && stops == 1 && unmaps == 1 && closes == 1);
+        return 0;
+    }
     uint64_t cpus;
     assert(gh_start(44, parcel, unit, &cpus) && gh_start(44, parcel, (64u << 20) + 1, &cpus));
     int blocked = IS("hvc-pipe") || IS("pipe-int") || IS("pipe-term");

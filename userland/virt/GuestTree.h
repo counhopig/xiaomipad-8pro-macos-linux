@@ -76,11 +76,28 @@ static inline void tree_cells(struct tree *t, const char *name, const uint32_t *
 #define WIDE(v) (uint32_t)((uint64_t)(v) >> 32), (uint32_t)(v)
 
 // Named guests have two trees. RM sees the lent image, Linux sees only shared RAM.
+enum { guest_seed_bytes = 32, guest_utc_digits = 10 };
+#define GUEST_UTC_MIN 1704067200LL  // 2024-01-01 UTC
+#define GUEST_UTC_MAX 4102444800LL  // 2100-01-01 UTC
 struct named_boot {
     uint64_t image, initrd, end;
     unsigned slots;   // Bit i enables MMIO slot i and its matching doorbell.
+    const uint8_t *rng_seed;
+    size_t rng_seed_len;
+    const char *utc_seconds;
 };
-// The bytes written, or 0 when they do not fit.
+
+static inline int guest_valid_utc(const char *s)
+{
+    int64_t seconds = 0;
+    for (unsigned i = 0; i < guest_utc_digits; ++i) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        seconds = seconds * 10 + (s[i] - '0');
+    }
+    return !s[guest_utc_digits] && seconds >= GUEST_UTC_MIN && seconds <= GUEST_UTC_MAX;
+}
+
+// The bytes written, or 0 on invalid chosen data or insufficient space.
 static inline uint32_t build_tree(const struct named_boot *boot, uint8_t *out, uint32_t cap, uint64_t ram, uint64_t pool,
                                   uint32_t pool_label, unsigned cpus, unsigned devices, const char *command)
 {
@@ -104,6 +121,13 @@ static inline uint32_t build_tree(const struct named_boot *boot, uint8_t *out, u
     tree_open(&t, "chosen");
     if (command) tree_string(&t, "bootargs", command);
     if (boot && !rm) {
+        if (boot->rng_seed_len != (boot->rng_seed ? guest_seed_bytes : 0)) return 0;
+        if (boot->utc_seconds && !guest_valid_utc(boot->utc_seconds)) return 0;
+        if (boot->rng_seed) {
+            tree_name(&t, "rng-seed", guest_seed_bytes);
+            tree_raw(&t, boot->rng_seed, guest_seed_bytes);
+        }
+        if (boot->utc_seconds) tree_string(&t, "piano,utc-seconds", boot->utc_seconds);
         CELLS(&t, "linux,initrd-start", WIDE(boot->initrd));
         CELLS(&t, "linux,initrd-end", WIDE(boot->end));
     }

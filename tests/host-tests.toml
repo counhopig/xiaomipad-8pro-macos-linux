@@ -2729,6 +2729,34 @@ cc -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined
 cd "$OUT"
 python3 -c 'open("Image","wb").write(bytes(16)+(4096).to_bytes(8,"little")+bytes(32)+b"ARMd"+bytes(4))'
 printf hello >initrd
+# All 32 padded legacy trees (1/2 CPUs, eight slot masks, RM then Linux) from ce4791b5.
+timeout 10 ./named Image initrd legacy >legacy.bin
+echo "2bd90debef55b44e5c5e6c17c67a0d3eb2739c9309666d2ee9c5aadcc8f6f1be  legacy.bin" | sha256sum -c -
+for mode in chosen boot-negative boot-before boot-after boot-clock boot-error boot-zero; do
+    timeout 3 ./named Image initrd "$mode" >console 2>diag
+    test ! -s console && test ! -s diag || exit 1
+done
+cmp legacy-rm.dtb rm.dtb
+cmp legacy-rm.dtb rm2.dtb
+python3 -B - <<'PY'
+import subprocess
+def check(tree, seed=None, utc=None):
+    def get(*args):
+        return subprocess.check_output(["fdtget", *args]).split()
+    props = get("-p", tree, "/chosen")
+    for key, value in (("rng-seed", seed), ("piano,utc-seconds", utc)):
+        assert props.count(key.encode()) == int(value is not None)
+        if value is not None:
+            assert bytes(map(int, get("-tbu", tree, "/chosen", key))) == value
+check("legacy.dtb")
+check("legacy-rm.dtb")
+check("first.dtb", bytes(range(32)), b"1704067200\0")
+check("second.dtb", bytes(range(32, 64)), b"4102444800\0")
+check("rm.dtb")
+check("rm2.dtb")
+check("seed.dtb", bytes(32))
+check("time.dtb", utc=b"1798711200\0")
+PY
 for mode in off late-term late-int late-full reset absent denied collision cpus start trap mmio unknown signal interrupt stop close; do
     timeout 10 ./named Image initrd "$mode" >console
     if [ "$mode" = off ]; then test "$(cat console)" = Q; fi
@@ -2740,15 +2768,15 @@ check_one_cpu() {
     GH_TEST_512=1 timeout -k 1 3 ./named Image initrd "$@" </dev/null >console
     sha256sum -c default.sha256
 }
-# Full padded trees from the pre-disk launcher at 7acfa519.
-echo "8ee4ea6caa2d321b720de9ad0ca82b27714ef0cfdefd0d96a3ecf39302e7fc84  linux.dtb" | sha256sum -c -
+# Padded named trees with fixed clock and entropy fixtures.
+echo "3edab5ac7df2086285977511fd3014bd70e3128c9c45f3d5ae772341272535ff  linux.dtb" | sha256sum -c -
 echo "b25b91dd39295fd28a1b3d743faef5ecda5541db28432b9bbb49a58440cb5853  rm.dtb" | sha256sum -c -
 check_one_cpu off
 for mode in tx rx ring rx-error bounds direction empty width invalid pipe input-error spawn cancel; do
     timeout -k 1 3 ./named Image initrd "hvc-$mode" >console
     if [ "$mode" = tx ]; then test "$(cat console)" = TX; fi
 done
-echo "0ef4516bc11c6e97467fd4753332596079e35553e4c15c8cf46b1a3664810df3  linux.dtb" | sha256sum -c -
+echo "9e39905b0ee2ad3eb5772a0e7c61f29d974bc41996004fb0ca551021afae93c8  linux.dtb" | sha256sum -c -
 echo "c05072da11004f8fccb8c5499d38f5e1e84578b6f640c3b85c467397b86f0a5c  rm.dtb" | sha256sum -c -
 check_one_cpu hvc-tx
 node=/virtio_mmio@a000000
@@ -2804,8 +2832,8 @@ timeout 3 ./named Image initrd blk-short short.img
 for mode in read eintr partial eio id out range wrap cross unaligned bounds gpa loop status direction header large term int; do
     timeout 3 ./named Image initrd "blk-$mode" disk.img
 done
-# Full padded disk-only and disk + console trees from 6bca934e.
-echo "fd834d283273a966e96ceca93e6ab9d6c5fd0cd0ba917fb2eb32e15108d84b30  linux.dtb" | sha256sum -c -
+# Padded disk-only and disk + console trees with the same fixtures.
+echo "969176c68c1a54d26e053d7e3b39df494a4a093713dd3a9a5f3051e90705cc62  linux.dtb" | sha256sum -c -
 echo "47acd1cff2f5f6d112fbe0bd9012bfb8df99e6fec42722113b46bc65eb2bdad2  rm.dtb" | sha256sum -c -
 check_one_cpu blk-read disk.img
 if fdtget -l linux.dtb "$node" || fdtget -l rm.dtb "$bell"; then exit 1; fi
@@ -2816,7 +2844,7 @@ test "$(fdtget -tu linux.dtb "$disk" interrupts)" = "0 17 1"
 test "$(fdtget -tu rm.dtb "$irq" interrupts)" = "0 17 1"
 test "$(fdtget -tu rm.dtb "$irq" label)" = 11
 timeout 3 ./named Image initrd blk-both disk.img </dev/null
-echo "ce2123313d0828603738b267ace1e5c55eff29999276fa943537db2378b58ff7  linux.dtb" | sha256sum -c -
+echo "f30ab7fda0788c452fe56a1d6006d51b5d8d8b1cbb60bf616440da38809036fd  linux.dtb" | sha256sum -c -
 echo "d533a64278b96201ea1826018dfc591e4f853f376b9a1b35dcd6785f011151d1  rm.dtb" | sha256sum -c -
 check_one_cpu blk-both disk.img
 test "$(fdtget -tu linux.dtb "$node" interrupts)" = "0 16 1"
@@ -2831,15 +2859,15 @@ for mode in pipe stream closed unconnected duplicate missing single retry big sh
     timeout -k 1 3 ./named Image initrd "net-$mode" </dev/null
     case "$mode" in
         single|hvc|disk|all)
-            # Full padded network trees from 1bba8db8.
+            # Padded network trees with the same fixtures.
             case "$mode" in
-                single) linux=892b415f43eae60f7f283d09c4261821e7dc740983905bc892d412634537aaf2
+                single) linux=730a76188d611d3577f166df00a51f78a5751517452534bb91d51af8600a1c4a
                      rm=1e15ad2bf3ece00a3a68f427c7af1e7c2c55d9d06e382f0c5e8ae516fa02620a;;
-                hvc) linux=4d24b15cf2fad9c041d36219f671f7713bb8caf097222eb85a40c2ab7b3cc146
+                hvc) linux=ba2df08c9a5ea3e4b42ed01749acec6279e5d050fa9faaeb3fc48f5009e980ce
                      rm=deb7b30f63071cb94d7ccda48817460a4a48954f32e156fca4ac686786dfff77;;
-                disk) linux=ecb5f17aa606b15a98eb39df9fd79553253d9bd49e7061bce4abbd0689c92f76
+                disk) linux=9755ccd1507db1383f747ad10912e4e55b549d207f88e99c5c34744eab19b0f2
                      rm=21eeafa9620d0ee75730946a0588df02af8fa442a5e0b6dfbbf061a9dc91b5b3;;
-                all) linux=054fb90507ba527f41fb85ae30f3db5ab7b8b090e3c0331f60d75479ea63a63d
+                all) linux=21b5b4ebcc18c906d1a1070e869a2a12dc460afd35e79525e6c36a30e4febc5f
                      rm=bc28393f6f312237ebc30149a0e4ba3754bb2384eaf2989379bd86727b899136;;
             esac
             echo "$linux  linux.dtb" | sha256sum -c -
