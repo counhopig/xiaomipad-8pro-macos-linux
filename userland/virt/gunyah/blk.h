@@ -3,12 +3,17 @@
 #define BLOCK_BASE (GUEST_VIRTIO + 0x1000)
 enum { SECTOR = 512, BLK_RO = 1 << 5, BLK_FLUSH = 1 << 9 };
 enum { BLK_LIMITS = (1 << 1) | (1 << 2) }; // SIZE_MAX and SEG_MAX
-// Allow the Linux 7.4 default request cap in one segment. A full chain still fits used.len.
-static struct {
-    uint64_t sectors;
-    uint32_t size_max, seg_max;
-} block_config = {0, 4 << 20, VQ_ENTRIES - 2};
-static bool writable;
+
+struct gh_blk {
+    struct device dev;   // First member so notify can recover the owning disk.
+    int fd;
+    bool writable;
+    struct {
+        uint64_t sectors;    // Zero while detached.
+        uint32_t size_max, seg_max;
+    } config;
+    uint8_t data[1 << 20];
+};
 
 static void bad_ring(const char *reason, unsigned count, unsigned flags)
 {
@@ -17,9 +22,9 @@ static void bad_ring(const char *reason, unsigned count, unsigned flags)
     if (n > 0 && (size_t)n < sizeof line) diagnostic(line, (size_t)n);
 }
 
-static bool sync_disk(void)
+static bool sync_disk(const struct gh_blk *blk)
 {
-    while (fsync(disk) < 0)
+    while (fsync(blk->fd) < 0)
         if (errno != EINTR) return false;
     return true;
 }
@@ -30,10 +35,12 @@ static void block_interrupt(struct device *d)
     if (check("Ring", gh_ring(client, GUEST_BELL + 1))) failed = 1;
 }
 
-static bool transfer_disk(bool out, uint8_t *data, size_t bytes, off_t offset)
+static bool transfer_disk(struct gh_blk *blk, bool out, size_t bytes, off_t offset)
 {
+    uint8_t *data = blk->data;
     while (bytes) {
-        ssize_t n = out ? pwrite(disk, data, bytes, offset) : pread(disk, data, bytes, offset);
+        ssize_t n = out ? pwrite(blk->fd, data, bytes, offset) :
+                          pread(blk->fd, data, bytes, offset);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
         data += n;
@@ -44,13 +51,13 @@ static bool transfer_disk(bool out, uint8_t *data, size_t bytes, off_t offset)
 }
 
 // Stage at most one MiB at a time, carrying the cursor across chunk boundaries.
-static bool transfer_chain(bool out, const struct buffer *b, uint32_t bytes, off_t offset)
+static bool transfer_chain(struct gh_blk *blk, bool out, const struct buffer *b, uint32_t bytes, off_t offset)
 {
-    static uint8_t data[1 << 20];
+    uint8_t *data = blk->data;
     uint32_t pos = 0;
     while (bytes) {
-        uint32_t chunk = bytes < sizeof data ? bytes : sizeof data;
-        if (!out && !transfer_disk(false, data, chunk, offset)) return false;
+        uint32_t chunk = bytes < sizeof blk->data ? bytes : sizeof blk->data;
+        if (!out && !transfer_disk(blk, false, chunk, offset)) return false;
         for (uint32_t i = 0; i < chunk;) {
             uint32_t part = b->bytes - pos < chunk - i ? b->bytes - pos : chunk - i;
             if (out) memcpy(data + i, b->at + pos, part);
@@ -59,7 +66,7 @@ static bool transfer_chain(bool out, const struct buffer *b, uint32_t bytes, off
             pos += part;
             if (pos == b->bytes) { ++b; pos = 0; }
         }
-        if (out && !transfer_disk(true, data, chunk, offset)) return false;
+        if (out && !transfer_disk(blk, true, chunk, offset)) return false;
         bytes -= chunk;
         offset += chunk;
     }
@@ -67,7 +74,7 @@ static bool transfer_chain(bool out, const struct buffer *b, uint32_t bytes, off
 }
 
 // Return zero only for malformed chains. Validate the entire chain before I/O.
-static uint32_t block_request(const struct buffer *b, unsigned n, uint64_t accepted)
+static uint32_t block_request(struct gh_blk *blk, const struct buffer *b, unsigned n)
 {
     enum { IN = 0, OUT = 1, FLUSH = 4, GET_ID = 8, OK = 0, IOERR = 1, UNSUPP = 2 };
     static const uint8_t id[20] = "piano-gh-linux";
@@ -79,7 +86,7 @@ static uint32_t block_request(const struct buffer *b, unsigned n, uint64_t accep
     for (unsigned i = 1; i + 1 < n; ++i) {
         bytes += b[i].bytes;
         if ((type == IN || type == OUT || type == GET_ID) &&
-            (!b[i].bytes || b[i].bytes > block_config.size_max)) reason = "segment size";
+            (!b[i].bytes || b[i].bytes > blk->config.size_max)) reason = "segment size";
         if ((type == OUT && b[i].write) || ((type == IN || type == GET_ID) && !b[i].write))
             reason = "data direction";
     }
@@ -93,15 +100,15 @@ static uint32_t block_request(const struct buffer *b, unsigned n, uint64_t accep
         return 0;
     }
     const uint64_t sector = load(b[0].at + 8, 8);
-    const uint64_t sectors = block_config.sectors;
+    const uint64_t sectors = blk->config.sectors;
     uint32_t written = 1;
     uint8_t result = UNSUPP;
-    if (type == IN || (type == OUT && writable)) {
+    if (type == IN || (type == OUT && blk->writable)) {
         result = IOERR;
         if (bytes && !(bytes % SECTOR) && sector < sectors && bytes / SECTOR <= sectors - sector) {
-            if (transfer_chain(type == OUT, b + 1, (uint32_t)bytes, (off_t)(sector * SECTOR))) {
+            if (transfer_chain(blk, type == OUT, b + 1, (uint32_t)bytes, (off_t)(sector * SECTOR))) {
                 // Without negotiated FLUSH, OUT must be stable at completion.
-                result = type == IN || (accepted & BLK_FLUSH) || sync_disk() ? OK : IOERR;
+                result = type == IN || (blk->dev.accepted & BLK_FLUSH) || sync_disk(blk) ? OK : IOERR;
             }
         }
         if (type == IN) {
@@ -110,8 +117,8 @@ static uint32_t block_request(const struct buffer *b, unsigned n, uint64_t accep
                 for (unsigned i = 1; i + 1 < n; ++i) memset(b[i].at, 0, b[i].bytes);
             written += (uint32_t)bytes;
         }
-    } else if (type == FLUSH && writable) {
-        result = !bytes && !sector && sync_disk() ? OK : IOERR;
+    } else if (type == FLUSH && blk->writable) {
+        result = !bytes && !sector && sync_disk(blk) ? OK : IOERR;
     } else if (type == GET_ID) {
         written += virtio_fill(b + 1, n - 2, id, sizeof id);
         result = bytes >= sizeof id ? OK : IOERR;
@@ -127,29 +134,50 @@ static void block_notify(struct device *d, unsigned index)
     unsigned n;
     if (!(d->status & VIRTIO_FEATURES_OK)) return;
     while (!failed && (n = virtio_take(d, index, b, &head))) {
-        uint32_t written = block_request(b, n, d->accepted);
+        uint32_t written = block_request((struct gh_blk *)d, b, n);
         if (!written) return virtio_broken(d);
         virtio_give(d, index, head, written);
         virtio_used(d, index);
     }
 }
 
-static struct device block = {
-    .type = VIRTIO_BLOCK, .queues = 1, .features = BLK_LIMITS | BLK_RO,
-    .bad_ring = bad_ring,
-    .config = (const uint8_t *)&block_config, .config_bytes = sizeof block_config,
-    .notify = block_notify, .interrupt = block_interrupt
-};
+static void attach_block(struct gh_blk *blk, int fd, uint64_t sectors, bool writable)
+{
+    blk->fd = fd;
+    blk->config.sectors = sectors;
+    // Allow the Linux 7.4 default request cap in one segment. A full chain still fits used.len.
+    blk->config.size_max = 4 << 20;
+    blk->config.seg_max = VQ_ENTRIES - 2;
+    blk->writable = writable;
+    blk->dev = (struct device){
+        .type = VIRTIO_BLOCK, .queues = 1, .features = BLK_LIMITS | (writable ? BLK_FLUSH : BLK_RO),
+        .bad_ring = bad_ring,
+        .config = (const uint8_t *)&blk->config, .config_bytes = sizeof blk->config,
+        .notify = block_notify, .interrupt = block_interrupt
+    };
+}
 
-static int access_block(struct Sm8750GunyahEvent *e)
+static int close_block(struct gh_blk *blk)
+{
+    int rc = 0;
+    if (blk->writable && !sync_disk(blk)) rc = report("fsync disk", errno);
+    if (close(blk->fd) && blk->writable) rc = report("close disk", errno);
+    blk->dev = (struct device){0};
+    blk->fd = -1;
+    blk->config.sectors = 0;
+    blk->writable = false;
+    return rc;
+}
+
+static int access_block(struct gh_blk *blk, struct Sm8750GunyahEvent *e)
 {
     uint32_t at = (uint32_t)(e->address - BLOCK_BASE);
     if (e->width != 4 || (at & 3)) return 0;
     pthread_mutex_lock(&lock);
     if (e->event == kSm8750GunyahEventRead) {
-        e->value = virtio_read(&block, at, 4);
+        e->value = virtio_read(&blk->dev, at, 4);
     } else if (e->event == kSm8750GunyahEventWrite) {
-        virtio_write(&block, at, (uint32_t)e->value);
+        virtio_write(&blk->dev, at, (uint32_t)e->value);
         e->value = 0;
     } else failed = 1;
     pthread_mutex_unlock(&lock);

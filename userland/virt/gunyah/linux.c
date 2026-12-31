@@ -36,7 +36,7 @@ static pthread_t waiter;
 static atomic_int finished;
 static sigset_t signals;
 static int raw_console;
-static int hvc, disk = -1, net_fd = -1;
+static int hvc, net_fd = -1;
 static int termination_signal;
 static int stopped, wakeup[2] = {-1, -1};
 
@@ -82,6 +82,18 @@ static int boot_seed(uint8_t *seed)
     return 1;
 }
 
+static void finish(int ok);
+static int transmit(const uint8_t *data, size_t bytes);
+#include "console.h"
+#include "blk.h"
+#include "net.h"
+
+static struct gh_blk *slot_disk(void)
+{
+    static struct gh_blk disk;
+    return &disk;
+}
+
 static int prepare_trees(uint8_t *out, off_t n, struct named_boot boot)
 {
     // dev 95acd47e examples/check.rs handoff: x0 = 0x88000000, x1..3 = 0, branch to 0x80000000.
@@ -91,7 +103,7 @@ static int prepare_trees(uint8_t *out, off_t n, struct named_boot boot)
     boot.image = 0x40200000;
     boot.initrd = GUEST_RAM + initrd;
     boot.end = boot.initrd + (uint64_t)n;
-    boot.slots = hvc | (disk >= 0) << 1 | (net_fd >= 0) << 2;
+    boot.slots = hvc | (slot_disk()->config.sectors != 0) << 1 | (net_fd >= 0) << 2;
     const unsigned slots = 3;
     return build_tree(&boot, parcel + unit, unit, sizeof parcel, 0, SM8750_GUNYAH_RAM_LABEL, requested, slots, NULL) &&
            build_tree(&boot, out, unit, ram_bytes, 0, 0, requested, slots,
@@ -130,11 +142,6 @@ static int transmit(const uint8_t *data, size_t bytes)
     return 1;
 }
 
-static void finish(int ok);
-#include "console.h"
-#include "blk.h"
-#include "net.h"
-
 static int run(unsigned index)
 {
     struct Sm8750GunyahEvent e = {0};
@@ -148,8 +155,8 @@ static int run(unsigned index)
             if (!access_net(&e)) break;
             continue;
         }
-        if (disk >= 0 && e.address >= BLOCK_BASE && e.address < BLOCK_BASE + 4096) {
-            if (!access_block(&e)) break;
+        if (slot_disk()->config.sectors && e.address >= BLOCK_BASE && e.address < BLOCK_BASE + 4096) {
+            if (!access_block(slot_disk(), &e)) break;
             continue;
         }
         if (hvc && e.address >= GUEST_VIRTIO && e.address < GUEST_VIRTIO + 4096) {
@@ -222,7 +229,7 @@ static void *wait_stop(void *unused)
 static int serve(uint8_t *mem, int flags)
 {
     struct region shared = {mem, GUEST_RAM, ram_bytes};
-    console.shared = block.shared = net.shared = &shared;
+    console.shared = slot_disk()->dev.shared = net.shared = &shared;
     pthread_t reader, receiver, watcher;
     int watching = 0;
     int listening = 0;
@@ -394,6 +401,7 @@ static int parse_memory(const char *value)
 static int launch_guest(int argc, char **argv)
 {
     const char *path = NULL;
+    bool writable = false;
     if (argc >= 3 && !strcmp(argv[1], "--net-fd")) {
         if (!net_endpoint(argv[2])) return 2;
         argc -= 2;
@@ -436,24 +444,20 @@ static int launch_guest(int argc, char **argv)
         return 2;
     }
     if (path) {
-        disk = open(path, (writable ? O_RDWR : O_RDONLY) | O_NONBLOCK);
-        if (disk < 0) return report(writable ? "open --disk-rw" : "open disk", errno);
-        off_t size = regular_size(disk);
+        int fd = open(path, (writable ? O_RDWR : O_RDONLY) | O_NONBLOCK);
+        if (fd < 0) return report(writable ? "open --disk-rw" : "open disk", errno);
+        off_t size = regular_size(fd);
         if (size <= 0 || size > (1LL << 40) || size % SECTOR) {
-            close(disk);
+            close(fd);
             return report(writable ? "expected regular --disk-rw file, 512-byte aligned, 512 B to 1 TiB" :
                                      "disk size", EINVAL);
         }
-        block_config.sectors = size / SECTOR;
-        block.features = BLK_LIMITS | (writable ? BLK_FLUSH : BLK_RO);
+        attach_block(slot_disk(), fd, size / SECTOR, writable);
     }
     int image = open(argv[1], O_RDONLY | O_NONBLOCK);
     int rc = image < 0 ? report("open Image", errno) : launch_image(image, argv[2]);
     if (image >= 0) close(image);
-    if (disk >= 0) {
-        if (writable && !sync_disk()) rc = report("fsync disk", errno);
-        if (close(disk) && writable) rc = report("close disk", errno);
-    }
+    if (slot_disk()->config.sectors && close_block(slot_disk())) rc = 1;
     return rc;
 }
 

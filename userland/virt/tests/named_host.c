@@ -131,7 +131,7 @@ static int request_syncs(void)
 
 static int disk_sync(int fd)
 {
-    assert(fd == disk && writable);
+    assert(fd == slot_disk()->fd && slot_disk()->writable);
     ++sync_calls;
     int retry = IS("blk-rw-flush-retry") || IS("blk-rw-through-retry");
     if (sync_calls == 1 && (retry || IS("blk-rw-flush-error") || IS("blk-rw-through-error") ||
@@ -154,7 +154,7 @@ static ssize_t disk_pwrite(int fd, const void *src, size_t bytes, off_t offset)
         return pwrite(fd, src, bytes, offset);
     }
     size_t done = write_calls && IS("blk-rw-partial") ? 128 : 0;
-    assert(fd == disk && writable && offset == (off_t)(512 + done) && bytes == 512 - done);
+    assert(fd == slot_disk()->fd && slot_disk()->writable && offset == (off_t)(512 + done) && bytes == 512 - done);
     if (!write_calls++) {
         if (IS("blk-rw-eintr") || IS("blk-rw-eio")) {
             errno = IS("blk-rw-eintr") ? EINTR : EIO;
@@ -166,17 +166,19 @@ static ssize_t disk_pwrite(int fd, const void *src, size_t bytes, off_t offset)
     return pwrite(fd, src, bytes, offset);
 }
 
-static int read_calls;
+static int read_calls, preads, last_read_fd;
 static ssize_t disk_pread(int fd, void *dst, size_t bytes, off_t offset)
 {
     if (IS("large-requests")) ++large_calls;
+    ++preads;
+    last_read_fd = fd;
     if (IS("blk-eio")) {
         errno = EIO;
         return -1;
     }
     if (IS("blk-eintr") || IS("blk-partial")) {
         size_t done = read_calls && IS("blk-partial") ? 128 : 0;
-        assert(fd == disk && offset == (off_t)(512 + done) && bytes == 512 - done);
+        assert(fd == slot_disk()->fd && offset == (off_t)(512 + done) && bytes == 512 - done);
         if (++read_calls == 1) {
             if (IS("blk-eintr")) {
                 errno = EINTR;
@@ -442,12 +444,12 @@ static int console_event(struct Sm8750GunyahEvent *e)
 static void disk_write(unsigned offset, uint32_t value)
 {
     struct Sm8750GunyahEvent e = {kSm8750GunyahEventWrite, BLOCK_BASE + offset, 4, value};
-    assert(access_block(&e) && !e.value);
+    assert(access_block(slot_disk(), &e) && !e.value);
 }
 
 static void block_bell(struct device *d)
 {
-    assert(d == &block);
+    assert(d == &slot_disk()->dev);
     ++rings;
 }
 
@@ -457,31 +459,31 @@ static _Alignas(16) uint8_t mem[payload + max_segment + 512];
 
 static FILE *large_queue(void)
 {
+    struct gh_blk *disk = slot_disk();
     static struct region shared = {mem, 0, sizeof mem};
     FILE *file = tmpfile();
     assert(file);
     disk_write(0x70, 0);
     memset(mem, 0, sizeof mem);
     large_calls = fail_write = 0;
-    disk = fileno(file);
-    block_config.sectors = 2 + max_segment / 512;
-    assert(!ftruncate(disk, block_config.sectors * 512));
-    block.shared = &shared;
-    block.interrupt = block_bell;
+    attach_block(disk, fileno(file), 2 + max_segment / 512, true);
+    assert(!ftruncate(disk->fd, disk->config.sectors * 512));
+    disk->dev.shared = &shared;
+    disk->dev.interrupt = block_bell;
     rings = 0;
     disk_write(0x24, 1);
     disk_write(0x20, 3);
     disk_write(0x24, 0);
     disk_write(0x20, 518 | (1 << 28)); // indirect tables were never offered
     disk_write(0x70, 11);
-    assert(!(block.status & VIRTIO_FEATURES_OK));
+    assert(!(disk->dev.status & VIRTIO_FEATURES_OK));
     disk_write(0x20, 518);
     disk_write(0x38, 256);
     disk_write(0x90, avail);
     disk_write(0xa0, used);
     disk_write(0x44, 1);
     disk_write(0x70, 15);
-    assert(block.status == 15 && block.accepted == (VIRTIO_REQUIRED | 518));
+    assert(disk->dev.status == 15 && disk->dev.accepted == (VIRTIO_REQUIRED | 518));
 
     return file;
 }
@@ -490,6 +492,7 @@ static void chunk_error(bool out, bool later)
 {
     enum { chunk = 1 << 20, bytes = 2560 * 512 };
     FILE *file = large_queue();
+    struct gh_blk *disk = slot_disk();
     struct block_desc chain[] = {
         {header, 16, 1, 1}, {payload, bytes, out ? 1 : 3, 2}, {status, 1, 2, 0}
     };
@@ -500,14 +503,14 @@ static void chunk_error(bool out, bool later)
     memset(mem + payload, 0xa5, bytes);
     fail_write = out;
     if (!out) {
-        assert(pwrite(disk, mem + payload, bytes, 512) == bytes);
-        assert(!ftruncate(disk, 512 + (later ? chunk : 0)));
+        assert(pwrite(disk->fd, mem + payload, bytes, 512) == bytes);
+        assert(!ftruncate(disk->fd, 512 + (later ? chunk : 0)));
         memset(mem + payload, 0xcc, bytes);
     }
     mem[avail + 2] = 1;
     disk_write(VIRTIO_NOTIFY, 0);
     assert(large_calls == (later ? 2 : 1));
-    assert(block.status == 15 && block.pending == VIRTIO_INT_USED && rings == 1);
+    assert(disk->dev.status == 15 && disk->dev.pending == VIRTIO_INT_USED && rings == 1);
     assert(load(mem + used + 2, 2) == 1 && mem[status] == 1);
     assert(load(mem + used + 8, 4) == (out ? 1 : bytes + 1));
     if (!out)
@@ -515,11 +518,11 @@ static void chunk_error(bool out, bool later)
 
     // Retry on the same queue after restoring the backing file.
     disk_write(VIRTIO_INTERRUPT_ACK, 1);
-    assert(!ftruncate(disk, block_config.sectors * 512));
+    assert(!ftruncate(disk->fd, disk->config.sectors * 512));
     fail_write = 0;
     mem[avail + 2] = 2;
     disk_write(VIRTIO_NOTIFY, 0);
-    assert(block.status == 15 && block.pending == VIRTIO_INT_USED && rings == 2);
+    assert(disk->dev.status == 15 && disk->dev.pending == VIRTIO_INT_USED && rings == 2);
     assert(load(mem + used + 2, 2) == 2 && !mem[status]);
     assert(load(mem + used + 16, 4) == (out ? 1 : bytes + 1));
     assert(!fclose(file));
@@ -529,6 +532,7 @@ static void segment_limit(bool split)
 {
     enum { bytes = max_segment + 512 };
     FILE *file = large_queue();
+    struct gh_blk *disk = slot_disk();
     struct block_desc chain[] = {
         {header, 16, 1, 1}, {payload, split ? max_segment : bytes, 1, split ? 2 : 3},
         {payload + max_segment, 512, 1, 3}, {status, 1, 2, 0}
@@ -539,9 +543,9 @@ static void segment_limit(bool split)
     memset(mem + payload, 0xa5, bytes);
     if (split) {
         disk_write(VIRTIO_NOTIFY, 0);
-        assert(block.status == 15 && block.pending == VIRTIO_INT_USED && rings == 1);
+        assert(disk->dev.status == 15 && disk->dev.pending == VIRTIO_INT_USED && rings == 1);
         assert(load(mem + used + 2, 2) == 1 && load(mem + used + 8, 4) == 1 && !mem[status]);
-        assert(pread(disk, mem + payload, bytes, 512) == bytes);
+        assert(pread(disk->fd, mem + payload, bytes, 512) == bytes);
         for (unsigned i = 0; i < bytes; ++i) assert(mem[payload + i] == 0xa5);
     } else {
         uint8_t before[4 + 256 * 8];
@@ -556,7 +560,7 @@ static void segment_limit(bool split)
         assert(read(diag[0], line, sizeof line - 1) > 0);
         close(diag[0]);
         assert(!strcmp(line, "gh-linux: virtio-blk segment size desc=3 total_bytes=4194816 type=0x1\n"));
-        assert(block.status == (15 | VIRTIO_NEEDS_RESET) && block.pending == VIRTIO_INT_CONFIG && rings == 1);
+        assert(disk->dev.status == (15 | VIRTIO_NEEDS_RESET) && disk->dev.pending == VIRTIO_INT_CONFIG && rings == 1);
         assert(!large_calls && mem[status] == 0xff && !memcmp(before, mem + used, sizeof before));
     }
     assert(!fclose(file));
@@ -567,10 +571,11 @@ static void large_requests(void)
     enum { max = max_segment };
     static uint8_t expected[max], actual[max];
     FILE *file = large_queue();
+    struct gh_blk *disk = slot_disk();
     struct block_desc chain[256] = {0};
     const unsigned sizes[] = {2560 * 512, 2 << 20, max, max};
     uint16_t idx = UINT16_MAX - 3;
-    block.queue[0].done = block.queue[0].taken = idx;
+    disk->dev.queue[0].done = disk->dev.queue[0].taken = idx;
     memcpy(mem + used + 2, &idx, 2);
     for (unsigned request = 0; request < 320; ++request) {
         unsigned pair = request / 2;
@@ -605,12 +610,12 @@ static void large_requests(void)
         ++idx;
         memcpy(mem + avail + 2, &idx, 2);
         disk_write(VIRTIO_NOTIFY, 0);
-        assert(block.status == 15 && block.pending == 1 && rings == (int)request + 1);
+        assert(disk->dev.status == 15 && disk->dev.pending == 1 && rings == (int)request + 1);
         assert(load(mem + used + 2, 2) == idx && load(mem + used + 4 + 8 * slot, 4) == head);
         assert(load(mem + used + 8 + 8 * slot, 4) == (type ? 1 : bytes + 1));
         assert(mem[status] == (type == 99 ? 2 : 0));
         if (type == 1) {
-            assert(pread(disk, actual, bytes, 512) == bytes);
+            assert(pread(disk->fd, actual, bytes, 512) == bytes);
             assert(!memcmp(actual, expected, bytes));
         } else if (!type) assert(!memcmp(mem + payload, expected, bytes));
         disk_write(VIRTIO_INTERRUPT_ACK, 1);
@@ -618,8 +623,43 @@ static void large_requests(void)
     assert(!fclose(file));
 }
 
+// Give a read-only instance just the first sector of a writable two-sector file.
+// An out-of-range read would succeed on the backing fd if the bound were shared.
+static void check_block_instance(void)
+{
+    struct gh_blk *disk = slot_disk();
+    static struct gh_blk ro;
+    int fd = dup(disk->fd);
+    assert(fd >= 0);
+    attach_block(&ro, fd, 1, false);
+    assert(virtio_read(&ro.dev, 0x100, 4) == 1 && virtio_read(&ro.dev, 0x10, 4) == 38);
+    assert(virtio_read(&ro.dev, 0x108, 4) == max_segment && virtio_read(&ro.dev, 0x10c, 4) == 254);
+    uint8_t header[16] = {0}, data[512], status = 0xff;
+    struct buffer b[] = {{header, 16, false}, {data, 512, true}, {&status, 1, true}};
+    memset(data, 0xcc, sizeof data);
+    int before = preads;
+    header[8] = 1;
+    assert(block_request(&ro, b, 3) == 513 && status == 1 && preads == before);
+    for (unsigned i = 0; i < sizeof data; ++i) assert(!data[i]);
+    memset(data, 0xcc, sizeof data);
+    header[8] = 0;
+    assert(block_request(&ro, b, 3) == 513 && !status && preads == before + 1);
+    for (unsigned i = 0; i < sizeof data; ++i) assert(!data[i]);
+    assert(last_read_fd == fd && disk->data[0] == 0xa5);
+    header[0] = 1;
+    b[1].write = false;
+    assert(block_request(&ro, b, 3) == 1 && status == 2);
+    header[0] = 4;
+    b[1] = b[2];
+    status = 0xff;
+    assert(block_request(&ro, b, 2) == 1 && status == 2);
+    assert(!close_block(&ro) && fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+    assert(disk->dev.status == 15 && disk->dev.pending == VIRTIO_INT_USED && disk->dev.queue[0].ready);
+}
+
 static int disk_event(struct Sm8750GunyahEvent *e)
 {
+    struct gh_blk *disk = slot_disk();
     const uint32_t base = GUEST_RAM + 4096;
     uint8_t *p = mapping + 4096;
     int rw = !strncmp(mode, "blk-rw-", 7);
@@ -647,17 +687,17 @@ static int disk_event(struct Sm8750GunyahEvent *e)
             while (!atomic_load(&stops)) sched_yield();
             return 1;
         }
-        assert((fcntl(disk, F_GETFL) & (O_NONBLOCK | O_ACCMODE)) == (O_NONBLOCK | (rw ? O_RDWR : O_RDONLY)));
-        assert(lseek(disk, 17, SEEK_SET) == 17);
+        assert((fcntl(disk->fd, F_GETFL) & (O_NONBLOCK | O_ACCMODE)) == (O_NONBLOCK | (rw ? O_RDWR : O_RDONLY)));
+        assert(lseek(disk->fd, 17, SEEK_SET) == 17);
         *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventRead, BLOCK_BASE + 8, 4, 0};
         return 0;
     case 2:
-        assert(e->value == 2 && virtio_read(&block, 4, 4) == 2);
-        assert(virtio_read(&block, 0x10, 4) == (rw ? 518 : 38));
-        assert(virtio_read(&block, 0x108, 4) == (4 << 20));
-        assert(virtio_read(&block, 0x10c, 4) == 254 && !virtio_read(&block, 0x110, 4));
-        assert(virtio_read(&block, 0x100, 4) == 2 && !virtio_read(&block, 0x104, 4));
-        disk_write(0x20, write_through() ? 0 : rw ? 512 : 32);
+        assert(e->value == 2 && virtio_read(&disk->dev, 4, 4) == 2);
+        assert(virtio_read(&disk->dev, 0x10, 4) == (rw ? 518 : 38));
+        assert(virtio_read(&disk->dev, 0x108, 4) == (4 << 20));
+        assert(virtio_read(&disk->dev, 0x10c, 4) == 254 && !virtio_read(&disk->dev, 0x110, 4));
+        assert(virtio_read(&disk->dev, 0x100, 4) == 2 && !virtio_read(&disk->dev, 0x104, 4));
+        disk_write(0x20, write_through() ? 0 : rw ? 518 : 38);
         disk_write(0x24, 1);
         disk_write(0x20, 3);
         disk_write(0x38, 4);
@@ -666,7 +706,7 @@ static int disk_event(struct Sm8750GunyahEvent *e)
         disk_write(0xa0, base + 128);
         disk_write(0x44, 1);
         disk_write(0x70, 15);
-        assert(block.status == 15);
+        assert(disk->dev.status == 15);
         // Header, two non-contiguous data buffers, status.
         struct desc { uint64_t at; uint32_t len; uint16_t flags, next; };
         struct desc chain[] = {
@@ -696,15 +736,15 @@ static int disk_event(struct Sm8750GunyahEvent *e)
         *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventWrite, BLOCK_BASE + VIRTIO_NOTIFY, 4, 0};
         return 0;
     case 3:
-        assert(!e->value && rings == 1 && lseek(disk, 0, SEEK_CUR) == 17);
+        assert(!e->value && rings == 1 && lseek(disk->fd, 0, SEEK_CUR) == 17);
         if (rw) {
             assert(write_calls == (IS("blk-rw-eintr") || IS("blk-rw-partial") ? 2 : wrote || write_error));
             assert(sync_calls == request_syncs());
             if (malformed) {
-                assert(block.pending == VIRTIO_INT_CONFIG && block.status & VIRTIO_NEEDS_RESET);
+                assert(disk->dev.pending == VIRTIO_INT_CONFIG && disk->dev.status & VIRTIO_NEEDS_RESET);
                 assert(p[300] == 0xff && !load(p + 130, 2));
             } else {
-                assert(block.pending == VIRTIO_INT_USED && load(p + 130, 2) == 1 && load(p + 136, 4) == (id ? 21 : 1));
+                assert(disk->dev.pending == VIRTIO_INT_USED && load(p + 130, 2) == 1 && load(p + 136, 4) == (id ? 21 : 1));
                 assert(p[300] == (error ? 1 : 0));
             }
             if (wrote) {
@@ -712,16 +752,16 @@ static int disk_event(struct Sm8750GunyahEvent *e)
                 header[8] = 1;
                 struct buffer readback[] = {{header, 16, false}, {first, 200, true},
                                             {second, 312, true}, {&status, 1, true}};
-                assert(block_request(readback, 4, block.accepted) == 513 && status == 0);
+                assert(block_request(disk, readback, 4) == 513 && status == 0);
                 for (unsigned i = 0; i < 512; ++i)
                     assert((i < 200 ? first[i] : second[i - 200]) == (uint8_t)(i ^ 0xa5));
             }
         } else if (success || id || error || out) {
-            assert(block.pending == VIRTIO_INT_USED && load(p + 130, 2) == 1);
+            assert(disk->dev.pending == VIRTIO_INT_USED && load(p + 130, 2) == 1);
             assert(load(p + 136, 4) == (out ? 1 : id ? 21 : 129 + second_bytes));
             assert(p[300] == (error ? 1 : out ? 2 : 0));
         } else {
-            assert(block.pending == VIRTIO_INT_CONFIG && block.status & VIRTIO_NEEDS_RESET);
+            assert(disk->dev.pending == VIRTIO_INT_CONFIG && disk->dev.status & VIRTIO_NEEDS_RESET);
             assert(p[300] == 0xff && !load(p + 130, 2));
         }
         uint8_t expected[1536];
@@ -739,8 +779,19 @@ static int disk_event(struct Sm8750GunyahEvent *e)
             memcpy(expected + 512, serial + 8, 12);
         }
         if (!rw || id) assert(!memcmp(p + 512, expected, sizeof expected));
+        if (!rw) {
+            assert(!write_calls && !sync_calls);
+            if (range || wrap || cross || unaligned || out) assert(!preads);
+            if (IS("blk-short")) assert(preads == 2);
+        }
+        if (IS("blk-rw-out")) check_block_instance();
         disk_write(0x70, 0);
-        assert(!block.pending && !block.status && !block.queue[0].ready);
+        const struct queue *q = &disk->dev.queue[0];
+        assert(!disk->dev.pending && !disk->dev.status && !q->ready);
+        assert(!q->desc && !q->avail && !q->used && !q->entries && !q->taken && !q->done);
+        assert(!disk->dev.accepted && !disk->dev.accepted_page);
+        assert(disk->writable == rw && disk->config.sectors == 2 && disk->fd == opened[0]);
+        assert(virtio_read(&disk->dev, 0x100, 4) == 2 && virtio_read(&disk->dev, 0x10, 4) == (rw ? 518 : 38));
         *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventExit, 0, 0, kSm8750GunyahExitOff};
         return 0;
     default: abort();
@@ -875,7 +926,7 @@ static int net_event(struct Sm8750GunyahEvent *e)
         pthread_mutex_unlock(&lock);
         if (IS("net-all")) {
             virtio_raise(&console, VIRTIO_INT_USED);
-            virtio_raise(&block, VIRTIO_INT_USED);
+            virtio_raise(&slot_disk()->dev, VIRTIO_INT_USED);
             assert(bells == 1 && rings == 1);
         }
         p += 4096;
@@ -952,7 +1003,7 @@ static void smp_setup(void)
     smp_queue(reg_write, 4096, 0);
     smp_queue(net_write, 8192, 0x10020);
     smp_queue(disk_write, 12288, BLK_FLUSH);
-    assert(console.status == 15 && net.status == 15 && block.status == 15);
+    assert(console.status == 15 && net.status == 15 && slot_disk()->dev.status == 15);
 }
 
 static void smp_block(unsigned request)
@@ -960,7 +1011,7 @@ static void smp_block(unsigned request)
     // Reuse the chain only after checking the previous OUT, IN or FLUSH completion.
     uint8_t *p = mapping + 12288;
     if (request) {
-        assert(rings == (int)request && block.pending == VIRTIO_INT_USED && !p[300]);
+        assert(rings == (int)request && slot_disk()->dev.pending == VIRTIO_INT_USED && !p[300]);
         assert(load(p + 130, 2) == request);
         assert(load(p + 136 + 8 * (request - 1), 4) == (request == 2 ? 513 : 1));
         if (request == 2)
@@ -1064,7 +1115,7 @@ int IOConnectTrap2(uint32_t connection, uint32_t index, uintptr_t first, uintptr
             assert(!second);
             return ++net_bells == 2 && IS("net-ring");
         }
-        if (disk >= 0 && first == 11) {
+        if (slot_disk()->config.sectors && first == 11) {
             assert(first == 11 && !second);
             ++rings;
             return 0;
@@ -1082,7 +1133,7 @@ int IOConnectTrap2(uint32_t connection, uint32_t index, uintptr_t first, uintptr
     struct Sm8750GunyahEvent *e = (void *)second;
     if (IS("mem-leading") || IS("mem-trailing")) {
         const struct region *r = console.shared;
-        assert(r == block.shared && r == net.shared && r->bytes == ram);
+        assert(r == slot_disk()->dev.shared && r == net.shared && r->bytes == ram);
         uint64_t end = GUEST_RAM + ram;
         assert(region_at(r, end - 1, 1) == mapping + ram - 1);
         assert(!region_at(r, end - 1, 2) && !region_at(r, end, 1));
@@ -1092,7 +1143,7 @@ int IOConnectTrap2(uint32_t connection, uint32_t index, uintptr_t first, uintptr
     }
     if (requested > 1) return smp_event((unsigned)first, e);
     if (net_fd >= 0) return net_event(e);
-    if (disk >= 0) return disk_event(e);
+    if (slot_disk()->config.sectors) return disk_event(e);
     if (hvc) return console_event(e);
     switch (++runs) {
     case 1:
@@ -1226,7 +1277,7 @@ static void chosen_tests(void)
         for (requested = 1; requested <= 2; ++requested) {
             for (unsigned mask = 0; mask < 8; ++mask) {
                 hvc = mask & 1;
-                disk = mask & 2 ? 4 : -1;
+                slot_disk()->config.sectors = mask & 2 ? 2 : 0;
                 net_fd = mask & 4 ? 5 : -1;
                 memset(parcel, 0, sizeof parcel);
                 memset(mem + dt, 0, unit);
@@ -1426,7 +1477,9 @@ int main(int argc, char **argv)
         if (rw && !bad)
             assert(sync_calls == request_syncs() + 1);
         else assert(!sync_calls);
-        if (!bad) assert(runs == (cancelled ? 1 : 3) && fcntl(disk, F_GETFD) == -1 && errno == EBADF);
+        assert(!slot_disk()->config.sectors && !slot_disk()->writable && !slot_disk()->dev.shared && !slot_disk()->dev.config);
+        if (!bad) assert(runs == (cancelled ? 1 : 3) && slot_disk()->fd == -1);
+        if (files && opened[0] >= 0) assert(fcntl(opened[0], F_GETFD) == -1 && errno == EBADF);
         if (IS("blk-rw-out")) {
             mode = "large-requests";
             chunk_error(false, false);
