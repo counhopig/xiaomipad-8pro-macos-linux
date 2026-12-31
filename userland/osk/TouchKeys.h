@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-// Usages of the Keyboard/Keypad page (USB HID Usage Tables 1.4, 10) where the code asks for one by name. The last three are not
+// Usages of the Keyboard/Keypad page (USB HID Usage Tables 1.4, 10) where the code asks for one by name. The last five are not
 // on that page.
 enum {
     kTouchSpace = 0x2c,
@@ -20,6 +20,8 @@ enum {
     kTouchGlobe = 0xf0,
     kTouchHide = 0xf1,
     kTouchPad = 0xf2,
+    kTouchFloat = 0xf3,
+    kTouchSplit = 0xf4,
 };
 
 typedef struct {
@@ -27,7 +29,7 @@ typedef struct {
     uint8_t mac;       // kVK_ code (HIToolbox Events.h) of a key whose legend the keyboard layout decides, or kTouchNoCode
     uint8_t row;
     uint8_t quarters;  // width in quarters of a letter key
-    const char *name;  // legend of the others; for the arrows and the last two the name of a system symbol
+    const char *name;  // legend of the others; system symbol names where touch_is_symbol is true
 } TouchKey;
 enum { kTouchNoCode = 0xff, kTouchRows = 5, kTouchRowQuarters = 64 };
 
@@ -43,9 +45,11 @@ static const TouchKey kTouchKeys[] = {
     {kTouchCapsLock, kTouchNoCode, 2, 11, "caps lock"}, {0x04, 0x00, 2, 4, NULL}, {0x16, 0x01, 2, 4, NULL}, {0x07, 0x02, 2, 4, NULL},
     {0x09, 0x03, 2, 4, NULL}, {0x0a, 0x05, 2, 4, NULL}, {0x0b, 0x04, 2, 4, NULL}, {0x0d, 0x26, 2, 4, NULL}, {0x0e, 0x28, 2, 4, NULL},
     {0x0f, 0x25, 2, 4, NULL}, {0x33, 0x29, 2, 4, NULL}, {0x34, 0x27, 2, 4, NULL}, {0x28, kTouchNoCode, 2, 9, "return"},
-    {0xe1, kTouchNoCode, 3, 13, "shift"}, {0x1d, 0x06, 3, 4, NULL}, {0x1b, 0x07, 3, 4, NULL}, {0x06, 0x08, 3, 4, NULL},
+    {kTouchSplit, kTouchNoCode, 3, 5, "Split"}, {0xe1, kTouchNoCode, 3, 8, "shift"},
+    {0x1d, 0x06, 3, 4, NULL}, {0x1b, 0x07, 3, 4, NULL}, {0x06, 0x08, 3, 4, NULL},
     {0x19, 0x09, 3, 4, NULL}, {0x05, 0x0b, 3, 4, NULL}, {0x11, 0x2d, 3, 4, NULL}, {0x10, 0x2e, 3, 4, NULL}, {0x36, 0x2b, 3, 4, NULL},
-    {0x37, 0x2f, 3, 4, NULL}, {0x38, 0x2c, 3, 4, NULL}, {0xe5, kTouchNoCode, 3, 11, "shift"},
+    {0x37, 0x2f, 3, 4, NULL}, {0x38, 0x2c, 3, 4, NULL}, {0xe5, kTouchNoCode, 3, 6, "shift"},
+    {kTouchFloat, kTouchNoCode, 3, 5, "Float"},
     {kTouchPad, kTouchNoCode, 4, 4, "trackpad"}, {kTouchGlobe, kTouchNoCode, 4, 4, "globe"},
     {0xe0, kTouchNoCode, 4, 4, "⌃"}, {0xe2, kTouchNoCode, 4, 4, "⌥"}, {0xe3, kTouchNoCode, 4, 4, "⌘"},
     {kTouchSpace, kTouchNoCode, 4, 20, "space"}, {0xe7, kTouchNoCode, 4, 4, "⌘"},
@@ -56,15 +60,15 @@ enum { kTouchKeyCount = sizeof(kTouchKeys) / sizeof(kTouchKeys[0]) };
 
 static inline bool touch_is_symbol(unsigned key) {
     const uint8_t usage = kTouchKeys[key].usage;
-    return usage >= kTouchGlobe || (usage >= kTouchRight && usage <= kTouchUp);
+    return (usage >= kTouchGlobe && usage <= kTouchPad) || (usage >= kTouchRight && usage <= kTouchUp);
 }
 
 // What one window shows: the whole keyboard, or the half within reach of one thumb.
-typedef enum { kTouchWhole, kTouchLeftHalf, kTouchRightHalf } TouchPart;
+typedef enum { kTouchWhole, kTouchLeftHalf, kTouchRightHalf, kTouchFloating } TouchPart;
 // The quarters of each row that are the left half's: 6|7, T|Y, G|H, B|N, and within the space bar, which both have.
 static const uint8_t kTouchCut[kTouchRows] = {32, 30, 31, 33, 32};
 // Where in a row the part begins, and how wide it is with its widest row.
-static const uint8_t kTouchPartStart[] = {0, 0, 30}, kTouchPartQuarters[] = {kTouchRowQuarters, 33, 34};
+static const uint8_t kTouchPartStart[] = {0, 0, 30, 0}, kTouchPartQuarters[] = {kTouchRowQuarters, 33, 34, kTouchRowQuarters};
 
 // Letter keys are square, on a screen so wide that the keyboard would take more than two fifths of its height lower.
 static inline float touch_height(float width, float screenHeight) {
@@ -76,9 +80,51 @@ typedef struct {
     float x, y, w, h;
 } TouchRect;
 
+// Reserve the bottom 30 points for dragging, outside all five rows.
+static inline float touch_rows_height(TouchPart part, float height) {
+    return part == kTouchFloating ? height - (height < 60 ? height / 2 : 30) : height;
+}
+
+static inline bool touch_grip(TouchPart part, float x, float y, float width, float height) {
+    return part == kTouchFloating && x >= 0 && x < width && y >= touch_rows_height(part, height) && y < height;
+}
+
+// Capture one contact before the modifier and ordinary key passes. A release
+// consumes the rest of its event, including any newly arriving contacts.
+typedef struct {
+    uint64_t owner;
+    bool reserved;
+} TouchDrag;
+
+static inline void touch_drag_frame(TouchDrag *drag) {
+    drag->reserved = drag->owner != 0;
+}
+
+static inline bool touch_drag_keys(const TouchDrag *drag) {
+    return !drag->owner && !drag->reserved;
+}
+
+static inline bool touch_drag_claim(TouchDrag *drag, uint64_t contact, bool keysHeld) {
+    if (keysHeld || !touch_drag_keys(drag)) return false;
+    drag->owner = contact;
+    return true;
+}
+
+static inline bool touch_drag_track(TouchDrag *drag, uint64_t contact, bool end) {
+    if (!drag->owner || drag->owner != contact) return false;
+    if (end) drag->owner = 0;
+    return true;
+}
+
+static inline void touch_drag_cancel(TouchDrag *drag) {
+    drag->owner = 0;
+    drag->reserved = false;
+}
+
 // From the top left corner of a part of that size; without width when the key is the other half's. The keys cover their row
 // without a gap: a touch between two legends still counts.
 static inline TouchRect touch_rect(unsigned key, TouchPart part, float width, float height) {
+    height = touch_rows_height(part, height);
     const unsigned row = kTouchKeys[key].row, start = kTouchPartStart[part];
     const unsigned low = part == kTouchRightHalf ? kTouchCut[row] : 0u, high = part == kTouchLeftHalf ? kTouchCut[row] : 0u + kTouchRowQuarters;
     unsigned from = 0;
@@ -100,6 +146,12 @@ static inline unsigned touch_hit(float x, float y, TouchPart part, float width, 
         if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) return key;
     }
     return kTouchKeyCount;
+}
+
+// Use the same contact routing for pointer and direct-touch key hits.
+static inline unsigned touch_contact_hit(const TouchDrag *drag, float x, float y, TouchPart part, float width, float height) {
+    if (!touch_drag_keys(drag)) return kTouchKeyCount;
+    return touch_hit(x, y, part, width, height);
 }
 
 // The input report of kTouchDescriptor. A bit for each key: any number can be down, and none waits for another to lift.
@@ -173,7 +225,7 @@ static inline bool touch_first(unsigned key) {
 }
 
 static inline bool touch_local(unsigned key) {
-    return kTouchKeys[key].usage == kTouchPad || kTouchKeys[key].usage == kTouchHide;
+    return kTouchKeys[key].usage >= kTouchHide;
 }
 
 static inline bool touch_cancel_control(unsigned key, unsigned hit, bool padEligible) {

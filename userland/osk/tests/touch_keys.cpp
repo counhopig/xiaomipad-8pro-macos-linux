@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host tests for where the touch keyboard's keys are and what fingers on them send.
 #include "../TouchKeys.h"
+#include "../OskPolicy.h"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -456,7 +457,7 @@ static void testLocalControls() {
     const TouchRect button = touch_rect(pad, kTouchWhole, 640, 200);
     assert(bar.w >= 200 && button.x + button.w + 40 <= bar.x);
     assert(touch_hit(225, 180, kTouchWhole, 640, 200) == space); // Old Pad.
-    for (unsigned usage : {kTouchHide, kTouchPad}) {
+    for (unsigned usage : {kTouchHide, kTouchPad, kTouchFloat, kTouchSplit}) {
         const unsigned key = keyOf(usage);
         Hands h;
         h.down(kShift);
@@ -480,7 +481,93 @@ static void testLocalControls() {
     }
 }
 
+static void testReportedLayout() {
+    const PianoOskRect frames[] = {{0, 0, 300, 200}, {0, 0, 300, 750}, {0, 0, 900, 200}, {0, 0, 900, 750}};
+    for (auto screen : frames) {
+        auto card = piano_osk_float({}, screen);
+        const float w = card.width, h = card.height;
+        auto part = piano_osk_compact(w, h, screen.width, screen.height) ? kTouchFloating : kTouchWhole;
+        for (unsigned key = 0; key < kTouchKeyCount; ++key) {
+            auto r = touch_rect(key, part, w, h);
+            float x = r.x + r.w / 2, y = r.y + r.h / 2;
+            assert(!touch_grip(kTouchFloating, x, y, w, h));
+            assert(touch_hit(x, y, kTouchFloating, w, h) == key);
+            if (w == 300 && h == 200 && kTouchKeys[key].usage == kTouchSpace)
+                assert(x == 140.625f && y == 153);
+        }
+        assert(!piano_osk_compact(screen.width, touch_height(screen.width, screen.height), screen.width, screen.height));
+    }
+}
+
+static void testDragOwnership() {
+    TouchDrag drag = {};
+    const uint64_t owner = kTouchKeyCount + 1, other = owner + 1;
+    TouchState keys = {};
+    const auto startLetter = [&]() {
+        const unsigned key = touch_contact_hit(&drag, 95, 110, kTouchFloating, 480, 260);
+        if (key == kTouchKeyCount) return false;
+        assert(key == keyOf(kA));
+        touch_down(&keys, key);
+        return touch_held(&keys);
+    };
+
+    touch_drag_frame(&drag);
+    assert(!touch_drag_claim(&drag, owner, true)); // Existing chord wins.
+    assert(touch_grip(kTouchFloating, 240, 245, 480, 260));
+    assert(touch_drag_claim(&drag, owner, false));
+    assert(!startLetter()); // Simultaneous grip and letter starts.
+    assert(!touch_drag_claim(&drag, other, false));
+    touch_drag_frame(&drag);
+    assert(touch_drag_track(&drag, owner, false));
+    assert(!touch_drag_track(&drag, other, true));
+    assert(!startLetter()); // Moving through the rows with another contact.
+    touch_drag_frame(&drag);
+    assert(touch_drag_track(&drag, owner, true));
+    assert(!startLetter()); // Release and letter start in the same event.
+    assert(!touch_drag_claim(&drag, other, false));
+    touch_drag_frame(&drag);
+    assert(startLetter());
+    touch_release(&keys);
+
+    assert(touch_drag_claim(&drag, other, false));
+    touch_drag_frame(&drag);
+    touch_drag_cancel(&drag);
+    assert(!touch_drag_track(&drag, other, true));
+    assert(startLetter()); // Cancellation clears both owner and frame reservation.
+}
+
+static void testCompact() {
+    const auto hit = [](float x, float y) { return touch_hit(x, y, kTouchFloating, 480, 260); };
+    for (unsigned i = 0; i < kTouchKeyCount; ++i) {
+        auto r = touch_rect(i, kTouchFloating, 480, 260);
+        assert(r.w >= 30 && r.h == 46 && r.y + r.h <= 230);
+        assert(hit(r.x + r.w / 2, r.y + r.h / 2) == i);
+    }
+    for (int x = 0; x < 480; ++x) {
+        assert(hit(x, 229) < kTouchKeyCount);
+        assert(!touch_grip(kTouchFloating, x, 229, 480, 260));
+        for (int y = 230; y < 260; ++y) {
+            assert(hit(x, y) == kTouchKeyCount);
+            assert(touch_grip(kTouchFloating, x, y, 480, 260));
+            assert(!touch_grip(kTouchWhole, x, y, 480, 260));
+        }
+    }
+    assert(hit(460, 160) == keyOf(kTouchFloat));
+    assert(hit(20, 160) == keyOf(kTouchSplit));
+    assert(!touch_is_symbol(keyOf(kTouchFloat)) && !touch_is_symbol(keyOf(kTouchSplit)));
+    Hands h;
+    h.down(kTouchKeys[hit(55, 160)].usage);
+    h.down(kTouchKeys[hit(95, 110)].usage);
+    assert(h.has(kShift) && h.has(kA) && h.sent.size() == 2 && h.sent.back().modifiers);
+    h.up(kA);
+    h.up(kShift);
+    assert(h.idle());
+}
+
 int main() {
+    testReportedLayout();
+    testDragOwnership();
+    testCompact();
     source_tests::testSources();
     testFirstKey();
     testSimultaneous();

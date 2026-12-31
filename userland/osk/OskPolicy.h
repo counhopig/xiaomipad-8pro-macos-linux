@@ -50,6 +50,55 @@ static inline bool piano_osk_at_top(bool desktop, enum PianoOskMode mode, bool p
     return !pointer && ((!desktop && mode == PIANO_OSK_ALWAYS) || coversCaret);
 }
 
+typedef enum { kOskDocked, kOskSplit, kOskFloating } OskPlacementMode;
+typedef struct {
+    OskPlacementMode mode;
+    double x, y; // Fractions of available travel from the lower left, independent of the current display.
+} PianoOskLayout;
+
+static inline double piano_osk_fraction(double value) {
+    return fmin(1, fmax(0, value));
+}
+
+static inline PianoOskLayout piano_osk_restore(bool split, bool floating, bool saved, double x, double y) {
+    const bool valid = saved && isfinite(x) && isfinite(y);
+    const PianoOskLayout layout = {floating ? kOskFloating : split ? kOskSplit : kOskDocked,
+                                   valid ? piano_osk_fraction(x) : 0.5, valid ? piano_osk_fraction(y) : 0.1};
+    return layout;
+}
+
+static inline OskPlacementMode piano_osk_toggle(OskPlacementMode current, OskPlacementMode button) {
+    return current == button ? kOskDocked : button;
+}
+
+static inline OskPlacementMode piano_osk_layout(OskPlacementMode wanted, bool desktop, bool pad, bool landscape) {
+    if (pad || (wanted == kOskFloating && !desktop) || (wanted == kOskSplit && !landscape)) return kOskDocked;
+    return wanted;
+}
+
+// REQ-016 compact card in points, 16 columns at 30 pt and five 46 pt rows plus the grip.
+enum { kOskCompactWidth = 480, kOskCompactHeight = 260 };
+
+static inline PianoOskRect piano_osk_float(PianoOskLayout layout, PianoOskRect usable) {
+    const double w = fmin(kOskCompactWidth, usable.width), h = fmin(kOskCompactHeight, usable.height);
+    const PianoOskRect card = {usable.x + layout.x * (usable.width - w),
+                               usable.y + layout.y * (usable.height - h), w, h};
+    return card;
+}
+
+// --layout sees only WindowServer bounds. Match the same visible-frame limits as the live card.
+static inline bool piano_osk_compact(double width, double height, double usableWidth, double usableHeight) {
+    return width == fmin(kOskCompactWidth, usableWidth) && height == fmin(kOskCompactHeight, usableHeight);
+}
+
+// A temporarily constrained axis keeps its preference until there is room to move again.
+static inline void piano_osk_drag(PianoOskLayout *layout, PianoOskRect usable, PianoOskRect card, double dx, double dy) {
+    if (usable.width > card.width)
+        layout->x = piano_osk_fraction((card.x + dx - usable.x) / (usable.width - card.width));
+    if (usable.height > card.height)
+        layout->y = piano_osk_fraction((card.y + dy - usable.y) / (usable.height - card.height));
+}
+
 // Keep both panels and the edge decision unchanged throughout a chord.
 typedef struct {
     PianoOskRect left, right;
@@ -58,8 +107,13 @@ typedef struct {
 
 static inline bool piano_osk_place(PianoOskPlacement *p, PianoOskRect usable, PianoOskRect line, double height,
                                    double left, double right, bool desktop, enum PianoOskMode mode,
-                                   bool pointer, bool touching) {
+                                   bool pointer, bool touching, PianoOskLayout layout) {
     if (touching) return false;
+    if (piano_osk_layout(layout.mode, desktop, pointer, usable.width > usable.height) == kOskFloating) {
+        memset(p, 0, sizeof(*p));
+        p->left = piano_osk_float(layout, usable);
+        return true;
+    }
     const bool hit = piano_osk_collision(line, usable, height, left, right, p->top, &p->clearing);
     p->top = piano_osk_at_top(desktop, mode, pointer, hit);
     const double y = usable.y + (p->top ? usable.height - height : 0);

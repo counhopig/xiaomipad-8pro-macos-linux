@@ -688,7 +688,7 @@ static void testLivePlacement() {
     const PianoOskRect usable = {60, 70, 1080, 700};
     PianoOskPlacement placement = {};
     const auto place = [&](double x, double y, bool held) {
-        return piano_osk_place(&placement, usable, {x, y, 0, 20}, 220, 360, 380, true, PIANO_OSK_AUTO, false, held);
+        return piano_osk_place(&placement, usable, {x, y, 0, 20}, 220, 360, 380, true, PIANO_OSK_AUTO, false, held, {});
     };
     assert(place(600, 100, false)); // center gap
     assert(placement.left.x == 60 && placement.left.y == 70);
@@ -702,7 +702,7 @@ static void testLivePlacement() {
     assert(!place(600, 500, true));
     assert(!placement.clearing && placement.top);
     assert(piano_osk_place(&placement, {0, 30, 680, 1100}, {400, 90, 0, 20}, 200, 680, 0,
-                           true, PIANO_OSK_PINNED, true, false));
+                           true, PIANO_OSK_PINNED, true, false, {}));
     assert(!placement.top && placement.left.y == 30 && placement.left.width == 680);
     bool top = false, clearing = false;
     auto sample = [&](double x, double y, double width = 0) {
@@ -753,7 +753,66 @@ static void testPaletteFailure() {
     assert(piano_osk_panel_reply(automatic, &panel, false, false) == (automatic | PIANO_OSK_HIDDEN));
 }
 
+static void testFloating() {
+    const PianoOskRect wide = {-100, 44, 1280, 760}, tall = {38, -12, 760, 1280};
+    auto layout = piano_osk_restore(false, false, false, 0, 0);
+    assert(layout.mode == kOskDocked);
+    layout.mode = piano_osk_toggle(layout.mode, kOskFloating);
+    assert(layout.mode == kOskFloating);
+    PianoOskPlacement p = {};
+    auto place = [&](PianoOskRect usable, PianoOskRect line = {}, bool held = false) {
+        return piano_osk_place(&p, usable, line, 200, usable.width, 0, true, PIANO_OSK_AUTO, false, held, layout);
+    };
+    assert(place(wide));
+    assert(p.left.x == 300 && p.left.y == 94);
+    assert(p.left.width == 480 && p.left.height == 260);
+    piano_osk_drag(&layout, wide, p.left, 200, 75);
+    assert(place(wide));
+    assert(p.left.x == 500 && p.left.y == 169);
+    assert(!place(tall, {}, true) && p.left.x == 500 && p.left.y == 169);
+    for (double y : {50., 180., 650.}) {
+        assert(place(wide, {510, y, 0, 20}));
+        assert(!p.top && !p.clearing && !p.right.width && p.left.x == 500 && p.left.y == 169);
+    }
+    p = {}; // A fresh raise clears only the transient placement.
+    layout = piano_osk_restore(layout.mode == kOskSplit, layout.mode == kOskFloating, true, layout.x, layout.y);
+    assert(layout.mode == kOskFloating && place(tall));
+    assert(p.left.width == 480 && p.left.height == 260);
+    assert(p.left.x == 248 && p.left.y == 243);
+    assert(place(wide) && p.left.x == 500 && p.left.y == 169);
+    assert(place({30, 40, 300, 200}));
+    assert(p.left.x == 30 && p.left.y == 40 && p.left.width == 300 && p.left.height == 200);
+    piano_osk_drag(&layout, {30, 40, 300, 200}, p.left, -20, 40);
+    assert(place(wide) && p.left.x == 500 && p.left.y == 169);
+    for (double dx : {-5000., 5000.}) {
+        for (double dy : {-5000., 5000.}) {
+            piano_osk_drag(&layout, wide, p.left, dx, dy);
+            for (auto screen : {tall, wide}) {
+                assert(place(screen));
+                assert(p.left.x == screen.x + (dx > 0 ? screen.width - p.left.width : 0));
+                assert(p.left.y == screen.y + (dy > 0 ? screen.height - p.left.height : 0));
+            }
+        }
+    }
+    layout = piano_osk_restore(false, true, true, -3, 9);
+    assert(layout.x == 0 && layout.y == 1);
+    layout = piano_osk_restore(false, true, true, NAN, INFINITY);
+    assert(place(wide) && p.left.x == 300 && p.left.y == 94);
+    assert(piano_osk_toggle(layout.mode, kOskFloating) == kOskDocked);
+    assert(piano_osk_toggle(layout.mode, kOskSplit) == kOskSplit);
+    assert(piano_osk_toggle(kOskSplit, kOskFloating) == kOskFloating);
+    assert(piano_osk_toggle(kOskSplit, kOskSplit) == kOskDocked);
+    assert(piano_osk_restore(true, false, false, 0, 0).mode == kOskSplit);
+    assert(piano_osk_layout(kOskSplit, true, false, true) == kOskSplit);
+    assert(piano_osk_layout(kOskSplit, true, false, false) == kOskDocked);
+    assert(piano_osk_place(&p, wide, {}, 200, wide.width, 0, false, PIANO_OSK_ALWAYS, false, false, layout));
+    assert(p.top && p.left.y == 604 && p.left.width == wide.width);
+    assert(piano_osk_place(&p, wide, {}, 200, wide.width, 0, true, PIANO_OSK_ALWAYS, true, false, layout));
+    assert(!p.top && p.left.y == 44 && p.left.width == wide.width);
+}
+
 int main() {
+    testFloating();
     testPaletteFailure();
     testInterruptedActivation();
     testFieldTransfer();

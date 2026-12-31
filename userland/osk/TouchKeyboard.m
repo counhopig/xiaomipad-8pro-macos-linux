@@ -102,9 +102,11 @@ static NSArray<NSString *> *legendsWith(UInt32 modifiers, NSString *source) {
 @interface Keyboard : NSObject
 - (NSArray<KeyView *> *)views;
 - (void)press:(unsigned)key at:(NSTimeInterval)time;
+- (void)dragBy:(NSPoint)delta ended:(BOOL)ended;
 - (void)resetInput:(InputBoundary)boundary;
 - (void)up:(unsigned)key tapped:(BOOL)tapped;
 - (BOOL)padActive;
+- (BOOL)canFloat;
 - (BOOL)padEligible;
 - (BOOL)shown;
 - (uint64_t)interaction;
@@ -163,6 +165,8 @@ static Keyboard *keyboard;
 
 @implementation KeyView {
     NSMutableDictionary<id<NSCopying>, NSNumber *> *fingers;  // the key under each
+    TouchDrag drag;
+    NSPoint grip;
     NSEvent *seen;
     PadRole mouseRole;
     uint64_t nextFinger;
@@ -190,22 +194,38 @@ static Keyboard *keyboard;
 
 - (void)forgetFingers {
     mouseRole = kPadNone;
+    touch_drag_cancel(&drag);
     [fingers removeAllObjects];
 }
 
 - (unsigned)hit:(NSPoint)p {
-    return touch_hit(p.x, p.y, self.part, self.bounds.size.width, self.bounds.size.height);
+    return touch_contact_hit(&drag, p.x, p.y, self.part, self.bounds.size.width, self.bounds.size.height);
 }
 
 - (void)track:(id<NSCopying>)finger point:(NSPoint)p end:(BOOL)end at:(NSTimeInterval)time {
     NSNumber *number = fingers[finger];
     if (!number) return;
+    if (number.unsignedLongLongValue >= kTouchKeyCount) {
+        if (!touch_drag_track(&drag, number.unsignedLongLongValue, end)) return;
+        // The flipped view moves with the panel. Measure the residual from the original grab point.
+        if (end) [fingers removeObjectForKey:finger];
+        return [keyboard dragBy:NSMakePoint(p.x - grip.x, grip.y - p.y) ended:end];
+    }
     const unsigned key = number.unsignedIntValue;
     const BOOL cancel = touch_local(key) && touch_cancel_control(key, [self hit:p], kTouchKeys[key].usage != kTouchPad || !end || keyboard.padEligible);
     if (!end && !cancel) return;
     [fingers removeObjectForKey:finger];
     if (cancel) [keyboard up:key tapped:NO];
     else [keyboard lift:key at:time mouse:[(id)finger isEqual:@"mouse"]];
+}
+
+- (void)grab:(id)finger point:(NSPoint)p {
+    NSSize size = self.bounds.size;
+    if (!touch_grip(self.part, p.x, p.y, size.width, size.height)) return;
+    // Grip tokens occupy a disjoint range above all key indices.
+    if (!touch_drag_claim(&drag, kTouchKeyCount + ++nextFinger, fingers.count != 0)) return;
+    fingers[finger] = @(drag.owner);
+    grip = p;
 }
 
 - (void)press:(id<NSCopying>)finger key:(unsigned)key at:(NSTimeInterval)time {
@@ -219,7 +239,7 @@ static Keyboard *keyboard;
     if (event == seen) return;
     if (!keyboard.shown) return;
     // Consume one event across both panels synchronously, whichever recognizer runs first.
-    NSArray<KeyView *> *parts = self.part == kTouchWhole ? @[self] : keyboard.views;
+    NSArray<KeyView *> *parts = self.part == kTouchWhole || self.part == kTouchFloating ? @[self] : keyboard.views;
     for (KeyView *view in parts) view->seen = event;
     for (KeyView *view in parts) {
         if (!(view.window.occlusionState & NSWindowOcclusionStateVisible)) return [keyboard resetInput:kInputCancel];
@@ -246,6 +266,7 @@ static Keyboard *keyboard;
         [keyboard padFrame:frame time:event.timestamp];
         return;
     }
+    touch_drag_frame(&drag);
     for (KeyView *view in parts) {
         for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseEnded inView:view]) {
             [view track:t.identity point:[t locationInView:view] end:YES at:event.timestamp];
@@ -254,6 +275,9 @@ static Keyboard *keyboard;
         for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseMoved inView:view])
             [view track:t.identity point:[t locationInView:view] end:NO at:event.timestamp];
     }
+    if (self.part == kTouchFloating)
+        for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseBegan inView:self])
+            [self grab:t.identity point:[t locationInView:self]];
     for (unsigned i = 0; i < sizeof(kTouchStartPasses) / sizeof(*kTouchStartPasses); ++i) {
         const TouchStartPass pass = kTouchStartPasses[i];
         if (pass.view >= parts.count) continue;
@@ -279,7 +303,11 @@ static Keyboard *keyboard;
     if (!keyboard.shown || !(self.window.occlusionState & NSWindowOcclusionStateVisible)) return;
     const NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     if (keyboard.padActive) mouseRole = [self role:p];
-    else [self press:@"mouse" key:[self hit:p] at:event.timestamp];
+    else {
+        touch_drag_frame(&drag);
+        [self grab:@"mouse" point:p];
+        [self press:@"mouse" key:[self hit:p] at:event.timestamp];
+    }
 }
 
 - (void)mouseDragged:(NSEvent *)event {
@@ -296,9 +324,14 @@ static Keyboard *keyboard;
 
 - (void)drawRect:(NSRect)dirty {
     const float width = (float)self.bounds.size.width, height = (float)self.bounds.size.height;
-    const CGFloat unit = height / kTouchRows;
+    const CGFloat rows = touch_rows_height(self.part, height), unit = rows / kTouchRows;
     [NSColor.unemphasizedSelectedContentBackgroundColor setFill];
     NSRectFill(dirty);
+    if (self.part == kTouchFloating) {
+        [NSColor.secondaryLabelColor setFill];
+        NSRect pill = NSMakeRect(width / 2 - 45, (rows + height) / 2 - 3, 90, 6);
+        [[NSBezierPath bezierPathWithRoundedRect:pill xRadius:3 yRadius:3] fill];
+    }
     const BOOL pad = keyboard.padActive;
     NSArray *labels = pad ? @[@"L", @"R", @"keyboard", @"keyboard.chevron.compact.down"] : nil;
     for (unsigned key = pad ? kPadPrimary : 0; key < (pad ? (unsigned)kPadOther : kTouchKeyCount); ++key) {
@@ -314,6 +347,7 @@ static Keyboard *keyboard;
 
         NSColor *ink = on ? NSColor.alternateSelectedControlTextColor : NSColor.controlTextColor;
         if (!pad && kTouchKeys[key].usage == kTouchPad && !keyboard.padEligible) ink = NSColor.disabledControlTextColor;
+        if (!pad && kTouchKeys[key].usage == kTouchFloat && !keyboard.canFloat) ink = NSColor.disabledControlTextColor;
         const CGFloat size = unit * (!pad && kTouchKeys[key].name ? 0.24 : 0.4);
         if (pad ? key >= kPadReturn : touch_is_symbol(key)) {
             NSImageSymbolConfiguration *look = [[NSImageSymbolConfiguration configurationWithPointSize:size weight:NSFontWeightRegular]
@@ -360,7 +394,8 @@ static Keyboard *keyboard;
     // The whole keyboard or its left half, and the right half.
     NSArray<NSPanel *> *panels;
     NSArray<KeyView *> *views;
-    BOOL split;  // wanted; in portrait it is whole all the same
+    PianoOskLayout layout;
+    PianoOskRect travelFrame;
     BOOL shown, screenPending;
     PianoOskPlacement placement;
     NSTimer *tracking;
@@ -395,7 +430,10 @@ static Keyboard *keyboard;
     for (NSPanel *panel in panels)
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(occlusion:)
                                                    name:NSWindowDidChangeOcclusionStateNotification object:panel];
-    split = [NSUserDefaults.standardUserDefaults boolForKey:@"split"];
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    layout = piano_osk_restore([defaults boolForKey:@"split"], desktop && [defaults boolForKey:@"floating"],
+                               [defaults objectForKey:@"floatX"] && [defaults objectForKey:@"floatY"],
+                               [defaults doubleForKey:@"floatX"], [defaults doubleForKey:@"floatY"]);
 
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screenChanged)
                                                name:NSApplicationDidChangeScreenParametersNotification object:nil];
@@ -460,6 +498,7 @@ static Keyboard *keyboard;
     return piano_osk_accepts_input(&rise, shown, pointer != NULL);
 }
 - (NSArray<KeyView *> *)views { return views; }
+- (BOOL)canFloat { return getuid() != 0 && !blocked; }
 - (BOOL)padActive { return pointer != NULL; }
 - (uint8_t)padButtons { return pad.buttons; }
 - (uint64_t)interaction { return interaction; }
@@ -539,7 +578,7 @@ static void buttonsChanged(void *context, io_service_t service, natural_t type, 
     else if ([name isEqual:NSWorkspaceSessionDidResignActiveNotification]) [self resetInput:kInputResign];
     else if ([name isEqual:NSWorkspaceSessionDidBecomeActiveNotification]) [self resetInput:kInputActivate];
     else [self resetInput:[name isEqual:@"com.apple.screenIsLocked"] ? kInputLock : kInputUnlock];
-    if (!rise.up && shown) [self settle];
+    if (shown && (!rise.up || layout.mode == kOskFloating)) [self settle];
 }
 
 - (BOOL)padEligible {
@@ -647,12 +686,16 @@ static bool sendPad(void *context, PadReport report) {
     const BOOL tapped = held < NSEvent.doubleClickInterval;
     if (touch_local(key)) [self up:key tapped:NO];
     if (kTouchKeys[key].usage == kTouchPad) return [self startPad:mouse];
-    if (kTouchKeys[key].usage == kTouchHide) {
-        if (tapped) {
+    const BOOL floatKey = kTouchKeys[key].usage == kTouchFloat;
+    if (floatKey && !self.canFloat) return;
+    const BOOL hideKey = kTouchKeys[key].usage == kTouchHide;
+    if (floatKey || hideKey || kTouchKeys[key].usage == kTouchSplit) {
+        if (hideKey && tapped) {
             rise.up = false;
         } else {
-            split = !split;
-            [NSUserDefaults.standardUserDefaults setBool:split forKey:@"split"];
+            layout.mode = piano_osk_toggle(layout.mode, floatKey ? kOskFloating : kOskSplit);
+            [NSUserDefaults.standardUserDefaults setBool:layout.mode == kOskSplit forKey:@"split"];
+            [NSUserDefaults.standardUserDefaults setBool:layout.mode == kOskFloating forKey:@"floating"];
             [self letGo:kInputSwitch];
         }
         [self settle];
@@ -709,6 +752,8 @@ static bool sendPad(void *context, PadReport report) {
 }
 
 - (NSString *)legend:(unsigned)key {
+    if (kTouchKeys[key].usage == kTouchFloat && self.canFloat && layout.mode == kOskFloating) return @"Dock";
+    if (kTouchKeys[key].usage == kTouchSplit && layout.mode == kOskSplit) return @"Join";
     return legends[key];
 }
 
@@ -866,6 +911,19 @@ static bool sendPad(void *context, PadReport report) {
     notify_post([NSString stringWithFormat:@PIANO_OSK_SEEN_FORMAT, getuid()].UTF8String);
 }
 
+- (void)dragBy:(NSPoint)delta ended:(BOOL)ended {
+    PianoOskRect card = placement.left;
+    card.x = panels[0].frame.origin.x;
+    card.y = panels[0].frame.origin.y;
+    piano_osk_drag(&layout, travelFrame, card, delta.x, delta.y);
+    placement.left = piano_osk_float(layout, travelFrame);
+    [panels[0] setFrameOrigin:NSMakePoint(placement.left.x, placement.left.y)];
+    if (ended) {
+        [NSUserDefaults.standardUserDefaults setDouble:layout.x forKey:@"floatX"];
+        [NSUserDefaults.standardUserDefaults setDouble:layout.y forKey:@"floatY"];
+    }
+}
+
 - (void)screenChanged {
     screenPending = shown && touch_held(&state);
     if (screenPending) return;
@@ -889,7 +947,10 @@ static bool sendPad(void *context, PadReport report) {
         const BOOL desktop = getuid() != 0;
         const NSRect usable = desktop ? screen.visibleFrame : screen.frame;
         const CGFloat across = usable.size.width, tall = usable.size.height;
-        const BOOL halves = !pointer && split && across > tall;
+        PianoOskLayout active = layout;
+        active.mode = piano_osk_layout(layout.mode, self.canFloat, pointer, across > tall);
+        const BOOL halves = active.mode == kOskSplit;
+        const TouchPart part = halves ? kTouchLeftHalf : active.mode == kOskFloating ? kTouchFloating : kTouchWhole;
         // Preserve LoginWindow sizing and its previous top edge.
         const PianoOskRect frame = {usable.origin.x, usable.origin.y, across, NSMaxY(screen.visibleFrame) - usable.origin.y};
         const PianoOskRect line = {caret.origin.x, caret.origin.y, caret.size.width, caret.size.height};
@@ -897,13 +958,16 @@ static bool sendPad(void *context, PadReport report) {
         const CGFloat left = halves ? tall * kTouchPartQuarters[kTouchLeftHalf] / kTouchRowQuarters : across;
         const CGFloat right = halves ? tall * kTouchPartQuarters[kTouchRightHalf] / kTouchRowQuarters : 0;
         if (!piano_osk_place(&placement, frame, rise.text ? line : (PianoOskRect){0}, height, left, right,
-                             desktop, rise.mode, pointer, shown && touch_held(&state))) return;
+                             desktop, rise.mode, pointer, shown && touch_held(&state), active)) return;
+        travelFrame = frame;
         const PianoOskRect a = placement.left, b = placement.right;
         const NSRect place = NSMakeRect(a.x, a.y, a.width, a.height);
         const NSRect second = NSMakeRect(b.x, b.y, b.width, b.height);
-        if (shown && views[0].part == (halves ? kTouchLeftHalf : kTouchWhole) &&
+        if (shown && views[0].part == part &&
             NSEqualRects(panels[0].frame, place) && (!halves || NSEqualRects(panels[1].frame, second))) return;
-        views[0].part = halves ? kTouchLeftHalf : kTouchWhole;
+        views[0].part = part;
+        views[0].layer.cornerRadius = part == kTouchFloating ? 14 : 0;
+        views[0].layer.masksToBounds = part == kTouchFloating;
         views[1].part = kTouchRightHalf;
         [panels[0] setFrame:place display:YES];
         if (halves) [panels[1] setFrame:second display:YES];
@@ -941,6 +1005,9 @@ static int printLayout(void) {
         printf("display %g %g %g %g rotation %g\n", r.origin.x, r.origin.y, r.size.width, r.size.height,
                CGDisplayRotation(displays[i]));
     }
+    NSSize usable = NSZeroSize;
+    for (NSScreen *screen in NSScreen.screens)
+        if (CGDisplayIsBuiltin([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue])) usable = screen.visibleFrame.size;
     NSArray *plain = legendsWith(0, nil), *shifted = legendsWith(shiftKey, nil);
     unsigned found = 0;
     CGRect at[2] = {CGRectZero, CGRectZero};
@@ -951,7 +1018,8 @@ static int printLayout(void) {
             CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)window[(__bridge id)kCGWindowBounds], &at[found++]);
     }
     for (unsigned i = 0; i < found; ++i) {
-        const TouchPart part = found == 1 ? kTouchWhole : at[i].origin.x < at[1 - i].origin.x ? kTouchLeftHalf : kTouchRightHalf;
+        const BOOL compact = found == 1 && piano_osk_compact(at[i].size.width, at[i].size.height, usable.width, usable.height);
+        const TouchPart part = compact ? kTouchFloating : found == 1 ? kTouchWhole : at[i].origin.x < at[1 - i].origin.x ? kTouchLeftHalf : kTouchRightHalf;
         printf("keyboard %g %g %g %g\n", at[i].origin.x, at[i].origin.y, at[i].size.width, at[i].size.height);
         for (unsigned key = 0; key < kTouchKeyCount; ++key) {
             const TouchRect r = touch_rect(key, part, (float)at[i].size.width, (float)at[i].size.height);
