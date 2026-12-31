@@ -40,9 +40,20 @@ void put16(uint8_t *p, uint16_t value);
 uint16_t checksum(const uint8_t *p, size_t n, uint32_t sum);
 
 enum { TCP_SLOTS = 64, TCP_QUEUE = 16384, TCP_MSS = NAT_MTU - 40 };
+struct forward { int fd; uint16_t port; uint8_t generation; };
+int nat_listen(struct forward *rule, uint16_t host, uint16_t port);
+void nat_close(struct forward *rule);
+struct sockaddr_in dns_resolver(void);
+void dns_question(struct mapping *req, const uint8_t *q, size_t n);
+struct dns_stream {
+    struct mapping request;
+    uint16_t used, offset, ready;
+    uint8_t buf[TCP_QUEUE];
+};
 struct flow {
+    struct dns_stream *dns;
     int fd;
-    enum { CLOSED, CONNECTING, SYN_RCVD, ESTABLISHED, CLOSE_WAIT,
+    enum { CLOSED, CONNECTING, SYN_SENT, SYN_RCVD, ESTABLISHED, CLOSE_WAIT,
            FIN_WAIT_1, FIN_WAIT_2, CLOSING, LAST_ACK, TIME_WAIT } state;
     uint8_t tuple[8];
     uint64_t expires, retry; // CLOCK_MONOTONIC nanoseconds
@@ -52,11 +63,13 @@ struct flow {
     uint8_t tx[TCP_QUEUE]; // Guest bytes awaiting host send
     uint8_t flight[TCP_MSS]; // One outstanding segment, starting at snd_una
 };
+void tcp_accept(struct forward *rule, struct flow *flows, uint64_t now, int guest);
 void tcp_out(struct flow *flows, const uint8_t *frame, size_t len, uint64_t now, int guest);
 int tcp_timeout(const struct flow *f, uint64_t now, int limit);
 int tcp_interest(const struct flow *f);
 void tcp_event(struct flow *f, int events, uint64_t now, int guest);
 // Caller owns the connected Unix datagram endpoint.
-int nat_loop(int guest, int (*stop)(void));
+// Pass a rule initialized with .fd = -1. The loop consumes its listener.
+int nat_loop(int guest, int (*stop)(void), struct forward *rule);
 
 #endif

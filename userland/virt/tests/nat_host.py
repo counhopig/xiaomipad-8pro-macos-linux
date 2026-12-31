@@ -254,6 +254,7 @@ assert not output
 print(f"gh-nat passed {len(cases)} wire cases")
 
 LOOP = r"""
+#undef bind
 #undef poll
 #undef connect
 #undef send
@@ -281,6 +282,13 @@ static int writes_blocked(void)
            millis == 172000 || millis == 173000;
 }
 
+int test_bind(int fd, const struct sockaddr *addr, socklen_t len)
+{
+    const struct sockaddr_in *local = (const struct sockaddr_in *)addr;
+    assert(local->sin_family == AF_INET && local->sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+    return bind(fd, addr, len);
+}
+
 ssize_t test_send(int fd, const void *data, size_t size, int flags)
 {
     static int writes;
@@ -293,6 +301,7 @@ ssize_t test_send(int fd, const void *data, size_t size, int flags)
             errno = tick == 164 ? EPIPE : EAGAIN;
             return -1;
         }
+        if (tick == 7537) size = 1; // Drain framed DNS one byte at a time.
         if (tick == 163) {
             if (++writes == 1) {
                 errno = EINTR;
@@ -315,6 +324,22 @@ ssize_t test_recv(int fd, void *data, size_t size, int flags)
         errno = ECONNRESET;
         return -1;
     }
+    if (fd == stream_fd && (millis == 7537100 || millis == 7537200)) {
+        // Return the maximum prefix or the entire overlong reply in one read.
+        static size_t used;
+        size_t want = millis == 7537100 ? 2 : EXCESS_SIZE;
+        assert(size >= want);
+        ssize_t got = recv(fd, (char *)data + used, want - used, flags);
+        if (got <= 0) return got;
+        used += got;
+        if (used < want) {
+            errno = EAGAIN;
+            return -1;
+        }
+        used = 0;
+        if (want == 2) assert(write(control, "P", 1) == 1);
+        return want;
+    }
     ssize_t n = recv(fd, data, size, flags);
     if (fd == stream_fd && writes_blocked() && !n) assert(write(control, "E", 1) == 1);
     return n;
@@ -334,6 +359,7 @@ int test_poll(struct pollfd *fds, nfds_t n, int timeout)
         if (fds[i].fd < 0) continue;
         int flags = fcntl(fds[i].fd, F_GETFL);
         assert(flags >= 0 && (flags & O_NONBLOCK));
+        if (i > UDP_SLOTS) assert(fcntl(fds[i].fd, F_GETFD) & FD_CLOEXEC);
         if (fds[i].fd == stream_fd && tick == 3911 && fds[i].events == POLLIN) {
             fds[i].revents = POLLHUP;
             return 1;
@@ -345,7 +371,7 @@ int test_poll(struct pollfd *fds, nfds_t n, int timeout)
     }
     if (millis == 168249) assert(timeout == 1);
     // Let control datagrams advance the fake clock without real sleeps.
-    struct pollfd watched[2 + UDP_SLOTS + TCP_SLOTS];
+    struct pollfd watched[3 + UDP_SLOTS + TCP_SLOTS];
     assert(n + 1 == sizeof watched / sizeof *watched);
     memcpy(watched, fds, n * sizeof *fds);
     watched[n] = (struct pollfd){control, POLLIN, 0};
@@ -378,6 +404,7 @@ int test_connect(int fd, const struct sockaddr *addr, socklen_t len)
     socklen_t size = sizeof type;
     assert(!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size));
     if (type == SOCK_STREAM) stream_fd = fd;
+    else if (stream_fd == fd) stream_fd = -1;
     return connect(fd, addr, len);
 }
 
@@ -402,7 +429,7 @@ void test_peer(struct sockaddr_in *peer)
 struct sockaddr_in test_resolver(void)
 {
     if (tick == 125) return (struct sockaddr_in){0};
-    return (struct sockaddr_in){.sin_family = AF_INET, .sin_port = htons(ports[0]),
+    return (struct sockaddr_in){.sin_family = AF_INET, .sin_port = htons(ports[tick >= 7532 && tick < 7538 ? 2 : 0]),
                                 .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
 }
 
@@ -466,7 +493,20 @@ int main(int argc, char **argv)
     control = atoi(argv[2]);
     for (int i = 0; i < 4; i++) ports[i] = atoi(argv[i + 3]);
     int before = count();
-    return nat_loop(atoi(argv[1]), stop) || count() != before;
+    struct forward rule = {.fd = -1}, other = {.fd = -1};
+    assert(nat_listen(&rule, 0, 0) && nat_listen(&rule, 1023, 22));
+    assert(!nat_listen(&rule, 0, 22));
+    assert(nat_listen(&rule, 0, 23));
+    struct sockaddr_in addr;
+    socklen_t len = sizeof addr;
+    assert(!getsockname(rule.fd, (struct sockaddr *)&addr, &len));
+    assert(addr.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && addr.sin_port);
+    int reuse;
+    len = sizeof reuse;
+    assert(!getsockopt(rule.fd, SOL_SOCKET, SO_REUSEADDR, &reuse, &len) && reuse);
+    assert(nat_listen(&other, ntohs(addr.sin_port), 23) && count() == before + 1);
+    assert(write(control, &addr.sin_port, 2) == 2);
+    return nat_loop(atoi(argv[1]), stop, &rule) || rule.fd != -1 || count() != before;
 }
 """
 
@@ -956,6 +996,207 @@ def tcp(stack, guest, server, ctrl, tick, barrier, base):
     assert tick(7522) == base + 64
 
 
+def recv_exact(peer, size):
+    data = bytearray()
+    while len(data) < size:
+        part = peer.recv(size - len(data))
+        assert part, "early TCP EOF"
+        data.extend(part)
+    return bytes(data)
+
+
+def forward(stack, guest, tick, barrier, base, listener):
+    def connect():
+        return stack.enter_context(socket.create_connection(listener, timeout=3))
+
+    # The existing outbound test left all 64 slots in SYN_RCVD.
+    assert connect().recv(1) == b""
+    barrier()
+    assert tick(7522) == base + 64
+    for i in range(64):
+        guest.send(segment(4, 0, sport=4200 + i))
+    barrier()
+    assert tick(7522) == base
+
+    def start():
+        host = connect()
+        syn = guest.recv(2048)
+        port = unpack("!H", syn[34:36])[0]
+        assert port >= 49152
+
+        def wire(flags, seq=0, ack=1, **kwargs):
+            return segment(flags, seq, ack, sport=22, dst=RIP, port=port, **kwargs)
+
+        assert syn == wire(2, 0, 0, reply=True, opts=bytes.fromhex("020405b4"))
+        return host, wire, syn
+
+    refused, reset, first = start()
+    slow, ignored, second = start()
+    assert first != second
+    guest.send(reset(20, ack=2))
+    guest.send(reset(4))
+    barrier()
+    assert tick(7522) == base + 2
+    guest.send(reset(20))
+    assert refused.recv(1) == b""
+    assert tick(7522.249) == base + 1
+    barrier()
+    tick(7522.250)
+    assert guest.recv(2048) == second
+    tick(7531.999)
+    assert guest.recv(2048) == second
+    tick(7532)
+    assert guest.recv(2048) == ignored(20, 1, 0, reply=True)
+    assert slow.recv(1) == b""
+    assert tick(7532) == base
+
+    host, wire, third = start()
+    assert third != first
+    banner = b"SSH-2.0-test\r\n"
+    host.sendall(banner)
+    for bad in (wire(16), wire(18, ack=0), wire(19), wire(18, data=b"x"),
+                wire(18, opts=bytes.fromhex("02040000"))):
+        guest.send(bad)
+        barrier()
+    guest.send(wire(18, 0xffffffff, opts=bytes.fromhex("02040100"), window=0))
+    assert guest.recv(2048) == wire(16, 1, 0, reply=True)
+    barrier()
+    guest.send(wire(18, 0xffffffff, window=0))
+    assert guest.recv(2048) == wire(16, 1, 0, reply=True)
+    guest.send(wire(16, window=5))
+    seq, ack = 0, 1
+    for payload in (banner, bytes(range(256)) * 12):
+        if payload != banner:
+            host.sendall(payload)
+        while payload:
+            frame = guest.recv(2048)
+            n = len(frame) - 54
+            assert 0 < n <= (5 if ack == 1 else 256)
+            assert frame == wire(24, ack, seq, data=payload[:n], reply=True)
+            ack += n
+            payload = payload[n:]
+            guest.send(wire(16, seq, ack))
+    for payload in (banner, bytes(1400), b"xyz" * 400):
+        guest.send(wire(24, seq, ack, data=payload))
+        seq += len(payload)
+        assert guest.recv(2048) == wire(16, ack, seq, reply=True)
+        assert recv_exact(host, len(payload)) == payload
+    guest.send(wire(17, seq, ack))
+    assert guest.recv(2048) == wire(16, ack, seq + 1, reply=True)
+    assert host.recv(1) == b""
+    host.shutdown(socket.SHUT_WR)
+    assert guest.recv(2048) == wire(17, ack, seq + 1, reply=True)
+    guest.send(wire(16, seq + 1, ack + 1))
+    barrier()
+    assert tick(7532) == base
+
+
+DNS_REPLY_SIZE = 1400
+
+
+def dns_tcp(stack, guest, server, ctrl, tick, barrier, base, query, reply):
+    def wire(flags, seq=0, ack=0, **kwargs):
+        return segment(flags, seq, ack, sport=4053, dst=RIP, port=53, **kwargs)
+
+    def start():
+        guest.send(wire(2, 0xffffffff))
+        assert guest.recv(2048) == wire(18, 0xffffffff, reply=True, opts=bytes.fromhex("020405b4"))
+        peer = stack.enter_context(server.accept()[0])
+        peer.settimeout(3)
+        guest.send(wire(16))
+        return peer
+
+    def closed(peer):
+        assert peer.recv(1) == b""
+        barrier()
+        assert tick(now) == base
+
+    request = pack("!H", len(query)) + query
+    peer = start()
+    guest.send(wire(24, data=request[:1]))
+    assert guest.recv(2048) == wire(16, 0, 1, reply=True, window=16383)
+    now = 7537
+    tick(now)
+    assert guest.recv(2048) == wire(20, 0, 1, reply=True)
+    closed(peer)
+
+    maximum = pack("!H", 16382)
+    peer = start()
+    guest.send(wire(24, data=maximum))
+    assert guest.recv(2048) == wire(16, 0, 2, reply=True, window=16382)
+    guest.send(wire(4, 2))
+    closed(peer)
+
+    for bad in (b"\0\0", pack("!H", 16), b"\xff\xff", replace(request, 6, b"\0\2"), request * 2):
+        peer = start()
+        guest.send(wire(24, data=bad))
+        assert guest.recv(2048) == wire(20, 0, len(bad), reply=True)
+        closed(peer)
+
+    answer = pack("!H", len(reply)) + reply
+    for case in ("second", "short", "qr", "count", "id", "question", "length",
+                 "maximum", "excess", "valid"):
+        peer = start()
+        seq = 0
+        for part in (request[:1], request[1:8], request[8:]):
+            assert not select([peer], [], [], 0)[0]
+            guest.send(wire(24, seq, data=part))
+            seq += len(part)
+            drained = range(1, seq + 1) if seq == len(request) else (0,)
+            for n in drained:
+                assert guest.recv(2048) == wire(16, 0, seq, reply=True, window=16384 - seq + n)
+        sent = recv_exact(peer, seq)
+        assert sent[:2] == request[:2] and sent[4:] == request[4:]
+        response = replace(answer, 2, sent[2:4])
+        if case == "maximum":
+            now = 7537.1
+            tick(now)
+            peer.sendall(maximum)
+            assert ctrl.recv(1) == b"P"
+            barrier()
+            guest.send(wire(4, seq))
+            closed(peer)
+            continue
+        if case != "valid":
+            if case == "second":
+                guest.send(wire(24, seq, data=request))
+                seq += len(request)
+            elif case == "short":
+                peer.sendall(pack("!H", len(query) - 1))
+            elif case == "excess":
+                now = 7537.2
+                tick(now)
+                peer.sendall(response + b"x")
+            elif case == "qr":
+                peer.sendall(replace(response, 4, b"\x01"))
+            elif case == "count":
+                peer.sendall(replace(response, 6, pack("!H", 2)))
+            else:
+                pos = {"id": 2, "question": 15, "length": 0}[case]
+                peer.sendall(replace(response, pos, bytes([response[pos] ^ 0x80])))
+            assert guest.recv(2048) == wire(20, 0, seq, reply=True), case
+            closed(peer)
+            continue
+        now = 7537.3
+        tick(now)
+        peer.sendall(response[:1])
+        barrier()
+        peer.sendall(response[1:])
+        ack = 0
+        while ack < len(answer):
+            frame = guest.recv(2048)
+            n = len(frame) - 54
+            assert 0 < n <= 536
+            assert frame == wire(24, ack, seq, reply=True, data=answer[ack:ack + n])
+            ack += n
+            guest.send(wire(16, seq, ack))
+        assert guest.recv(2048) == wire(17, ack, seq, reply=True)
+        guest.send(wire(17, seq, ack + 1))
+        assert guest.recv(2048) == wire(16, ack + 1, seq + 1, reply=True)
+    barrier()
+    assert tick(now) == base
+
+
 def relay(stack, exe, guest, child, ctrl, command, a, b, server, refused):
     for s in guest, ctrl, a, b, server:
         s.settimeout(3)
@@ -985,6 +1226,7 @@ def relay(stack, exe, guest, child, ctrl, command, a, b, server, refused):
         return packet(data, port, GIP, sport, dst, ttl=64, eth=GUEST + ROUTER, ident=0)
 
     try:
+        listener = ("127.0.0.1", unpack("!H", ctrl.recv(2))[0])
         base = tick(0)
         for ip in ("0.0.0.0", "0.1.2.3", "10.0.2.2", "10.255.1.1", "127.0.0.1",
                    "127.255.0.1", "172.16.0.1", "172.31.255.255", "192.168.1.2",
@@ -1094,7 +1336,7 @@ def relay(stack, exe, guest, child, ctrl, command, a, b, server, refused):
         expect(nx)
 
         for advertised, length, truncated in [(0, 513, True), (600, 601, True),
-                                              (4096, 1232, False), (4096, 1400, True)]:
+                                              (4096, 1232, False), (4096, DNS_REPLY_SIZE, True)]:
             opt = pack("!BHHIH", 0, 41, advertised, 0, 0)
             tx, addr = ask(header(additional=1) + question + opt if advertised else query)
             padding = length - len(query) - 12
@@ -1119,12 +1361,17 @@ def relay(stack, exe, guest, child, ctrl, command, a, b, server, refused):
         assert tick(124) == base + 64
         assert outbound(a, b"reuse") == first
         tick(125)
+        guest.send(segment(2, dst=RIP, port=53))
+        assert guest.recv(2048) == segment(20, 0, dst=RIP, port=53, reply=True)
         dns(query)
         expect(failure)
         barrier()
         assert tick(125) == base + 64
         tick(126)
         tcp(stack, guest, server, ctrl, tick, barrier, base + 64)
+        forward(stack, guest, tick, barrier, base, listener)
+        dns_tcp(stack, guest, server, ctrl, tick, barrier, base, query, reply)
+        tick(7538)
         ask(query)  # Stop with a pending request. Helper checks all fds on exit.
         ctrl.send(b"\xff")
         assert proc.wait(timeout=3) == 0
@@ -1137,8 +1384,9 @@ def relay(stack, exe, guest, child, ctrl, command, a, b, server, refused):
 with TemporaryDirectory() as tmp, ExitStack() as stack:
     exe = Path(tmp) / "loop"
     fixture = LOOP.replace("PARTIAL_ACK", ",".join(map(str, segment(16, 0))))
+    fixture = fixture.replace("EXCESS_SIZE", str(2 + DNS_REPLY_SIZE + 1))
     run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-         "-fno-sanitize-recover=all", "-DNAT_TEST", "-Dsend=test_send", "-Drecv=test_recv",
+         "-fno-sanitize-recover=all", "-DNAT_TEST", "-Dbind=test_bind", "-Dsend=test_send", "-Drecv=test_recv",
          "-Dpoll=test_poll", "-Dconnect=test_connect", "-Dclock_gettime=test_clock", "-I", src,
          *(src / name for name in ("frame.c", "dhcp.c", "nat.c", "udp.c", "dns.c", "tcp.c")),
          "-x", "c", "-", "-o", exe], input=fixture.encode(), check=True)
@@ -1152,3 +1400,4 @@ print("gh-nat passed DNS local records, relay, filtering, truncation and expiry"
 print("gh-nat passed TCP handshake, refusal, reset, filtering, expiry and capacity")
 print("gh-nat passed TCP streams, wrap, overlap, ACK bounds, flow control and abort")
 print("gh-nat passed TCP retransmission, persist, FIN, TIME_WAIT and idle expiry")
+print("gh-nat passed loopback forwarding and framed TCP DNS fallback")

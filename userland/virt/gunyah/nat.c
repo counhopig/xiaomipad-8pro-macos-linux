@@ -24,13 +24,24 @@ static void input(int guest, struct mapping *map, struct flow *flows, uint64_t n
         udp_out(map, frame, len, now, guest);
 }
 
-int nat_loop(int guest, int (*stop)(void))
+void nat_close(struct forward *rule)
+{
+    if (rule->fd >= 0) close(rule->fd);
+    rule->fd = -1;
+}
+
+int nat_loop(int guest, int (*stop)(void), struct forward *rule)
 {
     struct mapping map[UDP_SLOTS];
     struct flow *flows = calloc(TCP_SLOTS, sizeof *flows);
-    if (!flows) return -1;
+    if (!flows) {
+        nat_close(rule);
+        return -1;
+    }
     for (int i = 0; i < TCP_SLOTS; i++) flows[i].fd = -1;
-    struct pollfd p[1 + UDP_SLOTS + TCP_SLOTS] = {{.fd = guest, .events = POLLIN}};
+    enum { LISTENER = 1 + UDP_SLOTS + TCP_SLOTS };
+    struct pollfd p[LISTENER + 1] = {{.fd = guest, .events = POLLIN}};
+    p[LISTENER] = (struct pollfd){rule->fd, POLLIN, 0};
     for (int i = 0; i < UDP_SLOTS; i++) map[i].fd = -1;
     int status = -1;
     for (;;) {
@@ -51,7 +62,7 @@ int nat_loop(int guest, int (*stop)(void))
             p[1 + UDP_SLOTS + i] = (struct pollfd){events ? flows[i].fd : -1, events, 0};
             timeout = tcp_timeout(&flows[i], now, timeout);
         }
-        if (poll(p, 1 + UDP_SLOTS + TCP_SLOTS, timeout) < 0) {
+        if (poll(p, LISTENER + 1, timeout) < 0) {
             if (errno == EINTR) continue;
             break;
         }
@@ -74,12 +85,17 @@ int nat_loop(int guest, int (*stop)(void))
         }
         for (int i = 0; i < TCP_SLOTS; i++)
             tcp_event(&flows[i], p[1 + UDP_SLOTS + i].revents, now, guest);
+        if (p[LISTENER].revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+        if (p[LISTENER].revents & POLLIN) tcp_accept(rule, flows, now, guest);
         if (p[0].revents & POLLIN) input(guest, map, flows, now);
     }
     for (int i = 0; i < UDP_SLOTS; i++)
         if (map[i].fd >= 0) close(map[i].fd);
-    for (int i = 0; i < TCP_SLOTS; i++)
+    for (int i = 0; i < TCP_SLOTS; i++) {
         if (flows[i].fd >= 0) close(flows[i].fd);
+        free(flows[i].dns);
+    }
+    nat_close(rule);
     free(flows);
     return status;
 }

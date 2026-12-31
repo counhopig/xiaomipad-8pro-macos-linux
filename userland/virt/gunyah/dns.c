@@ -10,14 +10,14 @@
 #include <string.h>
 #include <unistd.h>
 
-static int resolver(void)
+struct sockaddr_in dns_resolver(void)
 {
 #ifdef NAT_TEST
     extern struct sockaddr_in test_resolver(void);
     struct sockaddr_in peer = test_resolver();
 #else
     struct __res_state state = {0};
-    if (res_ninit(&state)) return -1;
+    if (res_ninit(&state)) return (struct sockaddr_in){0};
     struct sockaddr_in peer = {0};
 #ifdef __APPLE__
     union res_sockaddr_union servers[MAXNS];
@@ -37,7 +37,7 @@ static int resolver(void)
     res_nclose(&state);
 #endif
 #endif
-    return peer.sin_port && peer.sin_addr.s_addr ? udp_connect(peer) : -1;
+    return peer;
 }
 
 static unsigned word(const uint8_t *p)
@@ -73,9 +73,8 @@ static void answer(struct mapping *m, int guest, unsigned flags, int address)
     udp_reply(m, guest, buf, m->end + 16 * address);
 }
 
-void dns_out(struct mapping *slots, int guest, uint8_t *key, size_t n, uint64_t now)
+void dns_question(struct mapping *req, const uint8_t *q, size_t n)
 {
-    uint8_t *q = key + 12; // Destination IP followed by UDP header
     if (n < 17 || (q[2] & 0xf8) || word(q + 4) != 1 || word(q + 6) || word(q + 8))
         return;
     size_t pos = 12;
@@ -84,7 +83,7 @@ void dns_out(struct mapping *slots, int guest, uint8_t *key, size_t n, uint64_t 
         pos += 1 + q[pos];
     }
     size_t end = pos + 5;
-    if (end > n || end > sizeof slots->query || word(q + end - 2) != 1) return;
+    if (end > n || end > sizeof req->query || word(q + end - 2) != 1) return;
     unsigned limit = 512;
     if (word(q + 10)) {
         // Only one EDNS0 OPT record, with a root owner and bounded RDATA.
@@ -95,16 +94,28 @@ void dns_out(struct mapping *slots, int guest, uint8_t *key, size_t n, uint64_t 
         if (size > limit) limit = size > 1232 ? 1232 : size;
     } else if (end != n) return;
 
-    struct mapping req = {.end = end, .limit = limit, .last = now};
+    req->end = end;
+    req->limit = limit;
+    memcpy(req->query, q, end);
+}
+
+void dns_out(struct mapping *slots, int guest, uint8_t *key, size_t n, uint64_t now)
+{
+    uint8_t *q = key + 12; // Destination IP followed by UDP header
+    struct mapping req = {.last = now};
+    dns_question(&req, q, n);
+    size_t end = req.end;
+    if (!end) return;
     memcpy(req.tuple, key, 8);
-    memcpy(req.query, q, end);
     if (gateway(q + 12, end - 16)) {
         answer(&req, guest, 0, word(q + end - 4) == 1);
         return;
     }
     for (int i = 0; i < UDP_SLOTS - UDP_PEERS; i++) {
         if (slots[i].fd >= 0) continue;
-        req.fd = resolver();
+        struct sockaddr_in peer = dns_resolver();
+        if (!peer.sin_port || !peer.sin_addr.s_addr) break;
+        req.fd = udp_connect(peer);
         if (req.fd < 0) break;
         arc4random_buf(&req.id, sizeof req.id);
         memcpy(q, &req.id, 2);
