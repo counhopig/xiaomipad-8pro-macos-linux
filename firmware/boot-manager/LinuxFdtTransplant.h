@@ -149,6 +149,196 @@ static inline int lfdt_copy_bootargs(const void *abl, void *linux_fdt)
     return dst < 0 ? dst : lfdt_setprop(linux_fdt, dst, key, args, size);
 }
 
+#ifdef MDE_CPU_AARCH64
+typedef UINT64 lfdt_u64;
+typedef EFI_MEMORY_DESCRIPTOR lfdt_desc;
+#else
+typedef uint64_t lfdt_u64;
+typedef struct {
+    lfdt_u32 Type, pad;
+    lfdt_u64 PhysicalStart, VirtualStart, NumberOfPages, Attribute;
+} lfdt_desc;
+#endif
+
+struct lfdt_span { lfdt_u64 start, end; };
+
+static inline int lfdt_initrd(const void *abl, struct lfdt_span *out)
+{
+    lfdt_i32 node = -1, off, width = 0, n;
+    lfdt_u64 addr[2] = {0, 0};
+    unsigned seen = 0;
+    if (!abl || lfdt_check_header(abl)) return 0;
+    for (off = lfdt_first_subnode(abl, 0); off >= 0; off = lfdt_next_subnode(abl, off)) {
+        const char *name = lfdt_get_name(abl, off, &n);
+        if (!name || n <= 0) return 0;
+        if (!lfdt_node_matches(name, "chosen")) continue;
+        if (node >= 0 || !lfdt_streq(name, "chosen")) return 0;
+        node = off;
+    }
+    if (off != -1 || node < 0) return 0;
+    for (off = lfdt_first_prop_off(abl, node); off >= 0; off = lfdt_next_prop_off(abl, off)) {
+        const struct lfdt_prop *p = lfdt_get_prop_by_off(abl, off, &n);
+        if (!p || n < 0) return 0;
+        const char *name = lfdt_get_string(abl, (lfdt_i32)lfdt_32_to_cpu(p->nameoff));
+        if (!name) return 0;
+        unsigned i = lfdt_streq(name, "linux,initrd-end");
+        if (!i && !lfdt_streq(name, "linux,initrd-start")) continue;
+        if ((seen & (1u << i)) || (n != 4 && n != 8) || (width && width != n)) return 0;
+        seen |= 1u << i;
+        width = n;
+        for (int j = 0; j < n; ++j) addr[i] = (addr[i] << 8) | (unsigned char)p->data[j];
+    }
+    if (off != -1 || seen != 3) return 0;
+    *out = (struct lfdt_span){addr[0], addr[1]};
+    return 1;
+}
+
+static inline int lfdt_initrd_safe(struct lfdt_span ram, lfdt_u64 load, lfdt_u64 top,
+                                   lfdt_u64 image_size, struct lfdt_span fdt)
+{
+    return !(ram.start & 4095) && ram.start < ram.end && ram.end - ram.start >= 21 &&
+           load <= ram.start && ram.end <= top && image_size && image_size <= ram.start - load &&
+           fdt.start < fdt.end && (ram.end <= fdt.start || ram.start >= fdt.end);
+}
+
+/* UEFI GetMemoryMap: require unique coverage in physical order, allowing
+ * only reserved or boot services data with WB and no RP or runtime flag. */
+static inline int lfdt_mapped(struct lfdt_span ram, const void *map, lfdt_u64 bytes, lfdt_u64 stride)
+{
+    if (!map || ram.start >= ram.end || stride < sizeof(lfdt_desc) || bytes % stride) return 0;
+    lfdt_u64 next = ram.start;
+    for (const unsigned char *p = map; bytes; bytes -= stride, p += stride) {
+        lfdt_desc d;
+        for (unsigned i = 0; i < sizeof(d); ++i) ((unsigned char *)&d)[i] = p[i];
+        lfdt_u64 base = d.PhysicalStart;
+        if ((base & 4095) || !d.NumberOfPages || d.NumberOfPages > (~base >> 12)) return 0;
+        lfdt_u64 end = base + (d.NumberOfPages << 12);
+        if (end <= ram.start || base >= ram.end) continue;
+        if ((next == ram.start ? base > next : base != next) || (d.Type != 0 && d.Type != 4) ||
+            (d.VirtualStart && d.VirtualStart != base) || !(d.Attribute & 8) ||
+            (d.Attribute & (0x2000ULL | (1ULL << 63)))) return 0;
+        next = end;
+    }
+    return next >= ram.end;
+}
+
+#define LFDT_SERIAL "androidboot.serialno"
+#define LFDT_SPACE(c) ((c) == ' ' || (c) == '\t')
+
+static inline int lfdt_prefix(const char *p, unsigned n, const char *key)
+{
+    for (unsigned i = 0; key[i]; ++i) if (i >= n || p[i] != key[i]) return 0;
+    return 1;
+}
+
+/* Input is the validated, NUL-inclusive private property from lfdt_copy_bootargs. */
+static inline int lfdt_needs_serial(const char *args, unsigned size)
+{
+    int flag = 0;
+    if (!args || size < 2 || size > LFDT_ABL_ARGS_MAX || args[size - 1]) return 0;
+    for (unsigned i = 0; i < size - 1;) {
+        while (i < size - 1 && LFDT_SPACE(args[i])) ++i;
+        unsigned start = i;
+        while (i < size - 1 && !LFDT_SPACE(args[i])) {
+            if (args[i] < '!' || args[i] > '~') return 0;
+            ++i;
+        }
+        if (lfdt_prefix(args + start, i - start, LFDT_SERIAL "=")) return 0;
+        if (i - start == sizeof("bootconfig") - 1 && lfdt_prefix(args + start, i - start, "bootconfig")) flag = 1;
+    }
+    return flag;
+}
+
+static inline int lfdt_word(char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '-';
+}
+
+/* Return a slice only after every record has passed the flat grammar. */
+static inline unsigned lfdt_serial(const char *p, unsigned n, const char **value)
+{
+    const char *end = p + n, *found = NULL;
+    unsigned size = 0;
+    while (p < end) {
+        const char *e = p;
+        while (e < end && *e != '\n') {
+            if (*e == '\r' && e + 1 < end && e[1] == '\n') break;
+            if (*e != '\t' && (*e < ' ' || *e > '~' || *e == '\\')) return 0;
+            ++e;
+        }
+        const char *next = e == end ? e : e + (*e == '\r' ? 2 : 1);
+        while (p < e && LFDT_SPACE(*p)) ++p;
+        if (p == e || *p == '#') { p = next; continue; }
+        const char *key = p;
+        while (p < e && (lfdt_word(*p) || *p == '.')) {
+            if (*p == '.' && (p == key || p[-1] == '.')) return 0;
+            ++p;
+        }
+        if (p == key || p[-1] == '.') return 0;
+        int target = p - key == sizeof(LFDT_SERIAL) - 1 && lfdt_prefix(key, p - key, LFDT_SERIAL);
+        while (p < e && LFDT_SPACE(*p)) ++p;
+        if (p == e || *p++ != '=') return 0;
+        while (p < e && LFDT_SPACE(*p)) ++p;
+        int quoted = p < e && *p == '"';
+        if (quoted) ++p;
+        const char *v = p;
+        while (p < e && *p != '"' && (quoted || (!LFDT_SPACE(*p) && *p != '#'))) {
+            if (!quoted && (*p == '{' || *p == '}' || *p == ',' || *p == ';' || *p == '=' || *p == '\'')) return 0;
+            if (target && !lfdt_word(*p)) return 0;
+            ++p;
+        }
+        if (target && (found || p - v < 4 || p - v > 64)) return 0;
+        if (target) { found = v; size = p - v; }
+        if (!quoted && p == v) return 0;
+        if (quoted && (p == e || *p++ != '"')) return 0;
+        while (p < e && LFDT_SPACE(*p)) ++p;
+        if (p < e && *p != '#') return 0;
+        p = next;
+    }
+    if (found) *value = found;
+    return size;
+}
+
+static inline lfdt_u32 lfdt_le32(const unsigned char *p)
+{
+    return p[0] | (p[1] << 8) | (p[2] << 16) | ((lfdt_u32)p[3] << 24);
+}
+
+/* Linux v6.6 init/main.c and include/linux/bootconfig.h. Snapshot ends
+ * exactly at initrd-end. Never search earlier bytes for another footer. */
+static inline unsigned lfdt_bootconfig(const unsigned char *buf, unsigned len,
+                                       struct lfdt_span ram, const char **value)
+{
+    if (!buf || len < 20 || ram.start >= ram.end || len > ram.end - ram.start ||
+        !lfdt_prefix((const char *)buf + len - 12, 12, "#BOOTCONFIG\n")) return 0;
+    const unsigned char *footer = buf + len - 20;
+    lfdt_u32 n = lfdt_le32(footer), sum = 0;
+    if (!n || n >= 32767 || n > len - 20) return 0;
+    const unsigned char *text = footer - n;
+    for (unsigned i = 0; i < n; ++i) sum += text[i];
+    if (sum != lfdt_le32(footer + 4)) return 0;
+    for (unsigned i = 0; i < 4 && n && !text[n - 1]; ++i) --n;
+    return lfdt_serial((const char *)text, n, value);
+}
+
+static inline int lfdt_append_serial(void *dst, lfdt_i32 chosen, const char *args, unsigned size,
+                                     const unsigned char *buf, unsigned len, struct lfdt_span ram)
+{
+    static const char prefix[] = " " LFDT_SERIAL "=";
+    char line[LFDT_ABL_ARGS_MAX];
+    const char *value = NULL;
+    if (!lfdt_needs_serial(args, size)) return 0;
+    unsigned n = lfdt_bootconfig(buf, len, ram, &value);
+    if (!n || sizeof(prefix) - 1 + n > sizeof(line) - size) return 0;
+    unsigned pos = 0;
+    for (; pos < size - 1; ++pos) line[pos] = args[pos];
+    for (unsigned i = 0; prefix[i]; ++i) line[pos++] = prefix[i];
+    for (unsigned i = 0; i < n; ++i) line[pos++] = value[i];
+    line[pos++] = 0;
+    return lfdt_setprop(dst, chosen, "piano,abl-bootargs", line, pos);
+}
+
 static inline int linux_fdt_transplant(const void *abl_fdt, void *linux_fdt)
 {
     static const char *const root_nodes[] = { "hypervisor", "ddr-regions", "memory" };
