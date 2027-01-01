@@ -63,6 +63,7 @@ public:
     /* Only a recovery helps: a register did not take a write, or the CP does not finish a switch. */
     bool failed() const {return __atomic_load_n(&failed_,__ATOMIC_ACQUIRE);}
     bool overdue(uint64_t now,A830WatchdogSample *sample=nullptr);
+    Diagnostics diagnostics() override;
     GpuTimes &switches() override {return times_;}
 
 private:
@@ -76,7 +77,7 @@ private:
     Record *record_[Count]={};
     uint64_t record_iova_[Count]={},smmu_iova_=0;
     using Pass=NativeAdrenoRing::Pass;
-    IOReturn desktopSubmit(size_t words,uint32_t *seq);
+    IOReturn desktopSubmit(size_t words,uint32_t *seq,NativeAdrenoRing::Frame frame);
     void lookLocked(Pass pass,const void *token=nullptr);
     GpuSpin lock_;
     const void *pending_=nullptr; // identity of the sleeping submission, under lock_
@@ -86,6 +87,7 @@ private:
     uint32_t turn_=0;
     uint64_t firstJob(unsigned on) const;
     uint64_t pendingJob() const;
+    Diagnostics stats_{};
     uint64_t asked_=0;                                 /* when the switch began */
     uint64_t waiting_=0,until_=0;                      /* since when the others have waited for the desktop; the end of their turn */
     uint64_t used_[Count]={};                          /* the GPU time of the program each ring has */
@@ -99,7 +101,7 @@ private:
     bool busy(unsigned ring) const {return int32_t(ring_[ring].lastSubmitted()-ring_[ring].completed())>0;}
     void charge(uint64_t now);
     unsigned turn(uint64_t *again);
-    IOReturn leave(unsigned to);
+    IOReturn leave(unsigned to,uint64_t waitedSince);
     bool arrived();
 };
 #endif

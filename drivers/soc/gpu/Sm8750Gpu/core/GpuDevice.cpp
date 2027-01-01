@@ -683,6 +683,17 @@ size_t GpuDevice::describe(char *out,size_t size)
         static_cast<unsigned long long>(GpuAbsToNs(clock_span_)/1000000));
     times("surfaces' pages",arrivals_);
     times("ring switches",config_.rings->switches());
+    const auto stats=config_.rings->diagnostics();
+    const auto number=[](uint64_t n) {return static_cast<unsigned long long>(n);};
+    for(unsigned r=0;r<GpuRings::Count;++r) {
+        const auto &f=stats.frames[r];
+        line("ring %u: framed %llu resets %llu IBs %llu separators %llu NOPs %llu same-context outstanding at enqueue %llu\n",
+            r,number(f.published),number(f.resets),number(f.ibs),number(f.separators),number(f.nops),number(f.sameContextOutstandingAtEnqueue));
+    }
+    line("contentions %llu requests desktop->app %llu app->desktop %llu departures busy %llu idle %llu protected turns %llu "
+        "max contention->request %llu ns request->arrival %llu ns\n",number(stats.contentions),number(stats.desktopToApp),
+        number(stats.appToDesktop),number(stats.busyDepartures),number(stats.idleDepartures),number(stats.protectedTurns),
+        number(stats.maxWaitNs),number(stats.maxSwitchNs));
     times("submissions",submits_);
     line("  of that %u for its place in the line, %u for the surfaces' marks, %u for the ring\n",longest_[0],longest_[1],longest_[2]);
     longest_[0]=longest_[1]=longest_[2]=0;

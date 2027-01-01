@@ -84,15 +84,20 @@ IOReturn A830Rings::submit(unsigned on,uint32_t context,const GpuIb *ibs,unsigne
 {
     NativeAdrenoRing &ring=ring_[on];
     size_t words=0;
+    NativeAdrenoRing::Frame frame{count,0};
     const auto packet=[&](unsigned opcode,unsigned payload) {AdrenoPM4Type7(opcode,payload,&words_[words++]);};
     for(unsigned i=0;i<count;++i) {
-        if(i && ibs[i].flags&GpuIbBegins)words+=ring.between(words_+words);
+        if(i && ibs[i].flags&GpuIbBegins) {
+            const size_t n=ring.between(words_+words);
+            frame.separators+=n!=0;
+            words+=n;
+        }
         packet(A8XX_PM4_CP_INDIRECT_BUFFER,3);
         words_[words++]=uint32_t(ibs[i].iova);words_[words++]=uint32_t(ibs[i].iova>>32);words_[words++]=ibs[i].dwords;
     }
     if(count)ring.useContext(context);
     else {packet(A8XX_PM4_CP_NOP,1);words_[words++]=0;}
-    const IOReturn status=on==Desktop?desktopSubmit(words,seq):ring.submitFramed(words_,words,seq);
+    const IOReturn status=on==Desktop?desktopSubmit(words,seq,frame):ring.submitFramed(words_,words,seq,frame);
     if(!status)RING_TRACE(kPianoTraceGpuSubmit,*seq,context,on);
     return status;
 }
@@ -108,7 +113,7 @@ void A830Rings::enter(unsigned ring,uint64_t used)
 /* GpuDevice::drive pins power and serializes placement with its sleepable device mutex.
  * Publish and try WPTR together so an interrupt cannot take the first retry. Neither the
  * completion lock nor the ring spinlock is held while sleeping. */
-IOReturn A830Rings::desktopSubmit(size_t words,uint32_t *seq)
+IOReturn A830Rings::desktopSubmit(size_t words,uint32_t *seq,NativeAdrenoRing::Frame frame)
 {
     int token=0;
     {
@@ -117,7 +122,7 @@ IOReturn A830Rings::desktopSubmit(size_t words,uint32_t *seq)
         auto &ring=ring_[Desktop];
         // Fence zero is reserved, so the predecessor of 1 can be UINT32_MAX or zero.
         const bool idle=!switching_ && current_==Desktop && ring.lastSubmitted()==ring.completed();
-        if(const IOReturn status=ring.submitFramed(words_,words,seq,false))return status;
+        if(const IOReturn status=ring.submitFramed(words_,words,seq,frame,false))return status;
         lookLocked(idle?Pass::First:Pass::Normal,&token);
         if(!pending_)return failed()?kIOReturnTimeout:kIOReturnSuccess;
     }
@@ -151,7 +156,8 @@ void A830Rings::lookLocked(Pass pass,const void *token)
     uint64_t again=0;
     IOReturn status=ring_[current_].catchUp(pass);
     if(status==kIOReturnNotReady && pass==Pass::First) {pending_=token;return;}
-    if(!status)if(const unsigned to=turn(&again);to!=current_)status=leave(to);
+    const uint64_t waitedSince=waiting_; // turn clears it if Desktop just drained.
+    if(!status)if(const unsigned to=turn(&again);to!=current_)status=leave(to,waitedSince);
     if(status) {
         stopped_=true;
         __atomic_store_n(&failed_,true,__ATOMIC_RELEASE);
@@ -182,7 +188,7 @@ unsigned A830Rings::turn(uint64_t *again)
     }
     if(current_==Desktop) {
         if(!here || other==current_) {waiting_=0;return other;}
-        if(!waiting_)waiting_=now;
+        if(!waiting_) {waiting_=now;++stats_.contentions;}
         *again=waiting_+GpuNsToAbs(PatienceNs);
         return now>=*again?other:current_;
     }
@@ -247,7 +253,7 @@ bool A830Rings::faultedJob(unsigned ring,uint32_t seq) const
 }
 
 /* a8xx_preempt_trigger(). The GMU must not take the power between these writes. */
-IOReturn A830Rings::leave(unsigned to)
+IOReturn A830Rings::leave(unsigned to,uint64_t waitedSince)
 {
     NativeAdrenoRing &ring=ring_[current_];
     __atomic_store_n(&leaving_,pendingJob(),__ATOMIC_RELEASE);
@@ -262,6 +268,16 @@ IOReturn A830Rings::leave(unsigned to)
     __atomic_store_n(&switching_,1u,__ATOMIC_RELEASE);
     if(!status)status=ring.writeFenced(A8XX_CP_CONTEXT_SWITCH_CNTL,A830_CP_CONTEXT_SWITCH_CNTL_VALUE,1,
         A830_AHB_FENCE_STATUS_WRITEDROPPED1);
+    // Count accepted requests. leaving_ is the outstanding job sampled before the switch writes.
+    if(!status) {
+        if(current_==Desktop)++stats_.desktopToApp;
+        if(to==Desktop)++stats_.appToDesktop;
+        if(leaving_)++stats_.busyDepartures;else ++stats_.idleDepartures;
+        if(waitedSince) {
+            const uint64_t ns=GpuAbsToNs(asked_-waitedSince);
+            if(ns>stats_.maxWaitNs)stats_.maxWaitNs=ns;
+        }
+    }
     return status;
 }
 
@@ -280,8 +296,21 @@ bool A830Rings::arrived()
     __atomic_store_n(&current_,next_,__ATOMIC_RELEASE);
     __atomic_store_n(&switching_,0u,__ATOMIC_RELEASE);
     until_=waiting_?now+GpuNsToAbs(TurnNs):0;
+    if(waiting_)++stats_.protectedTurns;
     waiting_=0;
-    const uint32_t us=uint32_t(GpuAbsToNs(now-asked_)/1000);
+    const uint64_t ns=GpuAbsToNs(now-asked_);
+    if(ns>stats_.maxSwitchNs)stats_.maxSwitchNs=ns;
+    const uint32_t us=uint32_t(ns/1000);
     if(times_.add(us))times_.longest=us;
     return true;
+}
+
+GpuRings::Diagnostics A830Rings::diagnostics()
+{
+    GpuHeld held(lock_);
+    for(unsigned r=0;r<Count;++r) {
+        const auto &c=ring_[r].counts();
+        stats_.frames[r]={c.published,c.resets,c.ibs,c.separators,c.nops,c.sameContextOutstandingAtEnqueue};
+    }
+    return stats_;
 }
