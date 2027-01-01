@@ -579,6 +579,54 @@ static void desktop()
     for(uint32_t i=0;i<4;++i)CHECK(std::count(rig.ran.begin(),rig.ran.end(),100+i)==1);
 }
 
+/* Keep three owners runnable while the compositor publishes a job every 120 Hz frame. */
+static void desktopBacklog()
+{
+    GpuTime clock;
+    Rig rig;
+    Client server(rig,"WindowServer",true);
+    const auto queue=server.queue();
+    constexpr uint64_t period=1000000000/120;
+    const auto frame=[&] {server.submit(queue.handle,{{server.ib(1)}});};
+    frame();
+    frame();
+    uint64_t refill=now()+period;
+    HostAdvance(7000000); // Contention begins late in the first frame.
+    std::list<Client> apps;
+    for(unsigned tag=10;tag<13;++tag) {
+        Client &app=apps.emplace_back(rig);
+        rig.lasts[tag]=30000000;
+        app.submit(app.queue().handle,{{app.ib(tag)}});
+    }
+    unsigned turns[A830Rings::Count]={};
+    for(unsigned n=0;n<6;++n) {
+        const uint64_t due=now()+6000000;
+        CHECK(now()<refill && refill<due);
+        HostAdvance(refill-now());
+        frame();
+        refill+=period;
+        HostAdvance(due-now()-1);
+        rig.rings.look();
+        CHECK(rig.rings.diagnostics().desktopToApp==n);
+        HostAdvance(1);
+        rig.settle();
+        CHECK(rig.rings.diagnostics().desktopToApp==n+1);
+        if(!n)CHECK(rig.step()); // Subsequent desktop turns already stopped at a fence.
+        CHECK(!rig.step());
+        rig.interrupt();
+        const unsigned on=rig.rings.current();
+        CHECK(on!=A830Rings::Desktop && ++turns[on]==n/3+1);
+        HostAdvance(2000000);
+        rig.settle();
+        CHECK(rig.rings.diagnostics().appToDesktop==n+1 && rig.step());
+        rig.interrupt();
+        CHECK(rig.rings.current()==A830Rings::Desktop);
+    }
+    const auto stats=rig.rings.diagnostics();
+    CHECK(stats.maxWaitNs==6000000 && stats.protectedTurns==6 && stats.contentions==7);
+    rig.work();
+}
+
 /* What the desktop waits for stays where it can be interrupted, and has the GPU before work that has had more of it. */
 static void awaited()
 {
@@ -1182,7 +1230,8 @@ static void abandonedUnderDesktop(BlockedBy why,Waiter who=Waiter::Gpu)
     uint64_t tick=begin+1000000000;
     if(who==Waiter::Cursor)tick+=7700000;  // the probe lands in the final millisecond of a 120 Hz frame
     const bool control=who==Waiter::TimedOut || who==Waiter::WaitAny;
-    const uint64_t limit=control?3000000000ull:7000000000ull;
+    // Allow 300 desktop jobs of up to 8.4 ms plus a 2 ms application turn and CP steps per job.
+    const uint64_t limit=control?3500000000ull:7000000000ull;
     const auto step=[&] {
         if(rig.step())rig.interrupt();else rig.settle();
         /* With no more submissions the last desktop interrupt alone must finish the drain. */
@@ -1655,12 +1704,18 @@ static void switching()
     CHECK(done({8,9}));
 
     /* High's jobs are never left in the middle, nor for Low before it has waited long enough. Its turn ends by itself, in the middle, too. */
+    rig.lasts[10]=9000000; // A desktop job can outlast the wait.
     rig.pause_at=10;
     CHECK(!put(High,10));
     rig.run();
     CHECK(!put(Low,20) && !put(Low,21));
     const unsigned changes=rig.changes;
     const uint64_t began=now(),end=began+UINT64_C(10000000000);
+    while(now()-began<8000000) {
+        CHECK(!rig.step());
+        rig.settle();
+    }
+    CHECK(rings.overdue(now()+A830Rings::SwitchNs) && rig.changes==changes && rig.ran.empty());
     while(rig.onRing(Low) && now()<end) {
         if(rig.onRing(High)<2)CHECK(!put(High,11));
         if(rig.changes<changes+2)rig.pause_at=20;     /* it takes longer than its turn */
@@ -1750,7 +1805,7 @@ int main()
 {
     std::setvbuf(stdout,nullptr,_IONBF,0);
     memory();closing();imports();budget();smallBudgets();purgeable();purgeRace();surfaces();surfacePages();
-    order();surfaceOrder();promises();governor();limits();fairness();shares();desktop();awaited();across();zeros();cpuLocks();surfacePurge();waiting();sharedEvents();dying();
+    order();surfaceOrder();promises();governor();limits();fairness();shares();desktop();desktopBacklog();awaited();across();zeros();cpuLocks();surfacePurge();waiting();sharedEvents();dying();
     recoveryOfQueues();skippedWriter();recoveryLimits();recovery();recoveryOfBoth();endless();lostWriters();asleep();recovering();refusals();clocks();ringPublication();switching();
     abandonedRings();lateFence();
     for(auto when:{Handoff::BeforeTimeout,Handoff::AtReport,Handoff::AfterReport,Handoff::Stuck,Handoff::Overdue})suspendHandoff(when);
