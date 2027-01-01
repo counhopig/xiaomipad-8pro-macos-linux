@@ -7,8 +7,8 @@ Shared platform stand-in services linked into the `piano` kernel collection (`bo
 
 - `KeyStoreStandIn.cpp` — software-only `AppleKeyStore` stand-in (no Secure Enclave) serving:
   - System keybag (`bluetoothd`) and per-UID user keybags (`secd`, `applekeystored`).
-  - Software SecureToken verifier/access-token ops (`aks_fv_*`).
-  - Selector 23 needs state or UUID capability plus bag resolution. Selector 142 needs info and 150 acknowledges without output. Selector 43 software keys require access-keychain-keys or sik.access. Device handle −6 specifically requires `com.apple.keystore.access-keychain-keys`. Handles 0 and −3 select the caller’s bag for UID ≥500. No hardware attestation.
+  - Software SecureToken verifier/access-token ops (`aks_fv_*`, gated on `com.apple.keystore.filevault`, reporting volume-owner flag `1 << 12` for verifiers in selector 85, and recording type-1/type-10 credentials via `performCommandV3` in software `AppleCredentialManager` after verified `aks_fv_verify_user_opts` calls carrying a 16-byte ACM handle).
+  - Selector 23 needs state or UUID capability plus bag resolution. Selector 142 needs info and 150 acknowledges without output. Selector 43 software keys require access-keychain-keys or sik.access. Device handle −6 specifically requires `com.apple.keystore.access-keychain-keys` (including wrap/unwrap selectors 10/11). Handles 0 and −3 select the caller’s bag for UID ≥500. No hardware attestation.
   - See [SECURITY.en.md](../../../SECURITY.en.md) for the exact threat model and entitlement rules.
   - Apple Account sign-in works. Find My Mac, FileVault and iCloud Advanced Data Protection remain unsupported. Software keybags and SecureToken cannot supply SEP-backed LocalPolicy or Device Owner Credentials. There is no persistent hardware NVRAM controller. The reserved `macos_nvram` partition provides none, and `piano-persist.sh` replays only selected variables from Data. App Store downloads and iCloud sync remain unverified.
 - `UsbSpiMux.cpp` shares SPI 133 between gadget and host. The mux itself does not poll. Individual drivers have polling fallbacks.

@@ -89,7 +89,7 @@ Agents and reviewers must use isolated keyless inputs. Private owner builds may 
 ### Known Boundaries
 
 - **[Goodix fingerprint](docs/FAQ.en.md)** results lack proof of origin. Native Touch ID (Route C) is disabled. Route B defaults off and covers only `sudo` in the owner’s local GUI session with password fallback. It provides neither screen unlock nor SEP protection. **Never upload private files or raw diagnostics.**
-- **Apple Account** sign-in works. App Store downloads and iCloud sync remain unverified. Without an Apple hardware SEP, Find My Mac, Activation Lock, FileVault and iCloud Advanced Data Protection (ADP) are unsupported. The project neither reverse-engineers private ACM kernel credential interfaces nor injects credential contexts.
+- **Apple Account** sign-in works. App Store downloads and iCloud sync remain unverified. Without an Apple hardware SEP, Find My Mac, Activation Lock, FileVault and iCloud Advanced Data Protection (ADP) are unsupported. Software `acm_fastsim` credential contexts are recorded via `performCommandV3` only after software SecureToken PBKDF2 verification succeeds, without SEP hardware isolation.
 - **NVRAM** has no persistent hardware controller. The reserved `macos_nvram` partition provides none. `piano-persist.sh` replays only selected variables from Data.
 - **Wireless** · AirDrop transfers in 0.11.0 were upstream results. AWDL, Wi-Fi association and Bluetooth H4 registration do not establish transfers, pairing or audio on this tablet.
 
@@ -118,7 +118,7 @@ Change the default password immediately and disable automatic login separately. 
 - Iris VPU 3.5 enables VideoToolbox by default. The 8-bit encode path supports 8K-class geometry and client-controlled low-latency rate control. Up to 16 sessions share block and throughput budgets. All kexts including platform and camera use `-Werror -Wframe-larger-than=2048` to limit individual frames. Total stack safety still needs review.
 - **Scheduling** · XNU uses the 6+2 Oryon topology and defaults background work to the six-core cluster. Turbo is limited on the first sample at or above 94°C. Charging supervision prevents idle sleep.
 - **Authentication** · Private builds with `--fingerprint-helpers` only stage tools. Activation and enrollment are separate. `piano-fp-cli doctor` checks metadata and `validate-assets.pl --report` checks 16 same-device, same-firmware files offline. Neither proves live matching.
-- **Local credentials** · PBKDF2 verifies local passwords and `mobileactivationd` is disabled. SEP-backed `LocalPolicy`, `UIK`/`UCRT` and Device Owner Credentials are unavailable. In `acm_fastsim` mode ACM accepts credential contexts only via the private kernel-only `performCommandV3` interface, which this project leaves unused.
+- **Local credentials** · PBKDF2 verifies local passwords and `mobileactivationd` is disabled. SEP-backed `LocalPolicy`, `UIK`/`UCRT` and Device Owner Credentials are unavailable. In `acm_fastsim` mode, `aks_fv_verify_user_opts` records context credentials via `performCommandV3` only after 100,000-round PBKDF2 and bound-token verification succeed with a valid 16-byte ACM handle.
 
 </details>
 

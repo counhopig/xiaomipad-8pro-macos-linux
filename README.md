@@ -89,7 +89,7 @@
 ### 已知边界
 
 - **[Goodix 指纹](docs/FAQ.md)** 的匹配来源无法认证。原生 Touch ID（Route C）已禁用。Route B 默认关闭，仅支持机主本地图形会话的 `sudo`，保留密码回退，不能解锁屏幕，也没有 SEP 保护。**切勿上传私有文件或原始诊断。**
-- **Apple 账户** 可基础登录，App Store 下载与 iCloud 同步待验。没有 Apple 硬件 SEP，不支持查找我的 Mac、激活锁、FileVault 或 iCloud 高级数据保护（ADP）。项目不逆向 ACM 私有内核凭据接口，也不注入凭据上下文。
+- **Apple 账户** 可基础登录，App Store 下载与 iCloud 同步待验。没有 Apple 硬件 SEP，不支持查找我的 Mac、激活锁、FileVault 或 iCloud 高级数据保护（ADP）。仅在软件 SecureToken 密码校验通过后经 `performCommandV3` 记录软件模式 ACM 凭据上下文，不提供 SEP 硬件隔离。
 - **NVRAM** 没有持久硬件控制器，预留的 `macos_nvram` 也不提供此能力。`piano-persist.sh` 仅从 Data 回放部分变量。
 - **无线互联**　0.11.0 的 AirDrop 记录来自上游。AWDL、Wi-Fi 连接和蓝牙 H4 注册均不能证明本机传输、配对或音频可用。
 
@@ -118,7 +118,7 @@
 - Iris VPU 3.5 默认启用 VideoToolbox。8 位编码支持 8K 级尺寸和客户端低延迟码率控制。最多 16 路共享宏块与吞吐预算。所有 kext（含平台及相机）以 `-Werror -Wframe-larger-than=2048` 限制单帧，不能保证整个调用栈安全。
 - **调度**　XNU 按 6+2 Oryon 拓扑调度，后台任务默认限于六核簇。首次采样达到 94°C 即限制睿频，充电监管期间阻止空闲睡眠。
 - **认证**　个人构建的 `--fingerprint-helpers` 只暂存工具，启用与录入另行操作。`piano-fp-cli doctor` 仅查元数据，`validate-assets.pl --report` 离线检查同机同固件的 16 个文件，均不能证明实时匹配。
-- **本地凭据**　PBKDF2 校验本地密码，`mobileactivationd` 已停用。设备缺少 SEP 支持的 `LocalPolicy`、`UIK`/`UCRT` 和设备所有者凭据。`acm_fastsim` 模式下 ACM 只接受内核私有 `performCommandV3` 接口的凭据上下文，项目不使用此接口。
+- **本地凭据**　PBKDF2 校验本地密码，`mobileactivationd` 已停用。设备缺少 SEP 支持的 `LocalPolicy`、`UIK`/`UCRT` 和设备所有者凭据。`acm_fastsim` 模式下，仅当 `aks_fv_verify_user_opts` 完成 100,000 轮 PBKDF2 密码与绑定令牌校验且携带合法 16 字节 ACM 句柄时，才经 `performCommandV3` 记录上下文凭据。
 
 </details>
 

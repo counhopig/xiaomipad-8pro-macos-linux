@@ -889,6 +889,11 @@ int main()
         IOExternalMethodArguments w{wrapIn, 2, &wrapOut, 1, blob, sizeof(blob), nullptr, 0, plain40, sizeof(plain40)};
         assert(secd->externalMethod(10, &w) == kIOReturnSuccess && w.structureOutputSize == 48 && wrapOut == 7);
         assert(hex(blob, 48) == kExpectedBlob);
+        // securityd_system names the same bag -6.
+        uint64_t anyIn[2] = {static_cast<uint64_t>(int64_t(-6)), wrapIn[1]};
+        uint8_t blobAny[48]{};
+        IOExternalMethodArguments wa{anyIn, 2, &wrapOut, 1, blobAny, sizeof(blobAny), nullptr, 0, plain40, sizeof(plain40)};
+        assert(secd->externalMethod(10, &wa) == kIOReturnSuccess && std::memcmp(blobAny, blob, 48) == 0);
 
         IOExternalMethodArguments u{wrapIn, 2, nullptr, 0, back, sizeof(back), nullptr, 0, blob, 48};
         assert(secd->externalMethod(11, &u) == kIOReturnSuccess && u.structureOutputSize == 40);
@@ -1185,7 +1190,7 @@ int main()
         assert(aksd2->externalMethod(5, &cs) == kAksError);
     }
 
-    // 7. FileVault / SecureToken (selectors 74..78, 84, 85): gated on root + com.apple.keystore.filevault
+    // 7. FileVault / SecureToken (selectors 74..78, 84, 85): gated on com.apple.keystore.filevault
     //    (plus com.apple.keystore.domain.select for selector 75 console-domain verification opts & 2).
     {
         auto fvSeq = [](std::initializer_list<std::vector<uint8_t>> items) {
@@ -1220,10 +1225,9 @@ int main()
         const std::vector<uint8_t> pwB = bytesOf("user-beta-pass");
         const std::vector<uint8_t> pwWrong = bytesOf("wrong-password");
 
-        // Non-root laRemote has com.apple.keystore.filevault without admin privilege -> refused on all 7 selectors.
-        IOUserClient *nonRootFv = openAs(rebooted, laRemote, 501);
+        // Root without com.apple.keystore.filevault is refused on all 7 selectors.
         IOUserClient *noEntFv = openAs(rebooted, loginwindow, 0);
-        for (IOUserClient *denied : {nonRootFv, noEntFv}) {
+        for (IOUserClient *denied : {noEntFv}) {
             uint64_t sIn[4]{}, sOut = 0;
             uint8_t oBuf[256]{};
             for (uint32_t sel : {74u, 75u, 76u, 77u, 78u, 84u, 85u}) {
@@ -1231,7 +1235,6 @@ int main()
                 assert(denied->externalMethod(sel, &a) == kIOReturnNotPermitted);
             }
         }
-        nonRootFv->release();
         noEntFv->release();
 
         IOUserClient *od = openAs(rebooted, opendirectoryd, 0);
@@ -1392,9 +1395,14 @@ int main()
             assert(octs["id"] == wantId && octs["kid"].size() == 16 && octs["sr"].size() == 8);
             assert(std::memcmp(octs["sr"].data(), b.data() + kFvSaltOff, kFvSrBytes) == 0);
         };
-        checkBlobState(od, verifierA, 2, 0, uuidA);
+        static_assert(kFvStateOwner == (1u << 12), "kFvStateOwner must match LACADMUser.isDeviceOwner");
+        checkBlobState(od, verifierA, 2, kFvStateOwner, uuidA);
         checkBlobState(od, boundToken, 1, 0, uuidTok);
         checkBlobState(od, unboundToken, 1, static_cast<int64_t>(kFvFlagUnbound), uuidTok);
+        // coreautha asks as the user before it takes a password; refused, it falls back to PAM and no policy is satisfied.
+        IOUserClient *dialog = openAs(rebooted, laRemote, 501);
+        checkBlobState(dialog, boundToken, 1, 0, uuidTok);
+        dialog->release();
         {
             const std::vector<uint8_t> inDer = fvSeq({zeroParams, verifierA});
             IOMemoryDescriptor inDesc, outDesc;
@@ -1471,9 +1479,117 @@ int main()
         assert(verifyUser(apfsClient, pwA, verifierA, boundToken, 0) == kIOReturnSuccess);
         assert(verifyUser(apfsClient, pwA, verifierA, boundToken, 2) == kIOReturnNotPermitted);
         assert(verifyUser(authdClient, pwA, verifierA, boundToken, 2) == kIOReturnNotPermitted);
-        // Non-empty ACM context is refused even on a blank-password verifier (no SEP to validate ACM).
-        assert(verifyUser(od, pwA, verifierA, boundToken, 2, {1, 2, 3, 4}) == kIOReturnNotPermitted);
-        assert(verifyUser(od, {}, verifierEmpty, emptyBoundToken, 2, {1, 2, 3, 4}) == kIOReturnNotPermitted);
+        // Non-empty ACM handle: reject invalid lengths, never call ACM on wrong password, inject verified
+        // passphrase (type 1, 88 B) and FileVault/SecureToken (type 10, 112 B) credentials into
+        // AppleCredentialManager on success, and propagate ACM errors cleanly.
+        {
+            const std::vector<uint8_t> acmHandle{0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+                                                 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f};
+            const std::vector<uint8_t> zeroUuid(16, 0);
+            gAcmCalls.clear();
+            assert(verifyUser(od, pwA, verifierA, boundToken, 2, {1, 2, 3, 4}) == kIOReturnBadArgument);
+            assert(verifyUser(od, pwA, verifierA, boundToken, 2, std::vector<uint8_t>(17, 0xaa)) == kIOReturnBadArgument);
+            assert(verifyUser(od, pwWrong, verifierA, boundToken, 2, acmHandle) == kIOReturnNotReadable);
+            assert(verifyUser(od, pwA, verifierA, unboundToken, 2, acmHandle) == kIOReturnNotReadable);
+            assert(gAcmCalls.empty());
+
+            // Undersized output buffer must fail before calling ACM (no credential side effect).
+            {
+                const std::vector<uint8_t> inDer = fvSeq({noParams, pwA, verifierA, boundToken, acmHandle});
+                uint64_t sIn[3] = {reinterpret_cast<uintptr_t>(inDer.data()), inDer.size(), 2};
+                uint8_t tiny[1]{};
+                IOExternalMethodArguments a{sIn, 3, nullptr, 0, tiny, sizeof(tiny)};
+                assert(od->externalMethod(75, &a) == kIOReturnNoSpace);
+                assert(gAcmCalls.empty());
+            }
+
+            gAcmReturn = kIOReturnSuccess;
+            gAcmFailOnCall = 0;
+            assert(verifyUser(od, pwA, verifierA, boundToken, 2, acmHandle) == kIOReturnSuccess);
+            assert(gAcmCalls.size() == 2 && gMockAcmService.refs == 1);
+            const MockAcmCall &c = gAcmCalls[0];
+            assert(c.functionName == "performCommandV3" && c.wait && c.outDescNull && c.outLen == 0);
+            assert(c.inDirection == kIODirectionOut && c.inBytes.size() == 88);
+            assert(getLe32(c.inBytes.data()) == 0x53435244u);  // "DRCS"
+            assert(c.inBytes[4] == 5 && c.inBytes[5] == 0 && c.inBytes[6] == 0 && c.inBytes[7] == 2);
+            assert(std::memcmp(c.inBytes.data() + 8, acmHandle.data(), 16) == 0);
+            assert(getLe32(c.inBytes.data() + 24) == 1 && getLe32(c.inBytes.data() + 28) == 1);
+            assert(getLe32(c.inBytes.data() + 32) == 0 && getLe32(c.inBytes.data() + 36) == 0xffffffffu);
+            assert(getLe32(c.inBytes.data() + 52) == 28);
+            assert(getLe32(c.inBytes.data() + 56) == 2);
+            assert(getLe32(c.inBytes.data() + 60) == 0 && getLe32(c.inBytes.data() + 64) == 0);
+            assert(std::memcmp(c.inBytes.data() + 68, uuidA.data(), 16) == 0);
+            assert(getLe32(c.inBytes.data() + 84) == 1);
+            int32_t pid = 0;
+            uint64_t taskPtr = 1;
+            std::memcpy(&pid, c.ctxBytes.data(), 4);
+            std::memcpy(&taskPtr, c.ctxBytes.data() + 4, 8);
+            assert(pid == -2 && taskPtr == 0 && c.ctxBytes[12] == 5);
+
+            // Second call: credType 10 (FileVault/SecureToken, 112 B) for BootPolicy (policy 1014).
+            const MockAcmCall &c10 = gAcmCalls[1];
+            assert(c10.functionName == "performCommandV3" && c10.wait && c10.outDescNull && c10.outLen == 0);
+            assert(c10.inDirection == kIODirectionOut && c10.inBytes.size() == 112);
+            assert(getLe32(c10.inBytes.data()) == 0x53435244u);
+            assert(c10.inBytes[4] == 5 && c10.inBytes[7] == 2);
+            assert(std::memcmp(c10.inBytes.data() + 8, acmHandle.data(), 16) == 0);
+            assert(getLe32(c10.inBytes.data() + 24) == 10 && getLe32(c10.inBytes.data() + 28) == 1);
+            assert(getLe32(c10.inBytes.data() + 32) == 0 && getLe32(c10.inBytes.data() + 36) == 0xffffffffu);
+            assert(getLe32(c10.inBytes.data() + 52) == 52);
+            assert(getLe32(c10.inBytes.data() + 56) == 0x18u);
+            assert(std::memcmp(c10.inBytes.data() + 60, uuidA.data(), 16) == 0);
+            assert(std::memcmp(c10.inBytes.data() + 76, boundToken.data() + 16, 16) == 0);
+            assert(std::memcmp(c10.inBytes.data() + 92, zeroUuid.data(), 16) == 0);
+            assert(getLe32(c10.inBytes.data() + 108) == 1);
+
+            // Non-empty 24-byte aks_fv_param_s volume UUID is serialized into credType 10 bytes [92..107].
+            {
+                gAcmCalls.clear();
+                std::vector<uint8_t> fvParams(24, 0);
+                for (size_t i = 0; i < 16; ++i)
+                    fvParams[i] = static_cast<uint8_t>(0xc0 + i);
+                const std::vector<uint8_t> inDer = fvSeq({fvParams, pwA, verifierA, boundToken, acmHandle});
+                uint64_t sIn[3] = {reinterpret_cast<uintptr_t>(inDer.data()), inDer.size(), 2};
+                uint8_t outSeq[16]{};
+                IOExternalMethodArguments a{sIn, 3, nullptr, 0, outSeq, sizeof(outSeq)};
+                assert(od->externalMethod(75, &a) == kIOReturnSuccess && a.structureOutputSize == 2);
+                assert(gAcmCalls.size() == 2 && gAcmCalls[1].inBytes.size() == 112);
+                assert(std::memcmp(gAcmCalls[1].inBytes.data() + 92, fvParams.data(), 16) == 0);
+            }
+
+            // Root daemon caller (opendirectoryd) has AU_DEFAUDITID (0xffffffff); ACM injection must succeed
+            // while wrong passwords still fail without touching ACM.
+            {
+                gAcmCalls.clear();
+                const uint32_t savedAuid = gSessionUid;
+                gSessionUid = 0xffffffffu;
+                assert(verifyUser(od, pwWrong, verifierA, boundToken, 2, acmHandle) == kIOReturnNotReadable);
+                assert(gAcmCalls.empty());
+                assert(verifyUser(od, pwA, verifierA, boundToken, 2, acmHandle) == kIOReturnSuccess);
+                assert(gAcmCalls.size() == 2 && gAcmCalls[0].inBytes.size() == 88 && gAcmCalls[1].inBytes.size() == 112);
+                assert(std::memcmp(gAcmCalls[0].inBytes.data() + 68, uuidA.data(), 16) == 0);
+                assert(std::memcmp(gAcmCalls[1].inBytes.data() + 60, uuidA.data(), 16) == 0);
+                gSessionUid = savedAuid;
+            }
+
+            // ACM error on call 1, call 2, or missing AppleCredentialManager fails closed without leaking refs.
+            gAcmCalls.clear();
+            gAcmReturn = -6;
+            gAcmFailOnCall = 0;
+            assert(verifyUser(od, pwA, verifierA, boundToken, 2, acmHandle) == kAksError);
+            assert(gAcmCalls.size() == 1 && gMockAcmService.refs == 1);
+            gAcmCalls.clear();
+            gAcmFailOnCall = 2;
+            assert(verifyUser(od, pwA, verifierA, boundToken, 2, acmHandle) == kAksError);
+            assert(gAcmCalls.size() == 2 && gMockAcmService.refs == 1);
+            gAcmFailOnCall = 0;
+            gAcmReturn = kIOReturnSuccess;
+            gAcmPresent = false;
+            assert(verifyUser(od, pwA, verifierA, boundToken, 2, acmHandle) == kAksError);
+            assert(gMockAcmService.refs == 1);
+            gAcmPresent = true;
+            gAcmCalls.clear();
+        }
         assert(verifyUser(od, pwWrong, verifierA, boundToken) == kIOReturnNotReadable);
         assert(verifyUser(od, pwA, verifierA, unboundToken) == kIOReturnNotReadable);
         assert(verifyUser(od, {}, verifierEmpty, boundToken) == kIOReturnNotReadable);  // unrelated KEK
@@ -1513,7 +1629,7 @@ int main()
         assert(verifyUser(od, pwA2, verifierA2, boundToken) == kIOReturnSuccess);
         assert(verifyUser(od, pwB, verifierB, boundToken) == kIOReturnSuccess);
         assert(verifyUser(od, pwWrong, verifierB, boundToken) == kIOReturnNotReadable);
-        checkBlobState(od, verifierB, 2, 0, uuidB);
+        checkBlobState(od, verifierB, 2, kFvStateOwner, uuidB);
 
         // Tampering any byte of verifier or access token is rejected; even if an attacker recomputes the outer
         // device MAC using public unique-chip-id, the Encrypt-then-MAC inner tag still rejects tampered ciphertext.
