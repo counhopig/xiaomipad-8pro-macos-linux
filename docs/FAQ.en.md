@@ -157,6 +157,8 @@ At ≤0 °C or ≥52 °C withdraw in emergency. Above 0 and below 15 °C or at 4
 
 Pack FV = (raw 0x2007 + 3600)/2 mV. Reject above FV +20 mV or at least 4520 mV. At raw ≤4520, exceeding FV −30 mV can trigger thermal bypass. Capability determines 9 V PPS, 12 V fixed PD up to 1.5 A without pump contention, 9 V fixed PD or QC. UI labels cannot prove rail voltage.
 
+After a transient bus fault, the driver first withdraws the charging request. If rollback succeeds, it can try 500 mA once after a 10 s backoff and three fresh stable reviews. Hard or repeated faults require a confirmed disconnect. See `FirstBusFault` for the initial readings.
+
 Sleep handover attempts to confirm bypass before raising ICL. PD allows up to 3 A or a 1500 mA fallback, SDP 500 mA and bypass at most 1500 mA. Keep sticky `mcaHandoverUnconfirmed` logs. HardwareDiag includes `chargePolicy` conditionally and `inhibitedBy` only for named inhibition. Idle `floorSync` checks the 100 mA baseline. `grouped-list` is diagnostic.
 
 ## Why do browser tests report 60 Hz

@@ -157,6 +157,8 @@ PianoStatus 登录时只读。上限为 0（未设）或 55–100%，0 和 100 �
 
 单包 FV = (0x2007 原始值 + 3600)/2 mV。超过 FV +20 mV 或达到 4520 mV 拒绝。原始值 ≤4520 时，超过 FV −30 mV 可触发热旁路。9 V PPS、最高 1.5 A 的 12 V 固定 PD（泵不争用时）、9 V 固定 PD 和 QC 均按能力选择。界面标签不能证明实际电压。
 
+发生瞬时总线故障时，驱动先撤回充电请求。确认回退后，等待 10 秒并取得三次新的稳定读数，才可能以 500 mA 重试一次。严重或重复故障须确认拔线才能解除。首次故障读数见 `FirstBusFault`。
+
 睡眠交接尝试先确认旁路再升 ICL，PD 最高 3 A 或回退 1500 mA，SDP 500 mA，旁路最高 1500 mA。保留 `mcaHandoverUnconfirmed` 记录。HardwareDiag 的 `chargePolicy` 有条件出现，`inhibitedBy` 仅用于具名抑制。空闲 `floorSync` 检查 100 mA 基线，`grouped-list` 仅供诊断。
 
 ## 为什么浏览器测出来只有 60 Hz

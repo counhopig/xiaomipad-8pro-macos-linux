@@ -5,6 +5,18 @@
 
 > `counhopig/xiaomipad-8pro-macos-linux` uses independent versioning starting at **`1.0.0`** for Xiaomi Pad 8 Pro (`piano`); section `0.11.0` and earlier are preserved verbatim from upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro.
 
+## 2.4.8
+
+2027-01-01 · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)
+
+- **Offline ARM64 builds** · The experimental assembler accepts a verified system disk or builds one from seven pinned Apple inputs for a private bundle. Thanks to @RikkaCode for RFC #240 phases 3 and 4. (#279, #285)
+- **USB 3.0 host** · PortSession keeps orientation and VBUS during UCSI refresh. The host resamples GPIO61 for pending orientation changes and aligns the PHY hint with the selected USB 3 + DP lane. Thanks to @SKI-NIGHT. (#282)
+- **Charging** · The driver records the first bus fault and withdraws immediately. An eligible transient fault permits one supervised 500 mA buck retry after rollback. Hard and repeated faults stay latched through sleep and quiesce until confirmed detach. (#286, fixes #284)
+- **Adreno 830** · Added per-ring PM4 framing and contention counters, golden packet tests, surface arrival timings and SMMU TLBI counters. Under desktop contention the driver requests an app turn after 6 ms, down from 100 ms. The protected turn remains 2 ms. (#287, #288, #290)
+- **TurnipMetal** · Synchronous texture transfers check completion before reuse, retain one shared staging buffer up to 4 MiB and quarantine uncertain work after a refused split submission. Metal 4 commits without feedback skip implicit end-WFI timestamp sampling. Classic timestamps and all segment barriers remain intact. (#289, #291)
+
+On `f51fb109` running dev RC1 `da2fe936e375`, a 6 GiB copy reached 52.35 GB/s. Counters from #287 and #290 were visible. The longest delay from contention to switch request was 7.06 ms. All 100 staging transfers matched byte for byte with zero TLB or pin churn. No panics or SMMU faults occurred during these runs. Host tests alone cover the experimental assembler and fault recovery so far. Native ARM64 assembly, a transient fault on a real adapter and interactive 3D game profiling remain unverified.
+
 ## 2.4.7
 
 2027-01-01 · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)

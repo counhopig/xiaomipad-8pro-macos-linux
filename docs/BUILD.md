@@ -194,7 +194,9 @@ Linux 构建主机需要 x86_64 QEMU、可访问的 `/dev/kvm`、busybox-static�
 
 仅在合成镜像测试中，可显式选用 `image/apfs_vm.py` 的 `Arm64Tools`（单盘）或 `Arm64VolumeTools`（多卷，最多三块盘，仅一块可写）运行 QEMU TCG ARM64 Linux 客体。调用方须始终提供可信的只读离线工具包，初始化时按 [ARM64 固定清单](../pins/arm64-apfs.lock.toml) 校验。常规主机构建仍用 x86_64 KVM，平板 Local 与安装器入口不变。
 
-主机组装和扫描使用 x86_64 Linux，见 [Apple Silicon 构建主机](#apple-silicon-构建主机)。平板安装器则在 arm64 RAM 环境用本机 APFS 工具直接组装。1 GiB iSC 容器有 xART、Hardware、iSCPreboot 三个卷和四个槽。`1988ee6a` 固定 `apfsprogs-volume-limit.patch`，使 `apfsck` 接受四槽，同时保留按容量计算的下限与 100 的上限。遇到旧工具报 `bad maximum volume number` 时先按当前锁重建。
+实验性 [ARM64 组装器](../tools/build-support/arm64_bundle.py) 在 `/work/bundle` 生成私有 `android-macos` 包。调用方须隔离进程并提供可信只读输入。`assemble` 使用已校验的系统盘，`assemble_from_apple` 从七项固定的 Apple 成员生成系统盘。两者都需要匹配的发布产物和固件。原生 ARM64 执行仍待验证。
+
+常规主机组装和扫描使用 x86_64 Linux，见 [Apple Silicon 构建主机](#apple-silicon-构建主机)。平板安装器则在 arm64 RAM 环境用本机 APFS 工具直接组装。1 GiB iSC 容器有 xART、Hardware、iSCPreboot 三个卷和四个槽。`1988ee6a` 固定 `apfsprogs-volume-limit.patch`，使 `apfsck` 接受四槽，同时保留按容量计算的下限与 100 的上限。遇到旧工具报 `bad maximum volume number` 时先按当前锁重建。
 
 ```sh
 tools/build volumes --inputs /path/to/inputs --output /path/to/build
