@@ -26,7 +26,9 @@ struct Segment {
 
 class Recording {
 public:
-    explicit Recording(AdrenoDevice *device);
+    enum class Timing { Classic, Deferred };
+    explicit Recording(AdrenoDevice *device, Timing timing = Timing::Classic);
+    void requestFeedback();                            // Metal 4 only, once the commit has a listener
     ~Recording();
 
     VkCommandBuffer commands();                        // to record in, outside any render pass
@@ -69,6 +71,7 @@ private:
     std::vector<std::pair<AdrenoFence *, Units>> _updatedFences;        // and the units that did
     std::vector<AdrenoResidencySet *> _residencySets;
     NSError *_Nullable _failure = nil;
+    const Timing _timing;
     Slice _times = {};                                 // the GPU's, when it starts and when it is done
     os_unfair_lock _lock = OS_UNFAIR_LOCK_INIT;
 };
