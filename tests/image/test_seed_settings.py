@@ -31,6 +31,13 @@ def seeded(originals=None, **settings):
 
 
 class NativeDefaults(unittest.TestCase):
+    def test_seeded_account_allows_software_securetoken(self):
+        for auto_login in (True, False):
+            with self.subTest(auto_login=auto_login):
+                authorities = seeded(auto_login=auto_login)[ACCOUNT][0]['authentication_authority']
+                self.assertIn(';ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>', authorities)
+                self.assertNotIn(';DisabledTags;SecureToken', authorities)
+
     def test_desktop_keeps_default_media_routing(self):
         overrides = plistlib.loads(seed.launchd_overrides(None))
         self.assertNotIn('com.apple.audiomxd', overrides)

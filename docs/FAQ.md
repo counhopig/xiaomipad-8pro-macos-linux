@@ -40,7 +40,19 @@ Goodix 需[机主单独配置](../userland/fingerprint/README.md)代理、私有
 
 ## 能用 App Store 和 iCloud 吗
 
-基础 Apple 账户登录可用（App Store 下载与 iCloud 同步仍待验），但以下依赖 SEP 的功能仍不受支持：**查找我的 Mac 开关**、激活锁（`mobileactivationd` 已停用）、FileVault 和 iCloud 高级数据保护（ADP）。小米平板 8 Pro 上在有效 `EFI/DARWIN/IDENTITY.BIN` 环境下已实测通过基础登录（登录确认本地密码时请勿在系统设置弹窗中途切换窗口，以免嵌套远程视图丢失键盘焦点）。请保留本地备份。本地密码由 `KeyStoreStandIn::fvVerify` 使用真正的 PBKDF2 校验。`piano` 没有 Apple 硬件 SEP，无法提供由 SEP 支持的 `LocalPolicy`、`UIK`/`UCRT` 或设备所有者凭据。macOS 原生 ACM 内核扩展在 `acm_fastsim` 软件模式下仅通过内核私有接口 `performCommandV3` 接受凭据上下文注入。项目明确不逆向 ACM 的私有内核凭据接口，也不注入凭据上下文。没有持久硬件 NVRAM 控制器，预留的 `macos_nvram` 也不提供此能力。`piano-persist.sh` 仅从 Data 回放部分变量。
+基础 Apple 账户登录可用（App Store 下载与 iCloud 同步仍待验），但以下依赖 SEP 的功能仍不受支持：**查找我的 Mac 开关**、激活锁（`mobileactivationd` 已停用）、FileVault 和 iCloud 高级数据保护（ADP）。小米平板 8 Pro 上在有效 `EFI/DARWIN/IDENTITY.BIN` 环境下已实测通过基础登录（登录确认本地密码时请勿在系统设置弹窗中途切换窗口，以免嵌套远程视图丢失键盘焦点）。请保留本地备份。本地密码由 `KeyStoreStandIn::fvVerify` 使用真正的 PBKDF2 校验。`piano` 没有 Apple 硬件 SEP，无法提供由 SEP 支持的 `LocalPolicy`、`UIK`/`UCRT` 或设备所有者凭据。没有持久硬件 NVRAM 控制器，预留的 `macos_nvram` 也不提供此能力。`piano-persist.sh` 仅从 Data 回放部分变量。
+
+## 如何通过 Gatekeeper 的“仍要打开”批准第三方 arm64 应用？
+
+全新安装后，“系统设置 → 隐私与安全性 → 仍要打开”可以验证初始管理员的密码。macOS 可在身份验证时为该账户授予软件 SecureToken。`KeyStoreStandIn` 使用 PBKDF2 校验密码，验证通过后将结果传给运行在软件模式（`acm_fastsim=1`）的 ACM。此过程没有硬件 SEP 保护。
+
+如果从旧版本升级时保留了原来的 Data 卷，初始账户可能仍带有 `;DisabledTags;SecureToken`。在终端运行 `sysadminctl -secureTokenStatus "$(id -un)"` 检查当前账户。若显示 `Secure token is DISABLED`，可在“用户与群组”中新建管理员账户，登录该账户并确认其 SecureToken 已启用，再使用“仍要打开”。
+
+对于已核实来源和完整性的可信应用，也可以只移除该应用的隔离标记。请将示例路径替换为应用的实际路径。
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Example.app
+```
 
 应用可以从开发者的网站下载 arm64 版本安装，包括只有 ad-hoc 签名的应用。x86 应用不能运行。
 
@@ -160,7 +172,7 @@ PianoStatus 登录时只读。上限为 0（未设）或 55–100%，0 和 100 �
 | 开机设置向导、键盘设置助理 | 跳过 | 装完开机就能直接用 |
 | 界面语言、输入法 | 简体中文，另开简体拼音（默认仍是 ABC） | 跳过了本该选语言的设置助理，所以默认用中文；可在“系统设置 → 通用 → 语言与地区”和“键盘 → 输入法”里改 |
 | 自动登录 `admin`，管理员 | 开 | 同上 |
-| 账户的 SecureToken | 不启用 | 默认账户只用密码校验登录；在“用户与群组”里新建的账户使用纯软件的 SecureToken（没有安全芯片保护，见 [SECURITY](../SECURITY.md)） |
+| 账户的 SecureToken | 仅软件支持 | 全新安装时，初始管理员与在“用户与群组”中新建的账户一样，可在身份验证时获得软件 SecureToken。没有硬件 SEP 保护（见 [SECURITY](../SECURITY.md)）。 |
 | 锁屏延时 | 多了一项系统配置 | 没有安全芯片时系统会一熄屏就锁屏；有了这一项，锁屏按原生的延时 |
 | 后台服务：watchdogd、mobileactivationd、prngseedd、xprotectd、endpointsecurityd，以及下载 Apple 智能模型的 modelcatalogd 和 ModelCatalogAgent | 关闭 | 前五个在这台平板上跑起来有害：反复重启、让调用它们的程序一直等待，或者退出时让内核出错。macOS 把所有不是虚拟机的 Mac 都算作支持 Apple 智能，会给这里没有的神经网络引擎下载几 GB 的模型，所以不下载模型，Apple 智能的功能显示为模型不可用；Spotlight 和 Siri（`com.apple.campo`）以及 SMB、SSO、PerfPowerServices 照常可用。原生触控 ID 关闭，Goodix 使用单独的机主路径。清单和每项的原因见 `image/disabled-jobs`。升级时也会在开机时关闭；新版本不再关闭的服务，升级后开机时重新打开 |
 | 屏幕共享 | 关闭高性能连接 | 避免请求不兼容的模式 |

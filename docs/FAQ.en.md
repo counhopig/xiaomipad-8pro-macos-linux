@@ -40,7 +40,19 @@ Dynamic memory handling does not make private bundles interchangeable across dis
 
 ## Can I use the App Store and iCloud
 
-Basic Apple Account sign-in works (App Store downloads and iCloud sync remain unverified). The following SEP-dependent features remain unsupported: the **Find My Mac toggle**, Activation Lock (`mobileactivationd` is disabled), FileVault and iCloud Advanced Data Protection (ADP). Basic sign-in was tested on Xiaomi Pad 8 Pro with a valid `EFI/DARWIN/IDENTITY.BIN` (avoid switching away from System Settings during the local password prompt, as nested remote views can lose keyboard focus). Keep a local backup. `KeyStoreStandIn::fvVerify` uses real PBKDF2 to verify local passwords. Without an Apple hardware SEP, `piano` cannot provide SEP-backed `LocalPolicy`, `UIK`/`UCRT` or Device Owner Credentials. In `acm_fastsim` software mode, the native macOS ACM kext accepts credential context injection only through the private kernel-only `performCommandV3` interface. The project deliberately neither reverse-engineers ACM's private kernel credential interface nor injects credential contexts. There is no persistent hardware NVRAM controller. The reserved `macos_nvram` partition provides none, and `piano-persist.sh` replays only selected variables from Data.
+Basic Apple Account sign-in works (App Store downloads and iCloud sync remain unverified). The following SEP-dependent features remain unsupported: the **Find My Mac toggle**, Activation Lock (`mobileactivationd` is disabled), FileVault and iCloud Advanced Data Protection (ADP). Basic sign-in was tested on Xiaomi Pad 8 Pro with a valid `EFI/DARWIN/IDENTITY.BIN` (avoid switching away from System Settings during the local password prompt, as nested remote views can lose keyboard focus). Keep a local backup. `KeyStoreStandIn::fvVerify` uses real PBKDF2 to verify local passwords. Without an Apple hardware SEP, `piano` cannot provide SEP-backed `LocalPolicy`, `UIK`/`UCRT` or Device Owner Credentials. There is no persistent hardware NVRAM controller. The reserved `macos_nvram` partition provides none, and `piano-persist.sh` replays only selected variables from Data.
+
+## How do I approve a third-party arm64 app with Gatekeeper?
+
+On a fresh install, **System Settings → Privacy & Security → Open Anyway** can verify the initial administrator’s password. On authentication, macOS can grant the account a software SecureToken. `KeyStoreStandIn` verifies the password with PBKDF2 before passing the result to ACM in software mode (`acm_fastsim=1`). This does not provide hardware SEP protection.
+
+If you upgraded and kept the old Data volume, the initial account may still have `;DisabledTags;SecureToken`. Check the current account in Terminal with `sysadminctl -secureTokenStatus "$(id -un)"`. If it reports `Secure token is DISABLED`, create an administrator in Users & Groups, sign in to that account and confirm that its token is enabled before using Open Anyway.
+
+For a trusted app whose source and integrity you have verified, you can instead remove quarantine from just that app. Replace the example path with the app’s actual path.
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Example.app
+```
 
 You can install apps by downloading their arm64 versions from the developers' websites, including apps with only an ad-hoc signature. x86 apps do not run.
 
@@ -160,7 +172,7 @@ Account and language rows describe the default host recipe. Six tablet region pr
 | Setup Assistant, Keyboard Setup Assistant | Skipped | So the tablet is usable straight after installation |
 | Language, input sources | Simplified Chinese, with Pinyin – Simplified added (ABC stays selected) | Setup Assistant, where you would pick a language, is skipped, so Chinese is the default; change it in System Settings → General → Language & Region and Keyboard → Text Input |
 | Automatic login as `admin`, administrator | On | Same as above |
-| SecureToken for the account | Not enabled | The default account logs in with the password check only; accounts created in Users & Groups get a software SecureToken (no security chip behind it, see [SECURITY](../SECURITY.en.md)) |
+| SecureToken for the account | Software only | On fresh installs, the initial administrator can receive a software SecureToken on authentication, just like accounts created in Users & Groups. There is no hardware SEP protection (see [SECURITY](../SECURITY.en.md)). |
 | Lock delay | One extra system profile setting | Without a security chip the system locks the moment the screen turns off; with this setting, locking follows the native delay |
 | Background services: watchdogd, mobileactivationd, prngseedd, xprotectd, endpointsecurityd, and modelcatalogd and ModelCatalogAgent, which download Apple Intelligence's models | Off | The first five do harm when they run on this tablet: they keep restarting, keep the programs that call them waiting, or make the kernel fail when they exit. macOS counts every Mac that is not a virtual machine as supporting Apple Intelligence and would download gigabytes of models for a Neural Engine this tablet does not have, so the models are not downloaded and Apple Intelligence's features show their models as unavailable; Spotlight and Siri (`com.apple.campo`), SMB, SSO, and PerfPowerServices work as usual. Native Touch ID remains off. Goodix uses the separate owner path. `image/disabled-jobs` lists each with its reason. An upgrade turns them off at boot too, and turns back on at boot a service that a newer version no longer turns off |
 | Screen Sharing | High-performance connections disabled | Avoid incompatible modes |
