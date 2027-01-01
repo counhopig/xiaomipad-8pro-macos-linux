@@ -1961,6 +1961,20 @@ static void aSubmissionNamesAnyNumberOfSurfaces(Queue *queue) {
         CHECK(front[i].bo == bo && front[i].access == GpuSurfaceRead);
         CHECK(back[i].bo == bo && back[i].access == (i % 3 ? GpuSurfaceRead : GpuSurfaceRead | GpuSurfaceWrite));
     }
+    const uint64_t previous = completed(queue);
+    fake::finishAtOnce(false);
+    fake::refuseAtSubmit = fake::calls[GpuMethodSubmit] + 2;
+    const auto prefix = submitChecked(device, queue, {}, uses, {}, {});
+    CHECK(!prefix.accepted && prefix.previous == previous && prefix.last == previous + 1);
+    CHECK(completed(queue) == previous);
+    fake::finish(1);
+    CHECK(completed(queue) == prefix.last);
+    fake::finishAtOnce(true);
+    fake::refuseAtSubmit = 0;
+    fake::refuseSubmit = true;
+    const auto refused = submitChecked(device, queue, {}, uses, {}, {});
+    CHECK(!refused.accepted && refused.previous == prefix.last && refused.last == prefix.last);
+    fake::refuseSubmit = false;
     recycle(device, buffer);
     freeEvent(device, event);
     for (const Allocation &surface : surfaces)

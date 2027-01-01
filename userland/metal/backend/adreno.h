@@ -86,6 +86,7 @@ ShaderLink link(ShaderCode *);
 
 // A command buffer with the heap bound, ready for vkCmd calls. When the GPU has no memory for it, what is recorded goes nowhere and
 // vkEndCommandBuffer fails; it is null only when the process has none either. It is submitted once.
+VkCommandBuffer beginTransfer(Device *);
 VkCommandBuffer begin(Device *, VkCommandBufferLevel, const VkCommandBufferInheritanceInfo *);
 void recycle(Device *, VkCommandBuffer);               // once its submission is done or abandoned
 
@@ -229,6 +230,11 @@ void freeEvent(Device *, Event *);
 
 struct EventPoint { Event *event; uint64_t value; };
 struct SurfaceUse { VkDeviceMemory surface; bool written; };
+
+// Includes every issued point even when a later job in the submission was refused.
+struct Submission { bool accepted; uint64_t previous, last; };
+Submission submitChecked(Device *, Queue *, std::span<const VkCommandBuffer>, std::span<const SurfaceUse>,
+                         std::span<const EventPoint> waits, std::span<const EventPoint> signals);
 
 // Submits on the calling thread and returns the queue's value once this work is done, or zero when the kernel refused it. Without
 // command buffers the work is done as soon as its waits are.

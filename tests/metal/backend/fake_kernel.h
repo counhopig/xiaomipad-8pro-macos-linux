@@ -31,6 +31,7 @@ extern std::vector<Job> jobs;
 extern unsigned calls[GpuMethodCount];
 extern uint64_t budget;                                // bytes; BoCreate fails beyond it
 extern bool refuseSubmit;
+extern unsigned refuseAtSubmit;
 
 void finishAtOnce(bool);                               // whether a job is done as it is submitted; true at first
 void finish(size_t count);                             // the oldest unfinished jobs
