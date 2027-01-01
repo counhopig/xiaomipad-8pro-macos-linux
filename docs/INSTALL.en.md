@@ -96,6 +96,8 @@ PianoStatus reads both changelogs on main and can offer a restart when the targe
 | Legacy or host installation (including 1.4.0) without a matching scan, damaged boot, required re-hook or trial, or different macOS build | Use host inspection or recovery. For a cross-build update preserving Data, the host verifies disjoint space and installs new System/Preboot volumes beside the old ones before switching. |
 | Unfinished transaction | Keep all staged files. Continue only the original operation offered by the UI. Return to the host if validation fails. |
 
+If “Install and update” reports `Volume Corrupt` on Chinese HyperOS `OS4.0.6.0.XPYCNXM`, use the [host update](#host-update) to upgrade `EFI/UniXNU/UniXNU.efi` on `macos_esp` to v2.4.7 or later. Refreshing the installer image alone leaves the boot menu’s bootconfig parser unchanged.
+
 To add or refresh “Install and update”, require an installed macOS layout, healthy A, no unfinished transaction and a release supporting host-only startup and EFI confirmation before touch setup. Preview in bootloader Fastboot. The host verifies both files online against the same tag before starting a temporary USB-only copy. No bundle is needed.
 
 ```sh

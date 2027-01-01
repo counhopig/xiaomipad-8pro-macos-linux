@@ -5,6 +5,15 @@
 
 > `counhopig/xiaomipad-8pro-macos-linux` uses independent versioning starting at **`1.0.0`** for Xiaomi Pad 8 Pro (`piano`); section `0.11.0` and earlier are preserved verbatim from upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro.
 
+## 2.4.7
+
+2027-01-01 · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)
+
+- **Empty passwords** · KeyStoreStandIn now checks empty passwords against ShadowHash to unlock device and session keybags, restoring Class C data for desktop widgets stuck on placeholders. (#271)
+- **Administrator prompts** · LocalAuthentication and Privacy & Security → Open Anyway now use verified software ACM credentials. Newly seeded administrators can receive a software SecureToken. Upgrades that retain Data may preserve the old disabled flag. See the [FAQ](docs/FAQ.en.md#how-do-i-approve-a-third-party-arm64-app-with-gatekeeper). (#272)
+- **Install and update** · UniXNU now accepts embedded `=` in unquoted bootconfig values, fixing `Volume Corrupt` on Chinese HyperOS `OS4.0.6.0.XPYCNXM`. [Upgrade](docs/INSTALL.en.md#upgrade) `UniXNU.efi` on the ESP as well. (#273)
+- **APFS tools** · RikkaCode added opt-in ARM64 Linux guests under QEMU TCG for single-disk and multi-volume tests with synthetic System, Data and Project images. Default x86_64 KVM, tablet Local and installer workflows are unchanged. (#254, #277)
+
 ## 2.4.6
 
 2027-01-01 · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)

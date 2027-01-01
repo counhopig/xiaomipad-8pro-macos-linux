@@ -64,7 +64,7 @@
 
 ## 硬件支持状态
 
-**v2.4.6 参考机型**　小米平板 8 Pro（`piano`，16 GB / 512 GB，BOE `gpio100=1`）。CSOT、其他容量、国际版硬件和 Global ROM 均需单独验证。
+**v2.4.7 参考机型**　小米平板 8 Pro（`piano`，16 GB / 512 GB，BOE `gpio100=1`）。CSOT、其他容量、国际版硬件和 Global ROM 均需单独验证。
 
 | 子系统 | 状态 | 实测范围与限制 |
 |---|---|---|
@@ -89,7 +89,7 @@
 ### 已知边界
 
 - **[Goodix 指纹](docs/FAQ.md)** 的匹配来源无法认证。原生 Touch ID（Route C）已禁用。Route B 默认关闭，仅支持机主本地图形会话的 `sudo`，保留密码回退，不能解锁屏幕，也没有 SEP 保护。**切勿上传私有文件或原始诊断。**
-- **Apple 账户** 可基础登录，App Store 下载与 iCloud 同步待验。没有 Apple 硬件 SEP，不支持查找我的 Mac、激活锁、FileVault 或 iCloud 高级数据保护（ADP）。仅在软件 SecureToken 密码校验通过后经 `performCommandV3` 记录软件模式 ACM 凭据上下文，不提供 SEP 硬件隔离。
+- **Apple 账户** 可基础登录，App Store 下载与 iCloud 同步待验。没有 Apple 硬件 SEP，不支持查找我的 Mac、激活锁、FileVault 或 iCloud 高级数据保护（ADP）。保留旧 Data 卷升级后，若管理员密码验证失败，请按[常见问题](docs/FAQ.md#如何通过-gatekeeper-的仍要打开批准第三方-arm64-应用)检查软件 SecureToken。
 - **NVRAM** 没有持久硬件控制器，预留的 `macos_nvram` 也不提供此能力。`piano-persist.sh` 仅从 Data 回放部分变量。
 - **无线互联**　0.11.0 的 AirDrop 记录来自上游。AWDL、Wi-Fi 连接和蓝牙 H4 注册均不能证明本机传输、配对或音频可用。
 

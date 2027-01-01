@@ -5,6 +5,15 @@
 
 > 本仓采用独立版本号（自 **`1.0.0`** 起），记录 `counhopig/xiaomipad-8pro-macos-linux` 在小米平板 8 Pro（`piano`）上的演进；下方 `0.11.0` 及更早版本为上游 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 的历史记录（原样保留）。小米平板 8 Pro 的实际支持情况以[本仓硬件状态](README.md#硬件支持状态)为准。
 
+## 2.4.7
+
+2027-01-01 · 小米平板 8 Pro（`piano`）· macOS 27.3（`26C62`）
+
+- **空密码账户**　KeyStoreStandIn 现按 ShadowHash 校验空密码并解锁设备与会话密钥包，恢复桌面小组件对 Class C 数据的访问，解决只显示占位符的问题。（#271）
+- **管理员密码验证**　LocalAuthentication 和「隐私与安全性 → 仍要打开」现可使用经验证的软件 ACM 凭据。新安装的初始管理员可获得软件 SecureToken。升级保留 Data 卷时可能沿用旧的禁用标记，处理方法见[常见问题](docs/FAQ.md#如何通过-gatekeeper-的仍要打开批准第三方-arm64-应用)。（#272）
+- **安装与更新**　UniXNU 现可解析 bootconfig 未加引号的值中的 `=`，修复国行 HyperOS `OS4.0.6.0.XPYCNXM` 上的 `Volume Corrupt` 报错。请同时[升级](docs/INSTALL.md#升级) ESP 上的 `UniXNU.efi`。（#273）
+- **APFS 工具**　RikkaCode 新增可选的 QEMU TCG ARM64 Linux 客体，用合成的 System、Data 和 Project 镜像测试单盘与多卷流程。默认 x86_64 KVM、平板 Local 和安装器流程不变。（#254、#277）
+
 ## 2.4.6
 
 2027-01-01 · 小米平板 8 Pro（`piano`）· macOS 27.3（`26C62`）

@@ -192,6 +192,8 @@ The desktop build finishes bundle metadata, signing and all file overlays before
 
 A Linux build host needs x86_64 QEMU with access to `/dev/kvm`, busybox-static, GNU tar, cpio, make, gcc-13, dpkg-deb, and the libelf runtime used by the kernel tools. The `desktop` and `volumes` targets fetch the guest kernel image, common headers and amd64 generic headers from a fixed Ubuntu snapshot, extract the three packages (about 31.5 MiB) into the output directory, and build the APFS module there. The host keeps its own kernel. For offline builds, place the three files named under `guest.debs` in `pins/image-tools.lock.toml` directly in `--inputs`. A disposable Linux guest reads and writes the local APFS images.
 
+For synthetic image tests, explicitly select `Arm64Tools` (single disk) or `Arm64VolumeTools` (multiple volumes, up to three disks with at most one writable) in `image/apfs_vm.py` to run an ARM64 Linux guest under QEMU TCG. Keep the trusted offline kit read-only throughout. Construction verifies it against the [ARM64 pins](../pins/arm64-apfs.lock.toml). Standard host builds still use x86_64 KVM. Tablet Local and installer entry points are unchanged.
+
 Host assembly and scanning require x86_64 Linux. See [Apple Silicon build host](#apple-silicon-build-host). The tablet uses native APFS tools inside its arm64 RAM environment. The 1 GiB iSC has three volumes (xART, Hardware, iSCPreboot) and four slots. At `1988ee6a` the pinned `apfsprogs-volume-limit.patch` lets `apfsck` accept four slots while retaining the size-based minimum and upper bound of 100. Rebuild stale tools from current pins if they report `bad maximum volume number`.
 
 ```sh

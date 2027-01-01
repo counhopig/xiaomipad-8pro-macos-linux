@@ -106,6 +106,8 @@ The [Wi-Fi OTA design](WIFI-OTA-DESIGN.en.md) covers read-only diagnostics only.
 
 At power-on ABL enters Stage 0 (`boot/stage0/`): charger and recovery modes jump straight to the stock kernel when Android is present; otherwise Stage 0 checks the one-shot request kept across resets in PMIC SDAM2 (`0x50..0x57`) and the SPMI volume keys and enters embedded UEFI and `EFI/UniXNU/UniXNU.efi` on `macos_esp`. `UniXNU.efi` reads `EFI/UniXNU/unixnu.toml`: macOS boots from `EFI/DARWIN/BOOT.BIN`, Linux loads `/boot/piano/` from `linux_rootfs` via `Ext4Dxe.efi` with live FDT calibration/memory transplant, and Android boots via Stage 0 on the next warm reset. Both macOS and Ubuntu support `boot-switch next` for a one-shot target; Ubuntu also provides `boot-switch list` and `boot-switch default` (`macos_esp` is read-only under macOS, which provides only `next` and `clear-attempts`).
 
+When UniXNU recovers identity from Android v4 bootconfig, `lfdt_records()` follows Linux value boundaries. Unquoted values may contain embedded equals signs, spaces and quotes. Comma-separated arrays stay on one line and stop at `;`, `{` or `}`. The six serial, unlock and slot keys still require scalars.
+
 ### Boot guard and fallback
 
 “Install and update” is a Linux-type menu entry and consumes no installed-OS attempts. When macOS pauses, an available installer can be selected without a countdown. Refresh verifies `EFI/installer/<version>-<manifest-sha256>/{Image,initramfs.img,piano.dtb,cmdline,.installer-manifest.json}` before switching the menu. Retain the previous generation until a matching EFI re-entry after restart confirms and cleans up. Direct Fastboot boot cannot confirm. OS update is separate. A host bundle alone does not guarantee the entry exists.

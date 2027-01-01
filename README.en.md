@@ -64,7 +64,7 @@ Agents and reviewers must use isolated keyless inputs. Private owner builds may 
 
 ## Hardware Support Status
 
-**v2.4.6 reference device** · Xiaomi Pad 8 Pro (`piano`, 16 GB / 512 GB, BOE `gpio100=1`). CSOT, other capacities, Global hardware and Global ROMs each need separate testing.
+**v2.4.7 reference device** · Xiaomi Pad 8 Pro (`piano`, 16 GB / 512 GB, BOE `gpio100=1`). CSOT, other capacities, Global hardware and Global ROMs each need separate testing.
 
 | Subsystem | Status | Tested scope and limits |
 |---|---|---|
@@ -89,7 +89,7 @@ Agents and reviewers must use isolated keyless inputs. Private owner builds may 
 ### Known Boundaries
 
 - **[Goodix fingerprint](docs/FAQ.en.md)** results lack proof of origin. Native Touch ID (Route C) is disabled. Route B defaults off and covers only `sudo` in the owner’s local GUI session with password fallback. It provides neither screen unlock nor SEP protection. **Never upload private files or raw diagnostics.**
-- **Apple Account** sign-in works. App Store downloads and iCloud sync remain unverified. Without an Apple hardware SEP, Find My Mac, Activation Lock, FileVault and iCloud Advanced Data Protection (ADP) are unsupported. Software `acm_fastsim` credential contexts are recorded via `performCommandV3` only after software SecureToken PBKDF2 verification succeeds, without SEP hardware isolation.
+- **Apple Account** sign-in works. App Store downloads and iCloud sync remain unverified. Without an Apple hardware SEP, Find My Mac, Activation Lock, FileVault and iCloud Advanced Data Protection (ADP) are unsupported. If administrator prompts fail after an upgrade that preserves Data, check the software SecureToken as described in the [FAQ](docs/FAQ.en.md#how-do-i-approve-a-third-party-arm64-app-with-gatekeeper).
 - **NVRAM** has no persistent hardware controller. The reserved `macos_nvram` partition provides none. `piano-persist.sh` replays only selected variables from Data.
 - **Wireless** · AirDrop transfers in 0.11.0 were upstream results. AWDL, Wi-Fi association and Bluetooth H4 registration do not establish transfers, pairing or audio on this tablet.
 
