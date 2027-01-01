@@ -36,7 +36,10 @@ static int32_t dc_ceil(int32_t dc) {return dc >= 0 ? (dc + 9) / 10 : -(-dc / 10)
 #define REG_WELL_ABOVE_MA 500
 #define REG_IBUS_PER_STEP_MA 140   /* ~140 mA per 20 mV */
 #define VBUS_STAGE_MARGIN_MV 1200  /* the pump's bus at most 2 x VBAT + 1200 at the stage */
-#define VBUS_REQ_MARGIN_MV 2000    /* the request at most 2 x VBAT + 2000; the pump's bus above that: a fault */
+#define VBUS_FAULT_MARGIN_MV 2000  /* non-parity measured bus fault threshold */
+/* REQ-013: unloading removes the entire cable drop and VOUT can settle back
+ * to VBAT. Reserve ten PPS steps below the nominal SC8541 ERRORHI window. */
+#define VBUS_REQ_MARGIN_MV (VBUS_STAGE_MARGIN_MV - 10 * REG_STEP_MV)
 #define START_BUS_BELOW_MV 500     /* the bus at the start: within -500 / +300 mV of the request (the cable drop) */
 #define START_BUS_ABOVE_MV 300
 #define START_VBAT_MARGIN_MIN_MV 240  /* arrived VBUS must clear 2 * VBAT by >= 240 mV before CHG_EN */
@@ -327,7 +330,21 @@ static uint32_t ceiling_mv(const Ctx *x)
     if (x->sys->src_kind == PIANO_CPS_SRC_PPS) top = umin(top, x->sys->apdo_max_mv);
     if (x->s->active_src == PIANO_CPS_SRC_QC3B) top = PIANO_CPS_QC3B_MAX_MV;
     if (x->s->active_src == PIANO_CPS_SRC_QC35) top = PIANO_CPS_QC35_MAX_MV;
-    if (x->sys->vbat_max_mv > 0) top = umin(top, 2u * (uint32_t)x->sys->vbat_max_mv + VBUS_REQ_MARGIN_MV);
+    int32_t ref = x->sys->vbat_max_mv;
+    if (x->drv->switching && adc_has(x->drv, PIANO_CP_ADC_VOUT) && x->drv->adc.vout_mv < ref)
+        ref = x->drv->adc.vout_mv;
+    if (ref <= 0) return 0;
+    /* Only a loaded PPS path can demonstrate low loss. Above the soft-start
+     * current with <= 300 mV drop, allow CC to approach within one PPS step
+     * of nominal ERRORHI. Keep the full reserve on unload and after confirmed high loss. */
+    uint32_t margin = VBUS_REQ_MARGIN_MV;
+    if (x->c->fast && x->s->active_src == PIANO_CPS_SRC_PPS && x->s->state == PIANO_CPS_CC &&
+        !x->s->high_drop && x->drv->switching && adc_has(x->drv, PIANO_CP_ADC_IBUS) &&
+        adc_has(x->drv, PIANO_CP_ADC_VBUS) && x->drv->adc.ibus_ma >= (int32_t)START_SOFT_IBUS_MA &&
+        x->drv->adc.vbus_mv <= (int32_t)x->s->req_mv &&
+        (int32_t)x->s->req_mv - x->drv->adc.vbus_mv <= START_BUS_ABOVE_MV)
+        margin = VBUS_STAGE_MARGIN_MV - REG_STEP_MV;
+    top = umin(top, 2u * (uint32_t)ref + margin);
     return top;
 }
 
@@ -432,9 +449,7 @@ static int start_vbus_headroom_ok(const Ctx *x)
 
 static uint32_t start_bus_ceiling_mv(const Ctx *x, uint32_t start)
 {
-    uint32_t top = umin(x->sys->apdo_max_mv, PIANO_CPS_REQ_MAX_MV);
-    top = umin(top, 2u * (uint32_t)x->sys->vbat_max_mv + VBUS_REQ_MARGIN_MV);
-    return umin(top, start + START_BUS_COMP_MAX_MV);
+    return umin(ceiling_mv(x), start + START_BUS_COMP_MAX_MV);
 }
 
 static int32_t pps_confirm_below_mv(const Ctx *x)
@@ -485,9 +500,11 @@ static void step(Ctx *x, int dir, unsigned n)
         top = umin(top, lead_cap);
         if (top <= x->s->req_mv) return;
     }
-    const uint32_t mv = dir > 0 ? umin(x->s->req_mv + d, top) :
-                                  (x->s->req_mv > d + PIANO_CPS_REQ_MIN_MV ? x->s->req_mv - d : PIANO_CPS_REQ_MIN_MV);
-    (void)ask_pps(x, mv, 0);
+    const uint32_t mv = dir > 0 ? x->s->req_mv + d :
+                       (x->s->req_mv > d + PIANO_CPS_REQ_MIN_MV ? x->s->req_mv - d : PIANO_CPS_REQ_MIN_MV);
+    const uint32_t request = umin(mv, top);
+    const uint32_t ma = x->s->req_mv > top ? umin(x->s->req_ma, source_ibus_budget(x->sys, x->drv, request)) : 0;
+    (void)ask_pps(x, request, ma);
 }
 
 /* ---- the end of a session ---- */
@@ -605,7 +622,7 @@ static uint8_t stop_reason(Ctx *x, uint32_t *faults)
         iabs(y->ibat_a_ma) < PIANO_CPS_CELL_OCP_MA && iabs(y->ibat_b_ma) < PIANO_CPS_CELL_OCP_MA &&
         !(d->switching && adc_has(d, PIANO_CP_ADC_VBUS) && y->vbat_max_mv > 0 &&
           (d->adc.vbus_mv >= (int32_t)PIANO_CPS_REQ_MAX_MV ||
-           d->adc.vbus_mv > 2 * y->vbat_max_mv + VBUS_REQ_MARGIN_MV)))
+           d->adc.vbus_mv > 2 * y->vbat_max_mv + VBUS_FAULT_MARGIN_MV)))
         return PIANO_CPS_EXIT_LOAN;
     if (d->lost) return PIANO_CPS_EXIT_LOST;
     if (d->faults & PIANO_CP_FAULT_KICK_LATE) {*faults = d->faults; return PIANO_CPS_EXIT_WATCHDOG;}
@@ -649,7 +666,7 @@ static uint8_t stop_reason(Ctx *x, uint32_t *faults)
     }
     if (d->switching && adc_has(d, PIANO_CP_ADC_VBUS) && y->vbat_max_mv > 0 &&
         (d->adc.vbus_mv >= (int32_t)PIANO_CPS_REQ_MAX_MV ||
-         d->adc.vbus_mv > 2 * y->vbat_max_mv + (x->c->parity ? VBUS_STAGE_MARGIN_MV : VBUS_REQ_MARGIN_MV)))
+         d->adc.vbus_mv > 2 * y->vbat_max_mv + (x->c->parity ? VBUS_STAGE_MARGIN_MV : VBUS_FAULT_MARGIN_MV)))
         return PIANO_CPS_EXIT_BUS_HIGH;
     if (x->c->require_auth && (!y->pd_authenticated || !y->verify_idle)) return PIANO_CPS_EXIT_AUTH_LOST;
     if (!d->mipps_verified && (s->req_ma > PIANO_CP_BUDGET_STANDARD_MA ||
@@ -1011,6 +1028,23 @@ static int regulate(Ctx *x, int cv)
     const struct piano_cp_in *d = x->drv;
     derate(x);
     uint32_t target = piano_cp_ibat_target(x->c, y, d, s, 1, s->req_mv);
+    /* At the last usable PPS step the measured current already includes
+     * the cable loss. Approach that sustainable 2:1 load by one bus derate
+     * step per poll. A disappearing drop is not evidence of more capacity. */
+    const uint32_t top = ceiling_mv(x) / REG_STEP_MV * REG_STEP_MV;
+    uint32_t cable = s->cable_ibat_ma;
+    if (s->active_src == PIANO_CPS_SRC_PPS && s->req_mv >= top && s->ibat_target_ma &&
+        up_confirmed(x) && (int32_t)s->req_mv - d->adc.vbus_mv > START_BUS_ABOVE_MV && d->adc.ibus_ma > 0) {
+        /* Buck contribution can satisfy the target even when rollback is necessary. */
+        s->high_drop = 1;
+        const uint32_t buck = y->buck_icl_set_ma ? y->buck_fcc_set_ma : 0;
+        const uint32_t live = 2u * (uint32_t)d->adc.ibus_ma + buck;
+        const uint32_t step_ma = 2u * DERATE_STEP_MA;
+        const uint32_t prior = cable ? cable : s->ibat_target_ma;
+        if (live < prior) cable = umax(live, prior > step_ma ? prior - step_ma : 0);
+    }
+    /* A rising VBAT moves the voltage ceiling without changing cable capacity. */
+    if (cable) target = umin(target, cable);
     if (cv) {
         /* the taper: the bus target comes down while the higher pack sits at the limit */
         const uint32_t was = s->ibat_target_ma ? s->ibat_target_ma : target;
@@ -1059,18 +1093,19 @@ static int regulate(Ctx *x, int cv)
                 y->vbat_max_mv > 0 && vbus_live > 2 * y->vbat_max_mv + 100 &&
                 s->req_mv >= PIANO_CPS_REQ_MIN_MV + 100u;
             /* Keep the previous buck share and BUSOCP intact in both outcomes:
-             * either step PPS down 100 mV and re-sample, or stop cleanly before reducing buck ICL. */
+             * either step PPS down at least 100 mV and re-sample, or stop cleanly before reducing buck ICL. */
             s->buck_step = prev_buck_step;
             if (can_step_down) {
                 x->p->ibat_target_ma = target;
                 x->p->ibus_target_ma = ibus_target;
                 step(x, -1, 100u / REG_STEP_MV);
-                return 1;
+                if (s->req_mv <= top) return 1;
             }
             begin_exit(x, PIANO_CPS_EXIT_SAFETY, 0);
             return 0;
         }
     }
+    s->cable_ibat_ma = cable; /* commit only after the buck downshift guard accepts the target */
     s->ibat_target_ma = target;
     s->ibus_target_ma = ibus_target;
     x->p->ibat_target_ma = target;
@@ -1113,6 +1148,7 @@ static int regulate(Ctx *x, int cv)
         n = n < 1u ? 1u : n > REG_DOWN_MAX_MV / REG_STEP_MV ? REG_DOWN_MAX_MV / REG_STEP_MV : n;
         step(x, -1, n);
     } else if (ibus > t + REG_ABOVE_MA || ibat > (int32_t)target + (x->c->parity ? 0 : REG_WELL_ABOVE_MA)) step(x, -1, 1);
+    else if (s->active_src == PIANO_CPS_SRC_PPS && s->req_mv > top) step(x, -1, 1);
     else if (!qc_kind(s->active_src) && !cv && x->c->mca && vbus > 0 && y->vbat_max_mv > 0 &&
              vbus < 2 * y->vbat_max_mv + CC_LOW_MARGIN_MV && vbus < window - 100) {
         /* If cable droop pulls VBUS close to 2 * VBAT while CC is active, raise immediately. */
@@ -1132,6 +1168,11 @@ static int regulate(Ctx *x, int cv)
             while (n > 1u && vbus + (int32_t)(n * REG_STEP_MV) >= window - 100) n--;
         }
         step(x, +1, n);
+    }
+    if (s->active_src == PIANO_CPS_SRC_PPS && s->req_mv > top) {
+        /* No legal word after a ceiling drop (e.g. below the APDO minimum). */
+        begin_exit(x, PIANO_CPS_EXIT_SAFETY, 0);
+        return 0;
     }
     /* Lift the 2 A SET_START/ENABLING/OPENING soft-start limit smoothly in CC if step() did not already send a PPS word. */
     if (!cv && !(x->p->out.req_valid & PIANO_CP_REQ_PPS) && start_mca_fast(x) &&
@@ -1222,6 +1263,8 @@ void piano_cp_decide(const PianoCpConfig *c, const PianoCpSys *sys, const struct
             s->hold_icl_ma = sys->buck_icl_set_ma;   /* the input row (5 V or fixed 9 V) the buck holds until the word is ACKed */
             s->hold_fcc_ma = sys->buck_fcc_set_ma;
             s->req_word = 0; s->prev_req_word = 0; s->req_mv = 0; s->qc_pulses_want = 0; s->exit_reason = 0; s->exit_faults = 0;
+            s->cable_ibat_ma = 0;
+            s->high_drop = 0;
             s->active_src = sys->src_kind;
             s->active_attach = sys->attach_seq;
             s->active_service = sys->service_generation;

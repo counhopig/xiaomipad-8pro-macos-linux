@@ -1861,24 +1861,35 @@ static void hotUnplugSingleFlag() {
 
     // Online BUSOCP + VBUS_ERRORHI and each individual flag. Preserve the
     // preceding switching poll, never the stopped converter's 5 mA ADC.
-    for (unsigned flags : {3u, 1u, 2u}) {
+    for (unsigned flags : {3u, 1u, 2u, 6u}) {
         Session s;
         s.reach("cc");
         s.tick();
         s.tick();
         char before[320]{};
+        uint64_t faultMs = 0;
         auto check = [&]() {
             bool seen = false, stat = false, flag = false;
-            s.pump.report([](const char *, unsigned) {}, [&](const char *key, const char *value) {
+            uint64_t ms = ~0ull, ma = ~0ull, faults = ~0ull;
+            uint64_t latched = ~0ull;
+            s.pump.report([&](const char *key, uint64_t value) {
+                if (!strcmp(key, "FaultMs")) ms = value;
+                if (!strcmp(key, "HwFaultLatched")) latched = value;
+                if (!strcmp(key, "FaultIbusMa")) ma = value;
+                if (!strcmp(key, "Faults")) faults = value;
+            }, [&](const char *key, const char *value) {
                 if (!strcmp(key, "LastHealthySwitching")) {
                     seen = true;
                     if (!*before) snprintf(before, sizeof(before), "%s", value);
                     else assert(!strcmp(before, value));
                 }
-                if (!strcmp(key, "FaultStat")) stat = !strcmp(value, "00003e2000");
+                if (!strcmp(key, "FaultStat")) stat = !strcmp(value, flags == 6 ? "00003e2010" : "00003e2000");
                 if (!strcmp(key, "FaultFlag"))
                     flag = !strcmp(value, flags == 3 ? "0080000010" : flags == 1 ? "0080000000" : "0000000010");
             });
+            assert(latched == unsigned(s.latch));
+            assert(ms == faultMs && ma == (faultMs ? 5u : 0u));
+            if (s.latch) assert(faults == PIANO_CP_FAULT_HW);
             assert(seen && (Bus::on() || (stat && flag)));
         };
         check();
@@ -1891,21 +1902,24 @@ static void hotUnplugSingleFlag() {
         uint8_t fault[10] = {0, 0, 0x3e, 0x20};
         if (flags & 1) fault[6] = 0x80;
         if (flags & 2) fault[9] = 0x10;
+        if (flags == 6) fault[4] = 0x10;
         writeStat(fault);
         Bus::adc(PIANO_CP_ADC_IBUS, 2);
-        Bus::adc(PIANO_CP_ADC_VBUS, 2609);
+        Bus::adc(PIANO_CP_ADC_VBUS, flags == 6 ? 2765 : 2609);
         Bus::adc(PIANO_CP_ADC_VOUT, 3368);
         Bus::adc(PIANO_CP_ADC_VBAT, 3362);
         s.packs.pack[0].voltageMv = 4242;
         s.packs.pack[0].currentMa = 5125;
         s.packs.pack[1].currentMa = 5169;
         s.tick();
+        faultMs = s.now;
         assert(s.latch && !Bus::on() && !s.pump.retryHold());
         check();
         clearStat();
         s.tick(PIANO_CP_GUARD_MS);
         assert(s.returns == 1 && s.latch && strstr(s.pump.traceText(), "handback-5v-ok"));
         check();
+        assert(!s.pump.ownsVolt() && s.icl == 100 && s.fcc == 500);
         s.source.connected = s.source.sink = 0;
         s.sample.uv = s.sample.ua = 0;
         s.tick();

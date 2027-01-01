@@ -398,7 +398,7 @@ static void pumpParity()
                 d.now_ms = i * 500;
                 d.switching = 1;
                 d.stat_valid = 1;
-                d.adc.valid = ~0u;
+                d.adc.valid = ~0u; d.adc.vout_mv = y.vbat_max_mv;
                 d.adc.ibus_ma = 2900; d.adc.vbus_mv = 9000; d.adc.vbat_mv = 8800; d.adc.ibat_ma = 2900;
                 d.adc.tdie_dc = 400;
                 y.now_ms = d.now_ms;
@@ -681,7 +681,7 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
     poll();
     CHECK(plan.out.action == PIANO_CP_ACT_START && plan.out.busocp_ma == st.busocp_ma, "enable after confirmed PPS");
     d.switching = 1;
-    d.adc.valid = ~0u;
+    d.adc.valid = ~0u; d.adc.vout_mv = y.vbat_max_mv;
     d.adc.tdie_dc = 400;
     d.adc.ibus_ma = 500;
     poll();

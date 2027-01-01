@@ -1446,7 +1446,8 @@ public:
         // A command fault was latched when issued. Deliver it to the session exactly once.
         const bool newlyLatched = poll == Sc8541Hw::PollResult::Protection &&
             hwLatch_.recordHwFault(drv_.faults, drv_.stat_valid ? drv_.stat : nullptr, sourceKnown, c.pd,
-                                   drv_.adc.valid ? drv_.adc.vbus_mv : -1, drv_.adc.vout_mv, drv_.adc.vbat_mv, sysVbatNow);
+                                   drv_.adc.valid ? drv_.adc.vbus_mv : -1, drv_.adc.vout_mv, drv_.adc.vbat_mv, sysVbatNow,
+                                   now, drv_.adc.ibus_ma);
         if (newlyLatched) trace("hw-fault-latched");
         if (hwLatch_.latched && !(drv_.faults & PIANO_CP_FAULT_HW) && st_.state != PIANO_CPS_STOPPING) drv_.lost = 1;
         if (cfg_.mipps) {
@@ -1661,7 +1662,7 @@ public:
             }
         }
         // Command failures (e.g. hot die at start) have no associated poll sample.
-        if (hwLatch_.recordHwFault(hw_.faults(), nullptr, sourceKnown, c.pd, -1, 0, 0, y.vbat_max_mv))
+        if (hwLatch_.recordHwFault(hw_.faults(), nullptr, sourceKnown, c.pd, -1, 0, 0, y.vbat_max_mv, now))
             trace("hw-fault-latched");
         if (hw_.switching() && hw_.adc().valid && hw_.adc().vbus_mv > 0 && hw_.adc().ibus_ma > 0) {
             const uint32_t mw = uint32_t(uint64_t(hw_.adc().vbus_mv) * uint64_t(hw_.adc().ibus_ma) / 1000u);
@@ -1877,8 +1878,11 @@ public:
         put("MiPpsAdapterId", mippsAttempted_ ? mipps_.adapter_id : 0u);
         put("BoardDone", boardCfg_.done);
         put("HwFaultLatched", hwLatch_.latched ? 1u : 0u);
+        // Last hardware fault across sessions. FaultMs is uptime, FaultIbusMa is zero without ADC.
         put("FaultStatValid", hwLatch_.lastStatValid ? 1u : 0u);
         put("FaultAdcValid", hwLatch_.lastAdcValid ? 1u : 0u);
+        put("FaultMs", hwLatch_.lastFaultMs);
+        put("FaultIbusMa", hwLatch_.lastIbusMa);
         put("FaultVbusMv", uint32_t(hwLatch_.lastVbusMv > 0 ? hwLatch_.lastVbusMv : 0));
         put("FaultVoutMv", uint32_t(hwLatch_.lastVoutMv > 0 ? hwLatch_.lastVoutMv : 0));
         put("FaultVbatMv", uint32_t(hwLatch_.lastVbatMv > 0 ? hwLatch_.lastVbatMv : 0));

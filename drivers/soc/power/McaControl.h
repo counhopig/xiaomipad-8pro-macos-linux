@@ -115,8 +115,11 @@ struct McaPumpFaultLatch {
     bool faultWasPd = false;
     bool wokeFromSleep = false;
     uint32_t gen = 0;
+    // Historical snapshot survives detach and service generation changes. Only latched is live.
     uint32_t lastFaults = 0;
     uint64_t detachedSinceMs = 0;
+    uint64_t lastFaultMs = 0;
+    uint32_t lastIbusMa = 0;
     int32_t lastVbusMv = 0, lastVoutMv = 0, lastVbatMv = 0, lastSysVbatMv = 0;
     uint8_t lastStat[kStatBytes] = {};
     bool lastStatValid = false, lastAdcValid = false;
@@ -139,7 +142,8 @@ struct McaPumpFaultLatch {
 
     // Returns true on the transition from unlatched to latched.
     bool recordHwFault(uint32_t faults, const uint8_t *stat, bool sourceKnown = false, bool isPd = false,
-                       int32_t vbusMv = -1, int32_t voutMv = 0, int32_t vbatMv = 0, int32_t sysVbatMv = 0) {
+                       int32_t vbusMv = -1, int32_t voutMv = 0, int32_t vbatMv = 0, int32_t sysVbatMv = 0,
+                       uint64_t now = 0, int32_t ibusMa = 0) {
         if (!(faults & kHwFaultBit)) return false;
         const bool newly = !latched;
         latched = true;
@@ -152,6 +156,8 @@ struct McaPumpFaultLatch {
         }
         lastFaults = faults;
         lastAdcValid = vbusMv >= 0;
+        lastFaultMs = now;
+        lastIbusMa = lastAdcValid && ibusMa > 0 ? uint32_t(ibusMa) : 0;
         lastVbusMv = lastAdcValid ? vbusMv : 0;
         lastVoutMv = lastAdcValid ? voutMv : 0;
         lastVbatMv = lastAdcValid ? vbatMv : 0;
