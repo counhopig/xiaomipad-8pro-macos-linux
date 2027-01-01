@@ -238,12 +238,16 @@ static void notifySource() {
     assert(session.contract.notify_pending);
 }
 
-static void wake() {
+static void requestWake() {
     runtime.sleepHandover = false;
     runtime.sleepIclMa = runtime.sleepFccMa = 0;
     runtime.running = runtime.wakeReset = true;
     ++runtime.events;
     ++runtime.controls;
+}
+
+static void wake() {
+    requestWake();
     serviceControl(nowMs, true);
 }
 
@@ -691,6 +695,415 @@ static void sleepSourceChanges() {
             exchange(kPropFcc, 500);
         } else assert(control.sleepHandedOver());
         assert(!serviceControl(nowMs, true) && !awake && !runtime.supervised && !control.dirty());
+    }
+}
+
+static void busReview(unsigned delay, unsigned uv = 5020000, unsigned ua = 394000, bool manual = false) {
+    nowMs += delay;
+    auto &c = session.contract;
+    ++c.seq;
+    reviewedGeneration = c.generation;
+    reviewedAt = lastMcaReadingsAt = c.updated_ms = nowMs;
+    lastMcaReadingsEvent = reviewedEvent = runtime.events;
+    raiseUntil = nowMs + 1000;
+    hasLastMcaReadings = true;
+    auto &m = lastMcaReadings;
+    m.icl = m.aicl = control.expected();
+    m.uv = uv;
+    m.ua = ua;
+    UsbcPanState pan{};
+    pan.subscribed = 1;
+    reportPolicy(policy.evaluate(c, pan, m, lastHealth, nowMs, m.icl, 0, false, nullptr,
+                                 control.isHvOwned(), control.isHvFailed(), control.settlingHv(),
+                                 control.activeHvKind(), control.isPpsFailed(), false, false, manual));
+    control.recordBus(decision, m, c, nowMs, reviewedEvent);
+    if (control.blocked()) decision.next = 0;
+}
+
+static void busSource() {
+    auto &c = session.contract;
+    c.initialized = c.status_valid = c.sink = c.connected = c.linked = 1;
+    c.wanted = 0;
+    c.valid = c.pd = 1;
+    c.enabled = 0xd8050000;
+    c.status_flags = 11u << 16;
+    c.pdo_origin = SM8750_CONTRACT_PDO_FIRMWARE;
+    c.pdos = 7;
+    c.source_pdo[0] = piano_contract_firmware_pdo_word(5000, 5000, 3000);
+    c.source_pdo[6] = piano_contract_firmware_pdo_word(3300, 11000, 2150);
+    c.rdo = 0x7301f42b;
+    c.mv = 5000;
+    c.ma = c.source_ma = 2150;
+}
+
+static void busSetup() {
+    reset();
+    busSource();
+    lastMcaReadings.type = 11;
+    lastMcaReadings.fv = 5200;
+    for (auto &pack : lastHealth.pack) {
+        pack.socPct = 42;
+        pack.status = bq27z561::kStatusDsg;
+    }
+    control.syncAfterPump(500);
+}
+
+static void busTrip(unsigned uv = 5020000, unsigned ua = 0) {
+    busReview(100, uv, ua);
+    assert(decision.fault);
+    if (control.busRecovery().attempted) assert(!decision.transientBus);
+    exchange(kPropIcl, 500, false, true);
+    exchange(kPropIcl, 100);
+    exchange(kPropIcl, 100, false, true);
+    assert(control.blocked() && !control.dirty() && !control.busy());
+}
+
+static void busWait(unsigned delay, unsigned uv = 5020000, unsigned ua = 394000) {
+    busReview(delay, uv, ua);
+    assert(!serviceControl(nowMs, true) && control.blocked() && !pbat_le32(packet));
+}
+
+static void busRetry() {
+    busWait(10000);
+    assert(control.busRecovery().count == 1);
+    for (unsigned i = 0; i < 8; ++i) assert(!serviceControl(nowMs, true));
+    assert(control.busRecovery().count == 1);
+    busWait(2000);
+    busReview(2000);
+    submit(kPropIcl, 500);
+    assert(!control.blocked() && control.expected() == 100);
+    respond(500);
+    assert(control.busy() && control.expected() == 100);
+    exchange(kPropIcl, 500, false, true);
+    assert(!control.busy() && control.expected() == 500);
+}
+
+static void sleepFaultRace() {
+    // Replies are drained before serviceControl. A matching probe reply
+    // can therefore arrive after quiesce but before sleep starts rollback.
+    for (bool resumed : {false, true}) for (bool verify : {true, false}) {
+        busSetup();
+        busTrip();
+        busWait(10000);
+        busWait(2000);
+        busReview(2000);
+        submit(kPropIcl, 500);
+        if (verify) {
+            respond(500);
+            submit(kPropIcl, 500, true);
+        }
+        assert(control.probingBus());
+        enterSleep();
+        if (resumed) requestWake(); // Both boundaries precede reply dispatch.
+        respond(500);
+        const bool rejected = control.expected() == 100 && control.blocked() && control.recovering();
+        rollbackIcl(500);
+        checkRetiredSleep();
+        if (!resumed) wake();
+        busSource();
+        busReview(2000);
+        serviceControl(nowMs, true);
+        busReview(2000);
+        serviceControl(nowMs, true);
+        assert(!pbat_le32(packet) && "second raise after quiesced probe reply");
+        assert(rejected && control.blocked() && control.busRecovery().attempted);
+        for (unsigned i = 0; i < 20; ++i) {
+            busReview(2000, 5020000, 394000, i >= 10);
+            assert(!serviceControl(nowMs, true) && control.blocked() && !pbat_le32(packet));
+        }
+        session.contract.connected = 0;
+        serviceControl(nowMs, true);
+        assert(!control.blocked() && !control.busRecovery().attempted);
+    }
+
+    // A failed probe is already rolling back when sleep arrives. Stale
+    // Inspect and Confirm replies must be repeated under the new event.
+    for (unsigned phase = 0; phase < 3; ++phase) {
+        busSetup();
+        busTrip();
+        busWait(10000);
+        busWait(2000);
+        busReview(2000);
+        exchange(kPropIcl, 500);
+        exchange(kPropIcl, 100, false, true);
+        assert(control.blocked() && !control.probingBus());
+        if (phase > 0) exchange(kPropIcl, 500, false, true);
+        if (phase > 1) exchange(kPropIcl, 100);
+        submit(kPropIcl, phase ? 100 : 500, phase != 1);
+        enterSleep();
+        respond(phase ? 100 : 500);
+        if (phase == 1) exchange(kPropIcl, 100, false, true);
+        else rollbackIcl(phase ? 100 : 500);
+        checkRetiredSleep();
+        wake();
+        assert(control.blocked() && control.busRecovery().attempted);
+    }
+
+    // Quiesce between pollDirectGauges and serviceControl. The first
+    // withdrawal belongs to sleep, before any awake inhibit was set.
+    for (unsigned fault = 0; fault < 3; ++fault) {
+        busSetup();
+        if (fault == 1) lastMcaReadings.wet = 1;
+        busReview(100, fault ? 5020000 : 5500001, fault == 2 ? 0 : 394000);
+        assert(decision.fault && !control.blocked());
+        if (!fault) assert(decision.busFault == BusFault::OverVoltage);
+        enterSleep();
+        rollbackIcl(500);
+        const bool latched = control.blocked();
+        checkRetiredSleep();
+        wake();
+        busSource();
+        lastMcaReadings.wet = 0;
+        if (!fault) assert(control.busRecovery().fault);
+        busReview(2000);
+        serviceControl(nowMs, true);
+        busReview(2000);
+        serviceControl(nowMs, true);
+        assert(!pbat_le32(packet) && "sleep lost first fault and allowed an ICL raise");
+        assert(latched && control.blocked() && !control.busRecovery().candidate);
+        for (unsigned i = 0; i < 20; ++i) {
+            busReview(2000, 5020000, 394000, i >= 10);
+            assert(!serviceControl(nowMs, true) && control.blocked() && !pbat_le32(packet));
+        }
+        session.contract.connected = 0;
+        serviceControl(nowMs, true);
+        assert(!control.blocked());
+    }
+
+    // Quiesce a probe with either its write or its verification outstanding.
+    for (bool verifying : {false, true}) {
+        busSetup();
+        busTrip();
+        busWait(10000);
+        busWait(2000);
+        busReview(2000);
+        submit(kPropIcl, 500);
+        if (verifying) {
+            respond(500);
+            submit(kPropIcl, 500, true);
+        }
+        uint8_t late[280]{};
+        memcpy(late, packet, 16);
+        pbat_put32(late + 20, pbat_le32(packet + 16));
+        pbat_put32(late + 24, 500);
+        memset(packet, 0, sizeof packet);
+        enterSleep();
+        submit(kPropIcl, 500, true);
+        assert(control.blocked() && control.unanswered() == !verifying);
+        // A late write ACK restarts inspection. An obsolete Verify reply
+        // must never satisfy the new Inspect or promote the old vote.
+        assert(receiveControlLocked(late, sizeof late, ++nowMs) == !verifying);
+        if (!verifying) {
+            memset(packet, 0, sizeof packet);
+            submit(kPropIcl, 500, true);
+        }
+        respond(500);
+        exchange(kPropIcl, 100);
+        exchange(kPropIcl, 100, false, true);
+        checkRetiredSleep();
+        wake();
+        busSource();
+        assert(control.blocked() && control.busRecovery().attempted);
+        for (unsigned i = 0; i < 10; ++i) busWait(2000);
+    }
+
+    // The sleep sequencer already owns the next write when a fault arrives.
+    sleepSample(false);
+    control.syncAfterPump(500);
+    lastMcaReadings.icl = 500;
+    enterSleep();
+    exchange(kPropFcc, 3000);
+    assert(control.isSleepHandover());
+    reportPolicy(McaDecision::inhibit("connector"));
+    rollbackIcl(500);
+    exchange(kPropFcc, 500);
+    checkRetiredSleep();
+    wake();
+    assert(control.blocked());
+}
+
+static void busRecovery() {
+    sleepFaultRace();
+    busSetup();
+    busTrip();
+    busRetry();
+    busReview(2000);
+    assert(!serviceControl(nowMs, true));
+    busReview(2000);
+    exchange(kPropPps, encodePpsWord(9000, 2150));
+
+    // A known voltage transition may sag once. Keep the failed PPS history.
+    busSetup();
+    busReview(2000);
+    busReview(2000);
+    exchange(kPropPps, encodePpsWord(9000, 2150));
+    busReview(100, 4499000);
+    assert(decision.transientBus && decision.busFault == BusFault::UnderVoltage);
+    exchange(kPropIcl, 500, false, true);
+    exchange(kPropIcl, 100);
+    exchange(kPropIcl, 100, false, true);
+    assert(control.blocked() && control.isPpsFailed());
+    exchange(kPropPdFixed, 5000);
+    busRetry();
+    assert(control.isPpsFailed());
+
+    // A fresh wake window can recover, wake itself cannot.
+    busSetup();
+    busTrip();
+    enterSleep();
+    serviceControl(nowMs, true);
+    wake();
+    assert(control.blocked());
+    busSource();
+    busRetry();
+
+    // Manual bypass is admitted only after the 500 mA readback.
+    busSetup();
+    busTrip();
+    busWait(10000);
+    busWait(2000);
+    busReview(2000, 5020000, 394000, true);
+    assert(decision.wantBypass);
+    exchange(kPropIcl, 500);
+    assert(!decision.wantBypass && !decision.askHv() && !decision.next && !decision.fcc);
+    exchange(kPropIcl, 500, false, true);
+    busReview(2000, 5020000, 394000, true);
+    exchange(kPropChgEnable, 0);
+    assert(control.isBypassOwned());
+
+    // A weak adapter recovers without load. A second trip consumes no new vote.
+    busSetup();
+    busTrip();
+    const auto first = control.busRecovery();
+    assert(!strcmp(first.fault, "zero-current") && first.uv == 5020000 && !first.ua &&
+           first.expected == 500 && first.cap && first.seq && first.generation == 1);
+    busRetry();
+    busTrip(4499000, 394000);
+    assert(control.busRecovery().attempted && control.busRecovery().seq == first.seq &&
+           control.busRecovery().uv == first.uv);
+    for (unsigned i = 0; i < 1440; ++i) busWait(2000);
+    control.resetAttach();
+    assert(control.blocked() && control.busRecovery().attempted);
+    auto &c = session.contract;
+    c.connected = c.status_valid = 0;
+    serviceControl(nowMs, true);
+    assert(control.blocked() && control.busRecovery().attempted);
+    c.status_valid = 1;
+    serviceControl(nowMs, true);
+    assert(!control.blocked() && !control.busRecovery().attempted && !control.busRecovery().fault);
+    c.connected = 1;
+    ++c.generation;
+    control.syncAfterPump(500);
+    busTrip();
+    busRetry();
+
+    // Another zero-current sample at 500 mA must not re-arm the budget.
+    busTrip();
+    assert(control.busRecovery().attempted && !control.busRecovery().candidate);
+    for (unsigned i = 0; i < 10; ++i) busWait(2000);
+
+    // A stale or incomplete window never authorizes the probe.
+    for (unsigned test = 0; test < 18; ++test) {
+        busSetup();
+        busTrip();
+        busWait(test == 0 ? 5999 : 10000);
+        if (test == 1) { busWait(4000); continue; }
+        busWait(test == 2 ? 1999 : 2000);
+        if (test == 3) --c.seq;
+        if (test == 4) ++c.generation;
+        if (test == 5) ++c.connector;
+        if (test == 6) ++runtime.events;
+        if (test == 7) {
+            enterSleep();
+            serviceControl(nowMs, true);
+            assert(control.blocked() && !pbat_le32(packet));
+            wake();
+            assert(control.blocked() && !pbat_le32(packet));
+        }
+        busReview(test == 8 ? 5001 : 2000, test == 9 ? 4649999 : 5020000);
+        if (test == 10) raiseUntil = nowMs;
+        if (test == 11) runtime.ticket.id = 123;
+        if (test == 12) runtime.pumpBusy = true;
+        if (test == 13) runtime.sleepHandover = true;
+        if (test == 14) lastMcaReadings.icl = 500;
+        if (test == 15) lastMcaReadings.ua = 0;
+        if (test == 16) lastMcaReadings.uv = 5500001;
+        if (test == 17) decision.ceiling = 499;
+        assert(!serviceControl(nowMs, true) && control.blocked() && !pbat_le32(packet));
+        assert(!control.busReady());
+    }
+
+    busSetup();
+    busTrip();
+    mcaPump.tripGuard(false);
+    busWait(10000);
+    assert(!control.busRecovery().candidate);
+    mcaPump.reviewGuard(lastMcaReadings);
+    for (unsigned i = 0; i < 10; ++i) busWait(2000);
+
+    // Reject a NACK during rollback even if a second floor write succeeds.
+    busSetup();
+    busReview(100, 5020000, 0);
+    exchange(kPropIcl, 500, false, true);
+    exchange(kPropIcl, 100, true);
+    nowMs += 2000;
+    exchange(kPropIcl, 500, false, true);
+    exchange(kPropIcl, 100);
+    exchange(kPropIcl, 100, false, true);
+    for (unsigned i = 0; i < 10; ++i) busWait(2000);
+
+    // A hard veto after rollback must stick even when already clean and idle.
+    for (unsigned test = 0; test < 10; ++test) {
+        busSetup();
+        if (test == 0) busTrip(5500001, 394000);
+        else if (test == 1) busTrip(4499999, 394000);
+        else if (test == 2) busTrip(5020000, 850001);
+        else {
+            busTrip();
+            busWait(10000);
+            if (test == 3) lastHealth.pumpOff = false;
+            if (test == 4) lastHealth.connectorCool[0] = false;
+            if (test == 5) lastMcaReadings.tbat = 52;
+            if (test == 6) lastMcaReadings.wet = 1;
+            if (test == 7) lastHealth.pack[1].tempDeciC = 450;
+            busWait(2000, test == 8 ? 5500001 : 5020000, test == 9 ? 0 : 394000);
+            lastHealth.pumpOff = lastHealth.connectorCool[0] = true;
+            lastMcaReadings.tbat = 30;
+            lastMcaReadings.wet = 0;
+            lastHealth.pack[1].tempDeciC = 300;
+        }
+        assert(!control.busRecovery().candidate);
+        for (unsigned i = 0; i < 10; ++i) busWait(2000);
+    }
+
+    for (unsigned test = 0; test < 3; ++test) {
+        busSetup();
+        busTrip();
+        busWait(10000, 4650000, 500000);
+        busWait(2000, 5500000);
+        busReview(2000);
+        submit(kPropIcl, 500);
+        if (test == 0) respond(0, true); // NACK
+        if (test == 1) {
+            nowMs += 3000;
+            control.expire(nowMs, true);
+            assert(control.unanswered());
+            control.noteDetach();
+            assert(control.blocked() && control.busRecovery().attempted);
+            respond(500); // Late delivery must still be inspected and restored.
+        }
+        if (test == 2) {
+            respond(500);
+            exchange(kPropIcl, 100, false, true); // Bad readback
+        }
+        assert(control.blocked() && control.busRecovery().attempted);
+        if (control.dirty()) {
+            exchange(kPropIcl, 500, false, true);
+            exchange(kPropIcl, 100);
+            exchange(kPropIcl, 100, false, true);
+        }
+        if (test == 1) assert(!control.blocked() && !control.busRecovery().attempted);
+        else for (unsigned i = 0; i < 10; ++i) busWait(2000);
     }
 }
 

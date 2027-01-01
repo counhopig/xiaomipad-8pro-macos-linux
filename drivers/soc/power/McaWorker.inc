@@ -64,7 +64,11 @@ static bool sleepSourceCurrentLocked() {
 static bool receiveControlLocked(const uint8_t *p, unsigned n, uint64_t now) {
     // A pending LowerHv ACK can clear ownership before the first post-stop pass.
     if (runtime.shutdownPending && control.isHvOwned()) runtime.verifyVbus = true;
-    const bool current = control.isSleepHandover() ? sleepSourceCurrentLocked() : floorEvent == runtime.events;
+    // The final stability review grants both Raise and Verify. floorEvent
+    // belongs to rollback reads and may predate this probe by a sleep cycle.
+    const bool current = control.probingBus() ?
+        runtime.running && !runtime.sleepHandover && runtime.events == control.busRecovery().windowEvent :
+        control.isSleepHandover() ? sleepSourceCurrentLocked() : floorEvent == runtime.events;
     const bool quiesced = sleepSourceCurrentLocked() && floorEvent + 1u == runtime.sleepEvent;
     return control.receive(p, n, now, current, quiesced);
 }
@@ -202,7 +206,7 @@ static bool serviceControl(uint64_t now, bool ready) {
             reportPolicy({decision.thermalBypass() ? "temperature" : "hold"});
     };
     discardFailedBypass(); // A reply may have rejected the toggle since the last pass.
-    if (busInput.takeInterruption() && !control.recovering() && !inTransition(now)) {
+    if (busInput.takeInterruption() && !decision.fault && !control.recovering() && !inTransition(now)) {
         if (!session.contract.connected || !session.contract.sink) reportPolicy({"detach"});
         else reportPolicy({"readings"});
     }
@@ -258,7 +262,9 @@ static bool serviceControl(uint64_t now, bool ready) {
             IOLockUnlock(runtime.lock);
         }
     }
-    if (!session.contract.connected) {
+    if (!session.contract.connected && session.contract.linked && !session.contract.quarantined &&
+        !session.contract.connector_event && sm8750_contract_status_fresh(&session.contract, now) &&
+        !mcaPump.ownsVolt() && !mcaPump.switching()) {
         const bool wasBlocked = control.blocked();
         control.noteDetach();
         if (wasBlocked && !control.blocked()) controlChanged = true;
@@ -266,7 +272,8 @@ static bool serviceControl(uint64_t now, bool ready) {
     Sm8750AdspHealth h{};
     sm8750_adsp_health(&h);
     const bool healthy = canIncrease(h);
-    const bool cool = (!control.dirty() && !mcaPump.ownsVolt()) || control.recovering() || coolConnectors();
+    const bool checkCool = control.busRecovery().candidate || control.busRecovery().attempted;
+    const bool cool = (!checkCool && ((!control.dirty() && !mcaPump.ownsVolt()) || control.recovering())) || coolConnectors();
     IOLockLock(runtime.lock);
     // Health checks and lock acquisition can cross a grant, grace or settle deadline.
     now = uptimeMs();
@@ -316,7 +323,19 @@ static bool serviceControl(uint64_t now, bool ready) {
         (control.releasingBypass() || !isFloorWrite(control.targetProp(), control.target())) &&
         (!permit || !decision.buckOffered);
     if (invalidVote && possible) runtime.ticket.until = 0;
-    const bool unsafe = decision.mustWithdraw(inTransition(now), stale) || (invalidVote && !possible);
+    const bool pumpFault = mcaPump.hwFaultLatched() || mcaPump.guardStop();
+    const bool hard = !healthy || !cool || pumpFault || policy.isThermalHold() ||
+                      decision.thermalBypass() || !__builtin_strcmp(decision.reason ? decision.reason : "", "temperature");
+    const bool clear = !stale && !hard && !runtime.sleepHandover && !wakeReset && !holdForPump &&
+                       !runtime.pumpBusy && !mcaPump.ownsVolt() && !runtime.ticket.id && hasLastMcaReadings &&
+                       runtime.events == reviewedEvent && !c.notify_pending && !c.connector_event;
+    const bool transientBus = decision.fresh && decision.transientBus &&
+                              clear && grant && !revoked && now < raiseUntil &&
+                              policy.reviewCurrent(c, reviewedGeneration, reviewedAt, now);
+    const bool retryBus = control.reviewBus(decision, lastMcaReadings, c, lastMcaReadingsAt,
+                                            reviewedEvent, permit, clear, hard || revoked, transientBus);
+    const bool unsafe = (control.blocked() && (control.dirty() || control.probingBus())) ||
+                        decision.mustWithdraw(inTransition(now), stale) || (invalidVote && !possible);
     // An incomplete refresh can replace the verdict but keep the last complete sample.
     const bool recoveryPending = control.recovering() || decision.floorMismatch ||
         (hasLastMcaReadings && (lastMcaReadings.icl != control.expected() || lastMcaReadings.aiclOn > 1));
@@ -346,7 +365,8 @@ static bool serviceControl(uint64_t now, bool ready) {
         const McaSleepTarget target = computeSleepHandover(
             session.contract, readingFresh ? &lastMcaReadings : nullptr,
             healthFresh ? &lastHealth : nullptr, fixed5,
-            online && healthy, cpBootOn && mcaPump.hwFaultLatched(), control.blocked() || recoveryPending,
+            online && healthy, cpBootOn && mcaPump.hwFaultLatched(),
+            control.blocked() || control.probingBus() || decision.fault || recoveryPending,
             pStop, policy.isLimitHeld(), policy.isThermalHold(), bypass, policy.isManualBypassLow(),
             control.isBypassFailed());
         runtime.sleepAllowCharge = target.allowCharge;
@@ -364,10 +384,10 @@ static bool serviceControl(uint64_t now, bool ready) {
         directGaugeRefresh = 0;
     } else if (!sleepMode && !pumpBusy && (control.dirty() || control.busy()) &&
         ((!control.recovering() && unsafe) || revoked || (!online && control.waiting()))) {
-        control.withdraw(now,possible,decision.fault || revoked || !healthy || !cool || !online);
+        control.withdraw(now,possible,decision.fault || revoked || !healthy || !cool || !online,transientBus);
         controlChanged = true;
     } else if (sleepMode && !pumpBusy && control.isSleepHandover() &&
-               (!sleepSourceCurrentLocked() || revoked || lostSink || !healthy || !cool || (!online && control.waiting()))) {
+               (control.blocked() || !sleepSourceCurrentLocked() || revoked || lostSink || !healthy || !cool || (!online && control.waiting()))) {
         control.abortSleepHandover(now,possible,!online || revoked || !healthy || !cool);
         controlChanged = true;
     } else if (control.isPumpOp() && !possible && (revoked || invalidPump || !online)) {
@@ -426,6 +446,18 @@ static bool serviceControl(uint64_t now, bool ready) {
                 control.startPumpOp(opProp, opVal, opWrite, opLen ? opData : nullptr, opLen)) controlChanged = true;
             else mcaPump.cancelPendingOp();
         }
+    }
+    if (retryBus && !control.busy()) {
+        keepAwake(true);
+        IOLockLock(runtime.lock);
+        if (awake && offerStamp.same(pumpStamp()) && runtime.running && !runtime.sleepHandover &&
+            uptimeMs() < raiseUntil && control.retryBus()) {
+            policy.invalidate();
+            decision = {"bus-retry", 500, 0, true};
+            decision.buckOffered = true;
+            controlChanged = true;
+        }
+        IOLockUnlock(runtime.lock);
     }
     if (floorAllowed && grant && now < raiseUntil && hasLastMcaReadings &&
         policy.reviewCurrent(c, reviewedGeneration, reviewedAt, now) && control.syncFloor(now, holdForPump))

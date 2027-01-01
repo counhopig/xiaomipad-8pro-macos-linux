@@ -985,6 +985,11 @@ static void hvConfirmation() {
         assert(review(r, HvKind::None, false, false, 5000).next == 1500);
         auto low = review(r, kind, true, true, 4400);
         assert(!low.safe && low.fault && !strcmp(low.reason, "bus"));
+        assert(low.busFault == BusFault::UnderVoltage && low.transientBus);
+        assert(!review(r, kind, true, false, 4400).transientBus);
+        r.health.pack[1].tempDeciC = 450;
+        assert(!review(r, kind, true, true, 4400).transientBus);
+        r.health.pack[1].tempDeciC = 376;
         selectFixed(r, mv);
         r.c.notify_pending = 1;
         refused(review(r, kind, true, true, mv));
