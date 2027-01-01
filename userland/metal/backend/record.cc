@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <algorithm>
 #include <utility>
 #include "device.h"
 #include "tu_cmd_buffer.h"
@@ -45,10 +46,17 @@ VkCommandBuffer begin(Device *d, VkCommandBufferLevel level, const VkCommandBuff
     return start(d, level, inheritance, false);          // other recorders rely on Turnip keeping the failure until end
 }
 
-void recycle(Device *d, VkCommandBuffer commands) {
+void recycle(Device *d, std::span<const VkCommandBuffer> commands) {
+    if (commands.empty()) return;
     std::lock_guard lock(state(d).commandsMutex);
-    vkFreeCommandBuffers(d->handle, state(d).commands, 1, &commands);
+    while (!commands.empty()) {
+        const auto count = uint32_t(std::min<size_t>(commands.size(), UINT32_MAX));
+        vkFreeCommandBuffers(d->handle, state(d).commands, count, commands.data());
+        commands = commands.subspan(count);
+    }
 }
+
+void recycle(Device *d, VkCommandBuffer commands) { recycle(d, {&commands, 1}); }
 
 void dispatch(VkCommandBuffer commands, const Dispatch &work) {
     tu_cmd_buffer *cmd = tu_cmd_buffer_from_handle(commands);

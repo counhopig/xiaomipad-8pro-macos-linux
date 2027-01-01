@@ -88,7 +88,9 @@ ShaderLink link(ShaderCode *);
 // vkEndCommandBuffer fails; it is null only when the process has none either. It is submitted once.
 VkCommandBuffer beginTransfer(Device *);
 VkCommandBuffer begin(Device *, VkCommandBufferLevel, const VkCommandBufferInheritanceInfo *);
-void recycle(Device *, VkCommandBuffer);               // once its submission is done or abandoned
+// Once the submissions are done or abandoned. Return the whole recording under one command pool lock.
+void recycle(Device *, std::span<const VkCommandBuffer>);
+void recycle(Device *, VkCommandBuffer);
 
 struct Dispatch {
     uint32_t threadsPerThreadgroup[3];
