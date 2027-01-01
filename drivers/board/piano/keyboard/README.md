@@ -17,6 +17,24 @@ using the original pin or the length and SHA-256 in `COMPLETE`. On the
 keyless OS4 desktop, `PianoKeyboard` reached stage 6 and `PianoKeyboardMT`
 bound to `AppleMultitouchTrackpadHIDEventDriver`.
 
+## Tap to click
+
+With `piano-keyboard-tap=1` (default), the plain pointer synthesizes
+left, right and middle clicks for one, two and three fingers. After the
+host negotiates multitouch, macOS handles gestures with two or more
+fingers. The driver holds a single-finger tap for 80 ms after lift so
+a new multitouch claim can cancel it (#295). Emitting pointer motion
+cancels the pending tap to avoid clicking at a new location or during
+a staggered two-finger landing. A primary report with a physical press
+or at least two contact records cancels it even before a split scan
+completes. Physical presses follow normal scan processing without the
+tap delay. A second completed tap commits the first if still pending.
+With `piano-keyboard-mt=0` or before negotiation,
+plain taps and wheel scrolling work without this delay.
+
+Use `piano-keyboard-tap=0` to disable driver-generated taps independently
+of the macOS Clicking setting. Physical clicks still work.
+
 ## Lid and wake
 
 [CoverPower.h](CoverPower.h) gates input on the Hall state. Closing or

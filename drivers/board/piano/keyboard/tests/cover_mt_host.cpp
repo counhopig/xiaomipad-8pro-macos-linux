@@ -565,13 +565,101 @@ static void testMtShortTouches()
     Gesture g;
     CHECK(p.takeGesture(&g) && g.most == fingers);
     if (fingers == 1) {
-      CHECK(!o.frameCount && n == 2 && out[0][0] == 1 && !out[1][0] && g.tap == 1 && p.taps() == 1);
+      CHECK(!o.frameCount && !n && g.tap == 1 && !p.taps());
+      CHECK(p.tapDeadlineMs() == 255 && !p.flushTap(254, 1, out));
+      CHECK(p.flushTap(255, 1, out) == 2 && out[0][0] == 1 && !out[1][0]);
+      CHECK(!p.flushTap(256, 1, out) && p.taps() == 1);
     } else {
       CHECK(!n && !g.tap && !p.taps());
       expectEndSequence(o);
       CHECK(o.frames[0].n == fingers);
     }
   }
+}
+
+// #295: a short single contact ends before the pair is counted. Exercise both finishTouch paths.
+static void testPreScrollLift()
+{
+  wn8030::MtFeatures host;
+  const uint8_t enable[] = {2, 1};
+  CHECK(host.set(2, enable, sizeof enable) && host.session());
+  const Finger a{3, 1200, 800}, b{8, 1700, 800}, up{3, 1200, 800, 4};
+  for (unsigned gap : {47u, 53u, 55u, 61u, 66u, 68u}) for (bool replace : {false, true}) {
+    Pointer p({.mt = true});
+    CoverMtOut o;
+    uint8_t out[2][kPointerBytes];
+    auto send = [&](TouchReport r, unsigned ms) {
+      return p.touch(r.data(), ms, out, &o, host.session());
+    };
+    CHECK(!send(contacts(0, 1, {a}), 100));
+    CHECK(!send(replace ? contacts(0, 2, {up, b}) : kLift, 130));
+    if (!replace) CHECK(!send(contacts(0, 1, {b}), 145));
+    CHECK(!send(contacts(0, 2, {a, b}), 130 + gap));
+    CHECK(o.claimed && o.frameCount == 1 && !o.frames[0].button);
+    CHECK(!send(contacts(0, 2, {{3, 1200, 950}, {8, 1700, 950}}), 205));
+    CHECK(o.claimed && !o.frames[0].button);
+    CHECK(!send(kLift, 230));
+    expectEndSequence(o);
+    CHECK(!p.flushTap(300, host.session(), out) && !p.taps());
+  }
+}
+
+static void testPendingTapMotion()
+{
+  Pointer p({.mt = true});
+  CoverMtOut o;
+  uint8_t out[2][kPointerBytes];
+  auto send = [&](TouchReport r, unsigned ms) { return p.touch(r.data(), ms, out, &o, 1); };
+  CHECK(!send(contacts(0, 1, {{3, 1200, 800}}), 100));
+  CHECK(!send(kLift, 130) && p.tapDeadlineMs() == 210);
+  CHECK(!send(contacts(0, 1, {{8, 1200, 800}}), 150));
+  CHECK(send(contacts(0, 1, {{8, 1500, 800}}), 165) == 1);
+  CHECK(!out[0][0] && le16(out[0] + 1) == 300);
+  CHECK(!p.flushTap(210, 1, out) && !p.taps());
+}
+
+static void testPendingTapSplit()
+{
+  for (unsigned press : {1u, 0u}) {
+    Pointer p({.mt = true});
+    CoverMtOut o;
+    uint8_t out[2][kPointerBytes];
+    auto send = [&](TouchReport r, unsigned ms) { return p.touch(r.data(), ms, out, &o, 1); };
+    CHECK(!send(contacts(0, 1, {{3, 1200, 800}}), 100));
+    CHECK(!send(kLift, 130) && p.tapDeadlineMs() == 210);
+    CHECK(!send(contacts(press, 4, {{1, 900, 800}, {2, 1200, 800}, {3, 1500, 800}}), 209));
+    CHECK(!p.flushTap(210, 1, out) && !p.taps());
+    CHECK(!send(contacts(0, 0, {{4, 1800, 800}}), 212));
+    CHECK(o.claimed && o.frameCount == 1 && o.frames[0].button == press && !p.taps());
+  }
+}
+
+static void testPendingTap()
+{
+  Pointer p({.mt = true});
+  CoverMtOut o;
+  uint8_t out[2][kPointerBytes];
+  const auto one = contacts(0, 1, {{3, 1200, 800}});
+  auto send = [&](TouchReport r, unsigned ms) { return p.touch(r.data(), ms, out, &o, 1); };
+  CHECK(!send(one, 100));
+  CHECK(!send(contacts(0, 3, {{3, 1200, 800, 4}, {8, 1700, 800}, {9, 2100, 800}}), 130));
+  CHECK(o.claimed && !p.tapDeadlineMs() && !p.taps());
+  CHECK(!send(kLift, 150));
+  CHECK(!send(one, 200) && !send(kLift, 230));
+  CHECK(!send(one, 250) && send(kLift, 280) == 2 && out[0][0] == 1 && !out[1][0]);
+  CHECK(p.flushTap(360, 1, out) == 2 && p.taps() == 2);
+  CHECK(!send(one, 400) && !send(kLift, 430));
+  CHECK(send(contacts(1, 1, {{3, 1200, 800}}), 450) == 1 && out[0][0] == 1);
+  CHECK(!p.flushTap(510, 1, out));
+  CHECK(send(kLift, 520) == 1 && !out[0][0]);
+  CHECK(!send(one, 600) && !send(kLift, 630));
+  CHECK(!p.flushTap(710, 3, out) && !p.tapDeadlineMs());
+  CHECK(!send(one, 800) && !send(kLift, 830));
+  p.reset();
+  CHECK(!p.flushTap(910, 1, out) && p.taps() == 2);
+  Pointer disabled({.tap = false, .mt = true});
+  CHECK(!disabled.touch(one.data(), 100, out, &o, 1));
+  CHECK(!disabled.touch(kLift.data(), 130, out, &o, 1) && !disabled.tapDeadlineMs());
 }
 
 static void testQuickScroll()
@@ -637,7 +725,11 @@ static void testTapTravel()
       const unsigned n = pointer.touch(r.data(), 100 + 10 * i, out, &o, session);
       CHECK(pair ? !n : n == unsigned(i > 0));
     }
-    const unsigned n = pointer.touch(kLift.data(), 210, out, &o, session);
+    unsigned n = pointer.touch(kLift.data(), 210, out, &o, session);
+    if (session && !pair) {
+      CHECK(!n);
+      n = pointer.flushTap(290, session, out);
+    }
     const bool tap = step == 25;
     Gesture g;
     CHECK(pointer.takeGesture(&g) && g.travel == (tap ? 150u : 152u));
@@ -1064,6 +1156,10 @@ int main()
   testCoverDescriptor();
   testCoverGeometry();
   testCoverPinch();
+  testPendingTapMotion();
+  testPendingTapSplit();
+  testPendingTap();
+  testPreScrollLift();
   testMtShortTouches();
   testQuickScroll();
   testTapTravel();
