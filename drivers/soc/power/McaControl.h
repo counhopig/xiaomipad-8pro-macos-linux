@@ -434,6 +434,16 @@ inline McaSleepTarget computeSleepHandover(const Sm8750ChargeContract &c, const 
 class McaControl {
     enum Phase { Idle, Raise, Verify, RaiseFcc, SetBypass, AskHv, HvSettle, RenewPps, PumpOp, Inspect, Lower, Confirm, RestoreChg, LowerFcc, LowerHv, SleepFcc, SleepIcl, SleepChg };
     Phase phase = Idle;
+    struct BusRecovery {
+        const char *fault = nullptr;
+        uint64_t at = 0, since = 0, last = 0;
+        unsigned uv = 0, ua = 0, expected = 0, cap = 0, event = 0, seq = 0, generation = 0;
+        unsigned count = 0, lastSeq = 0, source = 0, type = 0, windowEvent = 0, windowGeneration = 0;
+        uint64_t floorAt = 0;
+        HvKind kind = HvKind::None;
+        bool candidate = false, attempted = false, probing = false, writeFailed = false;
+    } bus;
+    void hardFault() { inhibit = true; bus.candidate = false; bus.count = 0; }
     HvKind hvKind = HvKind::None;
     McaPumpStamp qcAsk{};
     uint32_t qcService = 0, qcGeneration = 0, qcType = 0;
@@ -506,6 +516,15 @@ class McaControl {
         inspect(now + 2000);
     }
     void failure(uint64_t now, bool possible) {
+        if (writing()) bus.writeFailed = true;
+        if (bus.candidate || bus.attempted) {
+            hardFault();
+            if (sleepActive) { abortSleepHandover(now, possible, true); return; }
+            if (!recovering() && phase != PumpOp) {
+                withdraw(now, possible, true);
+                return;
+            }
+        }
         if (phase == RaiseFcc) {
             id = 0;
             if (sleepActive) { abortSleepHandover(now, possible, false); return; }
@@ -571,6 +590,78 @@ class McaControl {
         else withdraw(now, possible, true);
     }
 public:
+    const BusRecovery &busRecovery() const { return bus; }
+    // Snapshot the actual review before another status update can replace it.
+    void recordBus(McaDecision &d, const McaReadings &m, const Sm8750ChargeContract &c,
+                   uint64_t now, uint32_t event) {
+        if (d.busFault == BusFault::None) return;
+        if (bus.fault) { d.transientBus = false; return; }
+        bus.fault = busFaultName(d.busFault);
+        bus.at = now;
+        bus.uv = m.uv;
+        bus.ua = m.ua;
+        bus.expected = verified;
+        bus.cap = d.ceiling;
+        bus.kind = hvKind;
+        bus.event = event;
+        bus.seq = c.seq;
+        bus.generation = c.generation;
+    }
+    // Only the worker consumes a complete review. Re-publishing a decision
+    // or servicing a transport callback cannot contribute another sample.
+    bool reviewBus(McaDecision &d, const McaReadings &m, const Sm8750ChargeContract &c,
+                   uint64_t now, uint32_t event, bool current, bool clear, bool hard, bool transientBus) {
+        const bool fresh = d.fresh;
+        d.fresh = false;
+        // Quiesce can win between the review and withdrawal. Latch the
+        // verdict before sleep takes over or an existing rollback finishes.
+        // An unowned floor inspection has its own retry and cooldown.
+        if (!inhibit && d.fault && !transientBus && !floorSync && (dirty() || busy() || sleepDone))
+            hardFault();
+        if ((bus.candidate || bus.attempted) && (hard || (d.fault && (d.busFault == BusFault::None || fresh))))
+            hardFault();
+        if (!bus.candidate) return false;
+        if (!clear || !d.safe || busy() || dirty() || unanswered() || pumpDone ||
+            sleepActive || sleepDone || sleepFault) {
+            bus.count = 0;
+            return false;
+        }
+        if (!fresh) return false;
+        // #284: allow one unloaded probe after 10 s. Require three independent
+        // 5 V readings spanning 4 s with no gap longer than one gauge period.
+        if (!current || !bus.floorAt || now < bus.floorAt || now-bus.floorAt < 10000 ||
+            verified != 100 || m.icl != 100 || m.uv < 4650000 || m.uv > 5500000 ||
+            !m.ua || d.ceiling < 500 || c.seq <= bus.lastSeq) {
+            bus.count = 0;
+            return false;
+        }
+        if (now <= bus.last || now-bus.last > 5000 || event != bus.windowEvent ||
+            c.generation != bus.windowGeneration || c.connector != bus.source || m.type != bus.type)
+            bus.count = 0;
+        bus.windowEvent = event;
+        bus.windowGeneration = c.generation;
+        if (!bus.count) bus.since = now;
+        bus.last = now;
+        bus.lastSeq = c.seq;
+        bus.source = c.connector;
+        bus.type = m.type;
+        ++bus.count;
+        return busReady();
+    }
+    bool busReady() const {
+        return bus.candidate && !bus.attempted && bus.count >= 3 && bus.last-bus.since >= 4000;
+    }
+    bool retryBus() {
+        if (!busReady() || busy() || dirty() || unanswered()) return false;
+        bus.attempted = true;
+        bus.probing = true;
+        bus.candidate = inhibit = false;
+        goal = 500;
+        phase = Raise;
+        dueAt = 0;
+        return true;
+    }
+    bool probingBus() const { return bus.probing; }
     bool isSleepHandover() const { return sleepActive; }
     bool sleepHandedOver() const { return sleepDone; }
     bool sleepFaulted() const { return sleepFault; }
@@ -815,6 +906,7 @@ public:
         resetAttach();
     }
     void resetAttach() {
+        const bool unplugged = detached;
         if (floorSync) finishRecovery();
         floorRetryAt = 0;
         if (!dirty() && !busy()) {
@@ -827,7 +919,7 @@ public:
             bypassFailed = false;
             bypassOwned = false;
             bypassGoal = false;
-            if (!unanswered()) inhibit = false;
+            if (unplugged && !unanswered() && !pumpDone) { inhibit = false; bus = {}; }
             hvKind = HvKind::None;
             ppsWord = 0;
             hvMv = 5000;
@@ -896,7 +988,9 @@ public:
         }
         return false;
     }
-    void withdraw(uint64_t now, bool possible, bool fault) {
+    void withdraw(uint64_t now, bool possible, bool fault, bool transientBus = false) {
+        const bool eligible = transientBus && owned && !inhibit && !bus.attempted && !bus.writeFailed &&
+                              !waiting() && !unanswered() && !pumpDone;
         if (phase == Raise) {
             if (!possible) dropGoal();
             else if (id) late = id;
@@ -926,7 +1020,12 @@ public:
             if (bypassGoal && !possible) bypassOwned = false;
             else bypassOwned = true;
         }
-        inhibit |= fault || unanswered();
+        if (fault || unanswered() || probingBus()) {
+            inhibit = true;
+            bus.candidate = eligible && !unanswered();
+            bus.lastSeq = bus.seq;
+            bus.probing = false;
+        }
         inspect(now);
     }
     bool notSent(uint32_t seq, uint64_t now) {
@@ -1015,6 +1114,12 @@ public:
             failure(now, !rejected);
             return true;
         }
+        // The matching reply retires the request, but a quiesced probe
+        // cannot promote its vote. Inspect the possibly applied 500 mA.
+        if (probingBus() && !sameEvent) {
+            withdraw(now, true, true);
+            return true;
+        }
         // A source change can race even the final sleep ACK. Keep rollback ownership.
         if (sleepActive && !sameEvent) {
             abortSleepHandover(now, true, false);
@@ -1095,7 +1200,7 @@ public:
         }
         else if (phase == Verify) {
             if (ma != goal) withdraw(now, true, true);
-            else { verified = goal; phase = Idle; }
+            else { verified = goal; bus.probing = false; phase = Idle; }
         } else if (!sameEvent) {
             if (!floorSync) inspect(now);
             else if (quiesced) phase = Inspect; // Discard the awake value, keep the pending check.
@@ -1112,8 +1217,10 @@ public:
         } else if (phase == Inspect && ma > 100 && (ma == verified || ma == goal || ma == possibleSleepIcl)) {
             phase = Lower;
         } else {
+            if (bus.candidate) hardFault();
             retry(now);
         }
+        if (bus.candidate && !bus.floorAt && !dirty() && !busy()) bus.floorAt = now;
         return true;
     }
 };

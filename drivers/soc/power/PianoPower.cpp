@@ -428,6 +428,7 @@ static void reportPolicy(McaDecision result, const McaReadings *m = nullptr,
     if (mode == McaMode::Off) return;
     const ChargeRequestSnapshot reqSnap = reqPtr ? *reqPtr : readChargeRequest();
     if (m && hasLastMcaReadings) thermalHistory.review(uptimeMs(), result);
+    if (active() && m) control.recordBus(result, *m, session.contract, uptimeMs(), reviewedEvent);
     if (!m) policy.clearReport();
     if (!result.safe) policy.invalidate();
     if (active() && (control.blocked() || control.recovering())) result.next = 0;
@@ -528,6 +529,15 @@ static void reportPolicy(McaDecision result, const McaReadings *m = nullptr,
             put("Supervised",control.dirty());
             put("Unanswered",control.unanswered());
             put("Inhibited",control.blocked());
+            const auto &bus = control.busRecovery();
+            if (bus.fault) {
+                char line[224];
+                snprintf(line, sizeof(line), "%s uv=%u ua=%u expectedMa=%u capMa=%u mode=%s "
+                         "event=%u seq=%u gen=%u atMs=%llu", bus.fault, bus.uv, bus.ua, bus.expected,
+                         bus.cap, hvKindName(bus.kind), bus.event, bus.seq, bus.generation, (unsigned long long)bus.at);
+                text("FirstBusFault", line);
+                put("BusRecoveryAttempted", bus.attempted);
+            }
             put("BoardCfgDone",mcaPump.boardDone());
             put("BoardCfgTries",mcaPump.boardTries());
             if (control.blocked() && inhibitedBy) text("InhibitedBy",inhibitedBy);

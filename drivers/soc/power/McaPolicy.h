@@ -103,6 +103,18 @@ inline uint32_t encodePpsWord(unsigned mv, unsigned ma) {
     return ((mv / 20u) << 16) | ((ma / 50u) & 0xffffu);
 }
 
+enum class BusFault : uint8_t { None, OverVoltage, OverCurrent, SourceCurrent, UnderVoltage, ZeroCurrent };
+inline const char *busFaultName(BusFault fault) {
+    switch (fault) {
+        case BusFault::OverVoltage: return "overvoltage";
+        case BusFault::OverCurrent: return "overcurrent";
+        case BusFault::SourceCurrent: return "source-current";
+        case BusFault::UnderVoltage: return "undervoltage";
+        case BusFault::ZeroCurrent: return "zero-current";
+        default: return "none";
+    }
+}
+
 struct McaDecision {
     const char *reason;
     unsigned ceiling = 0, next = 0;
@@ -120,6 +132,8 @@ struct McaDecision {
     bool buckOffered = false;
     const char *bypassReason = nullptr;
     bool floorMismatch = false;
+    BusFault busFault = BusFault::None;
+    bool transientBus = false, fresh = false;
     bool thermalBypass() const { return bypassReason && !__builtin_strcmp(bypassReason, "thermal"); }
     bool askHv() const { return askHvKind != HvKind::None; }
     bool mustWithdraw(bool transition, bool interrupted) const {
@@ -251,7 +265,7 @@ class McaPolicy {
         piano_charge_decide(&cfg,&x,&buck,&plan);
     }
 
-    static bool busInRange(const McaReadings &m, unsigned expected, unsigned cap, bool hvActive, bool hvSettling,
+    static BusFault busFault(const McaReadings &m, unsigned expected, unsigned cap, bool hvActive, bool hvSettling,
                            bool allowZeroCurrent = false, unsigned targetMv = 9000) {
         // vSafe5V (4.50..5.50 V), 9 V (7.80..10.20 V), or 12 V fixed PD (10.80..13.20 V), or settle window.
         const unsigned maxMa = expected == 100 ? 500 : expected + 350;
@@ -260,7 +274,16 @@ class McaPolicy {
         const bool vOk = hvSettling ? (m.uv >= 4500000 && m.uv <= (is12 ? 13200000u : 10200000u)) :
                          hvActive   ? (is12 ? (m.uv >= 10800000 && m.uv <= 13200000) : (m.uv >= 7800000 && m.uv <= 10200000)) :
                                       (m.uv >= 4500000 && m.uv <= 5500000);
-        return vOk && (allowZeroCurrent || m.ua) && m.ua <= maxMa*1000 && (!capMa || m.ua <= capMa*1000);
+        if (!vOk && m.uv >= 4500000) return BusFault::OverVoltage;
+        if (m.ua > maxMa*1000) return BusFault::OverCurrent;
+        if (capMa && m.ua > capMa*1000) return BusFault::SourceCurrent;
+        if (!vOk) return BusFault::UnderVoltage;
+        if (!allowZeroCurrent && !m.ua) return BusFault::ZeroCurrent;
+        return BusFault::None;
+    }
+    static bool busInRange(const McaReadings &m, unsigned expected, unsigned cap, bool active, bool settling,
+                           bool allowZero, unsigned targetMv) {
+        return busFault(m, expected, cap, active, settling, allowZero, targetMv) == BusFault::None;
     }
 
     static unsigned fixedOfferMa(HvKind kind, unsigned fixed9, unsigned fixed12) {
@@ -532,7 +555,6 @@ public:
             d.floorMismatch = expected == 100 && m.aiclOn <= 1;
             return d;
         }
-        if (!busInRange(m,expected,cap,hvActive,hvSettling,bypassTolerant,targetMv)) return McaDecision::inhibit("bus");
         // Emergency thermal ceiling (>= 52 C or <= 0 C): withdraw external ICL to 100 mA and restore 0x2003=1.
         bool tempEmergency = m.tbat <= 0 || m.tbat >= 52;
         // JEITA 15..45 C window: outside 15..45 C enters thermal bypass (0x2003=0, keeping external
@@ -546,6 +568,18 @@ public:
             if (p.tempDeciC < 150 || p.tempDeciC >= 450) tempOutOfRange = true;
             if (p.tempDeciC < 170 || p.tempDeciC > 430) tempRecovered = false;
             if (p.tempDeciC >= 420) tempWarm = true;
+        }
+        const auto fault = busFault(m,expected,cap,hvActive,hvSettling,bypassTolerant,targetMv);
+        if (fault != BusFault::None) {
+            auto d = McaDecision::inhibit("bus");
+            d.busFault = fault;
+            d.ceiling = cap;
+            d.fresh = true;
+            d.transientBus = !tempOutOfRange && !thermalFloat && !thermalHold && !chargerPaused &&
+                !m.otg && !m.verify && !stop && !bypassTolerant &&
+                (fault == BusFault::ZeroCurrent ||
+                 (hvSettling && m.uv && m.ua && fault == BusFault::UnderVoltage));
+            return d;
         }
         if (tempEmergency) {
             thermalHold = true;
@@ -613,6 +647,7 @@ public:
         if (tempWarm && desiredFcc > 1500u) desiredFcc = 1500u;
         auto eligible = [&](const char *reason, unsigned next = 0, HvKind askKind = HvKind::None, uint32_t ppsW = 0) {
             McaDecision d{reason,cap,next,true,false,object,rating};
+            d.fresh = true;
             d.fixed12Object = object12;
             d.fixed12Ma = rating12;
             d.askHvKind = askKind;

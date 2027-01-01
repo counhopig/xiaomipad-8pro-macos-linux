@@ -2611,6 +2611,7 @@ int main() {
         stagedCv(mode);
     testCtrl2Glitches();
     worker::assertionLifetime();
+    worker::busRecovery();
     worker::offlineBoardWriteTimeout();
     worker::shutdownSession();
     worker::bypassFailures();
