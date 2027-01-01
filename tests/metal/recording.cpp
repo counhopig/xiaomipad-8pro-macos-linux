@@ -40,6 +40,7 @@ using os_unfair_lock = int;
 constexpr int OS_UNFAIR_LOCK_INIT = 0, MTLCommandBufferErrorOutOfMemory = 1;
 struct AdrenoEvent { int _event; };
 namespace adreno {
+struct tu_darwin_closes { ~tu_darwin_closes() {} };
 struct PoolMutex {
     int acquisitions = 0;
     bool held = false;
@@ -211,7 +212,18 @@ void check(Mode mode, int count, bool sample, bool ran, bool mesh) {
     assert(bool(r.failure()) == (ran && mesh));
     assert(!uses && !r.meshMemory && r.upkeep.released && r.hazards.cleared && r.segments().empty());
 }
+// Mirror the long-stream backend batch. finishRelease checks the guard and free counts.
+static void mixedBatch() {
+    AdrenoDevice device;
+    Upkeep upkeep;
+    upkeep.begin(&device);
+    upkeep._commands = {new tu_cmd_buffer, nullptr, new tu_cmd_buffer, new tu_cmd_buffer, nullptr, new tu_cmd_buffer};
+    upkeep.release();
+    assert(upkeep.released);
+}
+
 int main() {
+    mixedBatch();
     emptyCommit(false);
     emptyCommit(true);
     for (Mode mode : {Classic, Silent, Feedback})

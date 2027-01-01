@@ -3,6 +3,7 @@
 #include "tu_knl_darwin.h"
 
 #include <algorithm>
+#include <new>
 #include <vector>
 
 #include "tu_cs.h"
@@ -73,11 +74,42 @@ static VkResult bo_map(struct tu_device *dev, struct tu_bo *bo, void *) {
     return bo->map ? VK_SUCCESS : vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
 }
 
+// Reuse the dead BO's allocation so even a long stream can be retired without allocating.
+struct tu_darwin_closes::Pending {
+    GpuHandle handle;
+    tu_device *device;
+    Pending *next;
+};
+
+static thread_local tu_darwin_closes *closing;
+
+tu_darwin_closes::tu_darwin_closes() : previous(closing) { closing = this; }
+
+tu_darwin_closes::~tu_darwin_closes() {
+    closing = previous;
+    while (first) {
+        Pending *item = first;
+        first = item->next;
+        kernel::call(GpuMethodClose, item->handle);
+        vk_free(&item->device->vk.alloc, item);
+    }
+}
+
 static void bo_finish(struct tu_device *dev, struct tu_bo *bo) {
     if (!p_atomic_dec_zero(&bo->refcnt))
         return;
-    if (!bo->lazy)
-        kernel::call(GpuMethodClose, GpuHandle{tu_darwin_handle(bo)});
+    if (!bo->lazy) {
+        const GpuHandle handle{tu_darwin_handle(bo)};
+        if (closing) {
+            using Pending = tu_darwin_closes::Pending;
+            static_assert(sizeof(Pending) <= sizeof(tu_bo) && alignof(Pending) <= alignof(tu_bo));
+            auto *item = new (bo) Pending{handle, dev, nullptr};
+            *closing->tail = item;
+            closing->tail = &item->next;
+            return;
+        }
+        kernel::call(GpuMethodClose, handle);
+    }
     vk_free(&dev->vk.alloc, bo);
 }
 
