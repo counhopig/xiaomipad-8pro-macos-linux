@@ -83,7 +83,7 @@ MTLRegion rowOf(NSRange range) { return MTLRegionMake2D(range.location, 0, range
     Recording::Times whole = {UINT64_MAX, 0};
     for (const auto &one : _recordings) {
         const auto [start, end] = one->finish(ran);
-        whole = {std::min(whole.start, start), std::max(whole.end, end)};
+        if (_feedback) whole = {std::min(whole.start, start), std::max(whole.end, end)};
         error = error ?: one->failure();
     }
     if (!_feedback) return;
@@ -155,7 +155,9 @@ static AdrenoMemory *memoryOf(id<MTLDrawable> drawable) {
     for (NSUInteger i = 0; i < count; i++) all.push_back(std::move(((AdrenoCommandBuffer4 *)commandBuffers[i])->_recorded));
     recordOpenPasses(all);
     for (const auto &one : all) commit->_recordings.push_back(std::move(one->recording));
-    if (all.empty()) commit->_recordings.push_back(std::make_unique<Recording>(_device));      // whose end the feedback still tells
+    if (all.empty()) commit->_recordings.push_back(std::make_unique<Recording>(_device, Recording::Timing::Deferred));
+    if (commit->_feedback)
+        for (const auto &one : commit->_recordings) one->requestFeedback();
     [self submit:commit];
 }
 

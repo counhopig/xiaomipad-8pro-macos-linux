@@ -10,7 +10,7 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
     return [NSError errorWithDomain:MTLCommandBufferErrorDomain code:code userInfo:@{NSLocalizedDescriptionKey: text}];
 }
 
-Recording::Recording(AdrenoDevice *device) : device(device) { upkeep.begin(device); }
+Recording::Recording(AdrenoDevice *device, Timing timing) : device(device), _timing(timing) { upkeep.begin(device); }
 Recording::~Recording() = default;
 
 VkCommandBuffer Recording::commands() {
@@ -19,11 +19,30 @@ VkCommandBuffer Recording::commands() {
     if (commands) return commands;
     commands = adreno::begin(device->_gpu, VK_COMMAND_BUFFER_LEVEL_PRIMARY, nullptr);
     upkeep.retain(commands);
-    if (!_times.contents) {
+    if (_timing == Timing::Classic && !_times.contents) {
         _times = upkeep.allocate(sizeof(Times));
         adreno::writeTimestamp(commands, _times.address, false);
     }
     return commands;
+}
+
+// Metal 4 can encode the entire buffer before preCommit tells us whether anyone needs the times.
+// Put the start read before the first primary, after its call and waits, in the same submission.
+// Signals stay with the work. No primary means finish uses its usual host-time fallback.
+void Recording::requestFeedback() {
+    for (auto it = _segments.begin(); it != _segments.end(); ++it) {
+        if (!it->commands) continue;
+        Segment start = {};
+        start.call = it->call;
+        it->call = nil;
+        start.waits.swap(it->waits);
+        start.commands = adreno::begin(device->_gpu, VK_COMMAND_BUFFER_LEVEL_PRIMARY, nullptr);
+        upkeep.retain(start.commands);
+        _times = upkeep.allocate(sizeof(Times));
+        adreno::writeTimestamp(start.commands, _times.address, false);
+        _segments.insert(it, std::move(start));
+        return;
+    }
 }
 
 void Recording::step(adreno::Step step, uint64_t record, uint32_t width, uint32_t height, std::initializer_list<AdrenoMemory *> read,
@@ -99,7 +118,7 @@ void Recording::close() {
     VkCommandBuffer last = VK_NULL_HANDLE;
     for (const Segment &segment : _segments)
         if (segment.commands) last = segment.commands;
-    if (last) adreno::writeTimestamp(last, _times.address + offsetof(Times, end), true);
+    if (last && _times.contents) adreno::writeTimestamp(last, _times.address + offsetof(Times, end), true);
     else if (_segments.empty()) _segments.emplace_back();
     // What later command buffers find in memory is what this one left there, so no hazard reaches from one into the next.
     Barrier everything;

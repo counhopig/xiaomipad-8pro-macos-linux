@@ -16,7 +16,7 @@ struct OpenPass {
 };
 
 struct Recorded {
-    explicit Recorded(AdrenoDevice *device) : recording(std::make_unique<Recording>(device)) {}
+    explicit Recorded(AdrenoDevice *device) : recording(std::make_unique<Recording>(device, Recording::Timing::Deferred)) {}
 
     std::unique_ptr<Recording> recording;
     OpenPass head, tail;                               // what resumes an earlier command buffer's pass, and what a later one resumes
