@@ -75,6 +75,9 @@ enum : uint32_t {
 };
 class NativeAdrenoRing final {
 public:
+    struct Frame {unsigned ibs,separators;};
+    struct Counts {uint64_t published,resets,ibs,separators,nops,sameContextOutstandingAtEnqueue;};
+    const Counts &counts() const {return counts_;}
     enum class Pass {Normal,First,Resume};
 private:
     NativeAdrenoRingIo io_{};
@@ -87,6 +90,8 @@ private:
     uint32_t next_=0,given_=0,issued_=0;                 /* given_: the write pointer the CP has */
     bool attached_=false,poisoned_=false,reset_pending_=false;
     uint32_t context_=0;
+    Counts counts_{};
+    bool previous_ib_=false;
     IOReturn poison();
     IOReturn resetRing();
     IOReturn writeFencedWord(uint32_t reg,uint32_t value,uint32_t dropped,Pass pass);
@@ -95,7 +100,7 @@ private:
     IOReturn emitPrologue(uint32_t at,bool reset,uint32_t wait,uint32_t *end);
     IOReturn emitFence(uint32_t at,uint32_t seqno,uint32_t *end);
     IOReturn emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end);
-    IOReturn submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,int kind,bool notify=true);
+    IOReturn submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,int kind,bool notify=true,Frame frame={0,0});
 public:
     NativeAdrenoRing()=default;
     NativeAdrenoRing(const NativeAdrenoRing &)=delete;
@@ -112,7 +117,7 @@ public:
     IOReturn submit(const uint32_t *words,size_t word_count,uint32_t *fence);
     /* User command buffers: Linux a7xx_submit() framing (BR/BV threads, CCU invalidates, BV timestamp, BR wait) and, on a
      * context change, the A8XX context entry of a6xx_set_pagetable() with both SRAM init writes and the 0x19F wait. */
-    IOReturn submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence,bool notify=true);
+    IOReturn submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence,Frame frame,bool notify=true);
     /* For the user words, in front of an IB that begins a command buffer and is not the first; returns how many words it wrote. */
     size_t between(uint32_t *words) const;
     /* Packets without a timestamp fence (CP_ME_INIT, CP_SET_SECURE_MODE: KGSL/Linux spin on RPTR == WPTR instead). wptr

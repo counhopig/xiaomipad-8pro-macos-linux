@@ -16,6 +16,16 @@ enum : size_t {GpuMaxIbs=(GpuMaxInput-sizeof(GpuSubmit))/sizeof(GpuIb)};
 class GpuRings {
 public:
     enum : unsigned {Desktop,Count=4};
+    /* Lifetime totals, including publications later lost to recovery. Enqueue adjacency says nothing about execution order. */
+    struct Diagnostics {
+        struct Frames {
+            uint64_t published,resets,ibs,separators,nops,sameContextOutstandingAtEnqueue;
+        } frames[Count];
+        uint64_t contentions,desktopToApp,appToDesktop,busyDepartures,idleDepartures,protectedTurns;
+        uint64_t maxWaitNs,maxSwitchNs;
+    };
+    /* Serialized with placement by the device mutex. */
+    virtual Diagnostics diagnostics()=0;
     /* The next job of the ring, its number in seq. It runs with the state of the context, a program's own, and without IBs it is only the
      * number. kIOReturnBusy: the ring is full for now. One thread at a time, the GPU held awake. */
     virtual IOReturn submit(unsigned ring,uint32_t context,const GpuIb *ibs,unsigned count,uint32_t *seq)=0;

@@ -239,15 +239,15 @@ IOReturn NativeAdrenoRing::submit(const uint32_t *words,size_t word_count,uint32
 {
     return submitWords(words,word_count,fence,RingFenceKernel);
 }
-IOReturn NativeAdrenoRing::submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence,bool notify)
+IOReturn NativeAdrenoRing::submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence,Frame frame,bool notify)
 {
-    return submitWords(words,word_count,fence,RingFenceFramed,notify);
+    return submitWords(words,word_count,fence,RingFenceFramed,notify,frame);
 }
 IOReturn NativeAdrenoRing::submitRaw(const uint32_t *words,size_t word_count,uint32_t *wptr)
 {
     return submitWords(words,word_count,wptr,RingFenceNone);
 }
-IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,int kind,bool notify)
+IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,int kind,bool notify,Frame frame)
 {
     if(!fence || !words || !word_count)return kIOReturnBadArgument;
     *fence=0;
@@ -266,6 +266,8 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
     if(rptr>=size_words)return poison();               /* an impossible read pointer: the CP or the memory is lost */
     const uint32_t used=(next_-rptr)&mask;
     if(word_count+extra+NativeAdrenoRingGapWords>size_words-used)return kIOReturnBusy;
+    // Only sample the previous IB job's shared timestamp, before publishing its successor.
+    const bool adjacent=frame.ibs && previous_ib_ && !reset && int32_t(issued_-completed())>0;
     uint32_t at=next_;
     IOReturn status=framed?emitPrologue(at,reset,issued_,&at):kIOReturnSuccess;
     if(status)return status;
@@ -278,6 +280,15 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
     if(reset)reset_pending_=false;
     __atomic_store_n(&next_,end,__ATOMIC_RELEASE);     /* first: whoever sees the number finds its words */
     if(kind!=RingFenceNone)__atomic_store_n(&issued_,seq,__ATOMIC_RELEASE);
+    previous_ib_=frame.ibs!=0;
+    if(framed) {
+        ++counts_.published;
+        counts_.resets+=reset;
+        counts_.ibs+=frame.ibs;
+        counts_.separators+=frame.separators;
+        counts_.nops+=!frame.ibs;
+        counts_.sameContextOutstandingAtEnqueue+=adjacent;
+    }
     *fence=kind==RingFenceNone?end:seq;
     return notify?io_.more(io_.more_cookie):kIOReturnSuccess;
 }
@@ -322,7 +333,7 @@ IOReturn NativeAdrenoRing::resetRing()
     __atomic_store_n(&fence_[A830_MEMPTRS_BV_RPTR/4],0u,__ATOMIC_RELAXED);
     __atomic_store_n(&fence_[NativeAdrenoRingFenceBvOffset/4],issued_,__ATOMIC_RELAXED);
     __atomic_store_n(&fence_[A830_MEMPTRS_FENCE/4],issued_,__ATOMIC_RELEASE);
-    next_=given_=0;reset_pending_=true;
+    next_=given_=0;reset_pending_=true;previous_ib_=false;
     __atomic_store_n(&poisoned_,false,__ATOMIC_RELEASE);
     return kIOReturnSuccess;
 }

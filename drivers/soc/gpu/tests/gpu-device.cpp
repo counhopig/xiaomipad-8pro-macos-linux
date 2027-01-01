@@ -1626,7 +1626,7 @@ static void switching()
         const GpuIb ib=ibs.try_emplace(tag,ibs.count(tag)?ibs[tag]:a.ib(tag)).first->second;
         uint32_t words[4]={0,uint32_t(ib.iova),uint32_t(ib.iova>>32),ib.dwords},seq;
         CHECK(AdrenoPM4Type7(A8XX_PM4_CP_INDIRECT_BUFFER,3,words)==AdrenoPM4Success);
-        return rings[ring].submitFramed(words,4,&seq);
+        return rings[ring].submitFramed(words,4,&seq,{1,0});
     };
     const auto done=[&](Tags tags) {
         const bool same=rig.ran==tags && !rig.onRing() && rings.retired()==rings.submitted();
