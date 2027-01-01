@@ -87,9 +87,46 @@ IOReturn NativeAdrenoSmmuContext::flush(uint64_t iova,uint64_t bytes)
 {
     enum : unsigned {Budget=262144};                   /* TLBSTATUS reads before the SMMU is given up */
     const uint64_t offset=report_.context_offset;
-    return (bytes && bytes<=uint64_t(ArmSmmu4KTlbPageLimit)*4096?
-        ArmSmmu4KSyncContextTlbPages(programmer_.io,offset,config_.asid,iova,bytes,Budget):
-        ArmSmmu4KSyncContextTlb(programmer_.io,offset,config_.asid,Budget))?kIOReturnIOError:kIOReturnSuccess;
+    /* Count only the kit's existing callbacks, including partial transactions. Its only 64-bit stores here are TLBIVAL,
+     * its only reads TLBSTATUS. The first status read is not a retry. Keep the kit's validation of missing callbacks. */
+    struct Transaction {
+        const ArmSmmu4KIo *io;
+        unsigned writes=0,reads=0;
+        bool sync=false,asid=false;
+    } tx{programmer_.io};
+    ArmSmmu4KIo io{};
+    io.cookie=&tx;io.register_bytes=tx.io->register_bytes;
+    if(tx.io->barrier)io.barrier=[](void *p) {
+        auto &t=*static_cast<Transaction *>(p);
+        return t.io->barrier(t.io->cookie);
+    };
+    if(tx.io->write64)io.write64=[](void *p,size_t at,uint64_t value) {
+        auto &t=*static_cast<Transaction *>(p);
+        ++t.writes;
+        return t.io->write64(t.io->cookie,at,value);
+    };
+    if(tx.io->write32)io.write32=[](void *p,size_t at,uint32_t value) {
+        auto &t=*static_cast<Transaction *>(p);
+        if(value==UINT32_MAX)t.sync=true;              /* TLBSYNC, unlike the 16-bit ASID */
+        else t.asid=true;
+        return t.io->write32(t.io->cookie,at,value);
+    };
+    if(tx.io->read32)io.read32=[](void *p,size_t at,uint32_t *value) {
+        auto &t=*static_cast<Transaction *>(p);
+        ++t.reads;
+        return t.io->read32(t.io->cookie,at,value);
+    };
+    const auto status=bytes && bytes<=uint64_t(ArmSmmu4KTlbPageLimit)*4096?
+        ArmSmmu4KSyncContextTlbPages(&io,offset,config_.asid,iova,bytes,Budget):
+        ArmSmmu4KSyncContextTlb(&io,offset,config_.asid,Budget);
+    maintenance_.ranges+=tx.writes!=0;
+    maintenance_.asids+=tx.asid;
+    maintenance_.writes+=tx.writes;
+    maintenance_.syncs+=tx.sync;
+    const unsigned retries=tx.reads?tx.reads-1:0;
+    maintenance_.retries+=retries;
+    if(retries>maintenance_.maxRetries)maintenance_.maxRetries=retries;
+    return status?kIOReturnIOError:kIOReturnSuccess;
 }
 IOReturn NativeAdrenoSmmuContext::walk(GpuSpace &space)
 {
@@ -113,5 +150,5 @@ IOReturn NativeAdrenoSmmuContext::walk(GpuSpace &space)
         [](void *self,uint64_t physical) {
             auto *const c=static_cast<NativeAdrenoSmmuContext *>(self);
             return c->awake([&] {return c->programmer_.discard(c->programmer_.cookie,c->bank_,physical);});
-        }});
+        }},&maintenance_);
 }

@@ -76,6 +76,7 @@ struct Pages {
     std::vector<uint64_t> physical;
     unsigned wired=0;
     bool read_only=false,contiguous=false,refused=false;   /* refused: nobody can wire them */
+    std::function<void()> preparing;                   /* once, on entry to prepare */
     std::function<void()> unwired;                     /* once, right after the last holder let go */
     IOOptionBits purge=kIOMemoryPurgeableNonVolatile;
     explicit Pages(size_t size):bytes(static_cast<uint8_t *>(std::aligned_alloc(Page,size))),physical(size/Page)
@@ -124,6 +125,7 @@ public:
     }
     IOReturn prepare(IODirection d=kIODirectionNone)
     {
+        if(pages->preparing)std::exchange(pages->preparing,nullptr)();
         if(pages->refused)return kIOReturnNoMemory;
         if(pages->read_only && (d?d:direction_)!=kIODirectionOut)return kIOReturnNotWritable;
         ++pages->wired;

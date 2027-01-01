@@ -227,6 +227,36 @@ static void surfaces()
     CHECK(rig.lines.size()==3 && rig.lines.back().ends_with("nobody's[0]"));
 }
 
+static void arrivalPhases()
+{
+    GpuTime time;
+    Rig rig(2*Page);
+    Client server(rig,"server",true),app(rig);
+    Pages &first=*Rig::surface(7,Page,{&server.task})->memory->pages;
+    Pages &second=*Rig::surface(8,2*Page,{&app.task})->memory->pages;
+    const auto s=server.import(7);
+    app.import(8);
+    first.preparing=[&] {
+        HostAdvance(5000000);
+        CHECK(!rig.device.closeHandle(server.c,s.handle));
+    };
+    /* The second charge must sweep the closed first surface to fit. */
+    first.unwired=[] {HostAdvance(3000);};
+    HostAdvance(1000);
+    rig.settle();
+    CHECK(second.wired);
+    char text[4096];
+    for(unsigned i=0;i<2;++i) {
+        CHECK(rig.device.describe(text,sizeof text)<sizeof text-1);
+        CHECK(strstr(text,"arrival ns total/max: queue 5002000/5001000 charge 3000/3000 wire 5000000/5000000 map 0/0 scan 0/0"));
+        CHECK(strstr(text,"pins first 2 rewired 0 render asks 1 cold jobs 0 failed 0 skipped 0"));
+        CHECK(strstr(text,"TLB ranges 1 ASIDs 0 TLBIVAL 1 TLBSYNC 1 retries 0 max 0 NotReady 0 settled 0"));
+    }
+    char tiny[3]={'x','x','x'};
+    CHECK(!rig.device.describe(tiny,0) && tiny[0]=='x');
+    CHECK(rig.device.describe(tiny,2)==1 && !tiny[1] && tiny[2]=='x');
+}
+
 /* No program waits while a surface's pages come and go: its jobs do. */
 static void surfacePages()
 {
@@ -264,10 +294,20 @@ static void surfacePages()
     a.submit(q.handle,{{a.ib(5)}});
     rig.run();
     CHECK((rig.ran==Tags{2,1,3,5}) && a.slot(q.fault_slot)==3 && a.slot(q.value_slot)==4 && rig.lines.size()==1);
+    char text[4096];
+    rig.device.describe(text,sizeof text);
+    CHECK(strstr(text,"pins first 2 rewired 2 render asks 0 cold jobs 3 failed 1 skipped 1"));
+    /* These phases do not advance the manual clock. Check the running clock with real pending jobs. */
+    const char *map=strstr(text," map ");
+    unsigned long long total=0,peak=0,scan=0,longest=0;
+    CHECK(map && std::sscanf(map," map %llu/%llu scan %llu/%llu",&total,&peak,&scan,&longest)==4);
+    CHECK(total>=peak && peak && scan>=longest && longest);
     pages.refused=false;
     a.submit(q.handle,{{a.ib(6)},uses});
     rig.run();
     CHECK(rig.ran.back()==6 && a.slot(q.fault_slot)==3);
+    rig.device.describe(text,sizeof text);
+    CHECK(strstr(text,"pins first 2 rewired 3 render asks 0 cold jobs 4 failed 1 skipped 1"));
     /* The program goes before they came. */
     for(int i=0;i<3;++i) {rig.device.tick();rig.settle();}
     a.submit(q.handle,{{a.ib(7)},uses});
@@ -1804,7 +1844,7 @@ static void switching()
 int main()
 {
     std::setvbuf(stdout,nullptr,_IONBF,0);
-    memory();closing();imports();budget();smallBudgets();purgeable();purgeRace();surfaces();surfacePages();
+    memory();closing();imports();budget();smallBudgets();purgeable();purgeRace();surfaces();arrivalPhases();surfacePages();
     order();surfaceOrder();promises();governor();limits();fairness();shares();desktop();desktopBacklog();awaited();across();zeros();cpuLocks();surfacePurge();waiting();sharedEvents();dying();
     recoveryOfQueues();skippedWriter();recoveryLimits();recovery();recoveryOfBoth();endless();lostWriters();asleep();recovering();refusals();clocks();ringPublication();switching();
     abandonedRings();lateFence();

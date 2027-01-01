@@ -60,6 +60,7 @@ struct GpuSurface {
     void *watch=nullptr;
     uint32_t handles=0,jobs=0;                         /* unfinished jobs that name it, and one while its pages are Asked or Leaving */
     GpuSurfacePages pages=GpuSurfacePages::Cold;
+    bool ever_pinned=false;
     bool for_render_server=false;                      /* it asked for them, too */
     uint32_t idle_since=0;                             /* the tick its last job ended in */
     uint64_t asked=0;                                  /* when its pages were asked for */
@@ -173,6 +174,19 @@ private:
     GpuConnection *connections_=nullptr;
     GpuSurface *surfaces_=nullptr;
     GpuSurface *asked_=nullptr,**asked_last_=&asked_;  /* in the order they were asked for */
+    /* Lifetime totals under lock_. Failed arrivals contribute only the phases reached. */
+    struct Phase {
+        uint64_t total=0,longest=0;
+        void add(uint64_t elapsed) {
+            const uint64_t ns=GpuAbsToNs(elapsed);
+            total+=ns;
+            if(ns>longest)longest=ns;
+        }
+    };
+    struct {
+        Phase queue,charge,wire,map,scan;
+        uint64_t first=0,rewired=0,render=0,cold=0,failed=0,skipped=0;
+    } residency_;
     GpuTimes submits_,arrivals_;                       /* of a submission's call; from asking for a surface's pages until they are the GPU's */
     uint32_t longest_[3]={};                           /* the longest submission's parts, us: its place in the line, the marks, the ring */
     uint32_t next_id_=1,ticks_=0,probed_=0,faults_=0;
@@ -206,7 +220,6 @@ private:
     void destroy(GpuBuffer *);
     IOReturn importSurface(GpuConnection *,void *task,uint32_t id,GpuBoCreated *);
     void askLocked(GpuSurface *,bool render_server);
-    IOReturn pin(GpuSurface *);
     void unpin(GpuSurface *);
     void destroy(GpuSurface *);
     static GpuJob *newJob(size_t ibs,size_t surfaces,size_t waits,size_t signals,size_t ranges=0);

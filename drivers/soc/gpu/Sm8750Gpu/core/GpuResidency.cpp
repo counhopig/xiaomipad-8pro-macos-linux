@@ -275,20 +275,46 @@ void GpuDevice::work()
             if(!(asked_=s->next_asked))asked_last_=&asked_;
             render_server=s->for_render_server;
         }
+        const uint64_t dequeued=GpuNow();
         IOReturn status=charge(s->memory.bytes(),render_server);
-        if(!status && (status=pin(s)))refund(s->memory.bytes());
+        const uint64_t charged=GpuNow();
+        uint64_t wired=charged,mapped=charged;
+        if(!status) {
+            status=s->memory.wire();
+            mapped=wired=GpuNow();
+            if(!status) {
+                status=config_.space->map(&s->range,s->memory,kSharedPages);
+                mapped=GpuNow();
+                if(status)s->memory.unwire();
+            }
+            if(status)refund(s->memory.bytes());
+        }
         {
             GpuHeld held(lock_);
             s->pages=status?GpuSurfacePages::Cold:GpuSurfacePages::Wired;
             s->for_render_server=false;
             if(!status)surface_bytes_+=s->memory.bytes();
             unsigned lost=0;
+            const uint64_t scan=GpuNow();
             scheduler_.eachPending([&](GpuJob *job) {
                 for(unsigned i=0;i<job->surfaces;++i)if(job->surface()[i]==s) {
                     --job->cold;
                     if(status) {lost+=!job->skipped;job->skipped=true;}
                 }
             });
+            auto &r=residency_;
+            r.scan.add(GpuNow()-scan);
+            r.queue.add(dequeued-s->asked);
+            r.charge.add(charged-dequeued);
+            r.wire.add(wired-charged);
+            r.map.add(mapped-wired);
+            r.render+=render_server;
+            r.skipped+=lost;
+            if(status)++r.failed;
+            else {
+                if(s->ever_pinned)++r.rewired;
+                else {++r.first;s->ever_pinned=true;}
+            }
             if(lost) {
                 char line[96];
                 snprintf(line,sizeof line,"a surface's pages cannot be the GPU's (%#x): skipped %u jobs",unsigned(status),lost);
@@ -301,12 +327,6 @@ void GpuDevice::work()
         drive();
     }
     drive();
-}
-IOReturn GpuDevice::pin(GpuSurface *s)
-{
-    IOReturn status=s->memory.wire();
-    if(!status && (status=config_.space->map(&s->range,s->memory,kSharedPages)))s->memory.unwire();
-    return status;
 }
 void GpuDevice::unpin(GpuSurface *s)
 {

@@ -14,6 +14,11 @@ struct GpuRange {
 };
 struct GpuAccess {unsigned permissions;bool cached;};  /* ArmSmmu4KRead...; cached: write-back, snooping the CPU's caches */
 
+struct GpuTlbStats {
+    uint64_t ranges=0,asids=0,writes=0,syncs=0,retries=0,maxRetries=0;
+    uint64_t notReady=0,settled=0;
+};
+
 struct GpuSpaceConfig {
     unsigned input_bits,output_bits;
     uint64_t bytes;                                    /* the space is [0, bytes) */
@@ -26,7 +31,8 @@ public:
     GpuSpace(const GpuSpace &)=delete;
     GpuSpace &operator=(const GpuSpace &)=delete;
     IOReturn prepare(const GpuSpaceConfig &,uint64_t *root);
-    IOReturn attach(const GpuWalker &);
+    IOReturn attach(const GpuWalker &,const GpuTlbStats *maintenance=nullptr);
+    GpuTlbStats tlbStats();
 
     /* The lowest free addresses of the pool, 64 KiB aligned and never across a 4 GiB line, which the firmware cannot fetch over. Refused
      * when less than kept would be left. */
@@ -68,6 +74,8 @@ private:
     size_t chunk_count_=0,free_pages_=0;
     uint64_t free_head_=0;                             /* free table pages, linked through their first word */
     GpuWalker walker_{};
+    const GpuTlbStats *maintenance_=nullptr;           /* same lifetime and serialization as walker_ */
+    uint64_t not_ready_=0,settled_=0;
     GpuMemory nothing_;                                /* the page of zeros that hollow ranges have everywhere */
     GpuAccess nothing_access_{};
     bool attached_=false,dead_=false,stale_=false;
