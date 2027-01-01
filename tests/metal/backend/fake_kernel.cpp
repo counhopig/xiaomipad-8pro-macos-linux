@@ -16,6 +16,7 @@ namespace fake {
 struct Event { uint32_t slot; unsigned uses; };
 
 std::vector<Job> jobs;
+thread_local std::function<void(uint64_t)> beforeClose;
 unsigned calls[GpuMethodCount];
 uint64_t budget = UINT64_MAX;
 bool refuseSubmit;
@@ -297,6 +298,8 @@ kern_return_t IOServiceClose(io_connect_t) { return KERN_SUCCESS; }
 kern_return_t IOConnectCallMethod(io_connect_t connection, uint32_t selector, const uint64_t *, uint32_t scalars, const void *in, size_t inBytes,
                                   uint64_t *, uint32_t *, void *out, size_t *) {
     assert(connection == 7 && !scalars && selector < GpuMethodCount);
+    if (selector == GpuMethodClose && fake::beforeClose)
+        fake::beforeClose(static_cast<const GpuHandle *>(in)->handle);
     return fake::call(selector, static_cast<const char *>(in), inBytes, out);
 }
 

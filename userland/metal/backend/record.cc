@@ -48,6 +48,7 @@ VkCommandBuffer begin(Device *d, VkCommandBufferLevel level, const VkCommandBuff
 
 void recycle(Device *d, std::span<const VkCommandBuffer> commands) {
     if (commands.empty()) return;
+    tu_darwin_closes closes;                           // destroyed after the pool guard, before returning to the caller
     std::lock_guard lock(state(d).commandsMutex);
     while (!commands.empty()) {
         const auto count = uint32_t(std::min<size_t>(commands.size(), UINT32_MAX));

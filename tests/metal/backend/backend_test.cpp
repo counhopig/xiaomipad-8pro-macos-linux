@@ -2078,6 +2078,39 @@ static void aCommandBufferIsUsedAgain(Queue *queue) {
     }
 }
 
+static void longStreamsCloseOutsideThePoolLock() {
+    const Allocation a = allocation(64);
+    VkCommandBuffer batch[] = {commands(), nullptr, commands(), commands(), nullptr, commands()};
+    const size_t before = fake::live();
+    for (auto buffer : batch) {
+        if (!buffer) continue;
+        for (int i = 0; i < 16000; ++i) writeTimestamp(buffer, a.address, true);
+        CHECK(vkEndCommandBuffer(buffer) == VK_SUCCESS);
+    }
+    const size_t extra = fake::live() - before;
+    CHECK(extra >= 4);
+    std::set<uint64_t> handles;
+    fake::beforeClose = [&](uint64_t handle) {
+        CHECK(handles.insert(handle).second);
+        CHECK(fake::byHandle(handle) && !fake::byHandle(handle)->closed);
+        // A different thread must be able to reuse the pool before this syscall returns.
+        std::thread allocator([&] {
+            auto &mutex = state(device).commandsMutex;
+            CHECK(mutex.try_lock());
+            mutex.unlock();
+            auto buffer = commands();
+            CHECK(buffer == batch[5]);
+            recycle(device, buffer);
+        });
+        allocator.join();
+    };
+    recycle(device, batch);
+    fake::beforeClose = {};
+    CHECK(handles.size() == extra && fake::live() == before);
+    for (auto handle : handles) CHECK(fake::byHandle(handle)->closed && !fake::byHandle(handle)->memory);
+    free(device, a);
+}
+
 static size_t threads() { return std::distance(std::filesystem::directory_iterator("/proc/self/task"), {}); }
 
 /* A thread that was joined may still be listed for a moment. */
@@ -2150,6 +2183,7 @@ int main(int, char **arguments) {
     oneOfSeveralEventsIsEnough();
     aClosedQueueFinishesItsJobs();
     aCommandBufferIsUsedAgain(queue);
+    longStreamsCloseOutsideThePoolLock();
     CHECK(endsWith(alone));
     fake::loseGpu();
     CHECK(lost(device));

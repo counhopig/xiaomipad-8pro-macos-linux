@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // A GPU driver of gpu_abi.h within the test's process. Its GPU runs nothing: jobs are kept as submitted, and finish when the test says so.
 #pragma once
+#include <functional>
 #include <map>
 #include <vector>
 #include "../../../drivers/soc/gpu/Sm8750Gpu/gpu_abi.h"
@@ -28,6 +29,7 @@ struct Job {
 
 extern GpuPage page;
 extern std::vector<Job> jobs;
+extern thread_local std::function<void(uint64_t)> beforeClose;
 extern unsigned calls[GpuMethodCount];
 extern uint64_t budget;                                // bytes; BoCreate fails beyond it
 extern bool refuseSubmit;
