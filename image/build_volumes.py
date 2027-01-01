@@ -213,10 +213,7 @@ def check(tools, disk, layout, work=None):
         raise RuntimeError(f'apfsck found errors in the system disk (log {work / "apfsck.log"})')
 
 
-def system(tools, disk, size, image, recipe, in_system, tmp=None, grown=None):
-    """The system disk DISK of SIZE bytes. On a disk written in place (system_disk.assemble), image('OS') is None (Apple's
-    container is in place), GROWN the bytes its main container has until system_disk.finish, and TMP a scratch directory; the
-    check then waits for finish()."""
+def _populate_system(tools, disk, size, image, recipe, in_system, tmp=None, grown=None):
     tmp = tmp or disk.parent
     if isinstance(tools, Arm64VolumeTools):
         if grown is not None:
@@ -235,6 +232,14 @@ def system(tools, disk, size, image, recipe, in_system, tmp=None, grown=None):
     container = (disk, layout['main']['offset'], grown or layout['main']['size'])
     cryptexes(tools, container, image('Cryptex1,SystemOS'), image('Cryptex1,AppOS'), in_system)
     stage_data(tools, container, os_image if isinstance(tools, Arm64VolumeTools) else image('OS'), tmp, recipe)
+    return layout
+
+
+def system(tools, disk, size, image, recipe, in_system, tmp=None, grown=None):
+    """The system disk DISK of SIZE bytes. On a disk written in place (system_disk.assemble), image('OS') is None (Apple's
+    container is in place), GROWN the bytes its main container has until system_disk.finish, and TMP a scratch directory; the
+    check then waits for finish()."""
+    layout = _populate_system(tools, disk, size, image, recipe, in_system, tmp=tmp, grown=grown)
     if grown:
         return layout
     check(tools, disk, layout)

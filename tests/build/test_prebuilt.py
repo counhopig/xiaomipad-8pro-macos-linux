@@ -802,11 +802,16 @@ class Arm64BundleTests(Temporary):
         with patch.object(sys, 'platform', 'linux'), patch.object(platform, 'machine', return_value='aarch64'), \
                 patch.object(subprocess, 'check_output', return_value=''):
             for idx, bad, label in ((0, 'short', 'sums_sha256'), (1, 'A' * 64, 'manifest_sha256'),
-                                    (2, 123, 'disk_sha256'), (3, 0, 'disk_sectors'), (3, True, 'disk_sectors'),
+                                    (2, 123, 'disk_sha256'), (2, None, 'disk_sha256'),
+                                    (3, 0, 'disk_sectors'), (3, True, 'disk_sectors'),
                                     (4, -1, 'android_gib'), (4, False, 'android_gib')):
                 args = [*valid[:idx], bad, *valid[idx + 1:]]
                 with patch.dict(os.environ, {}, clear=True), self.assertRaisesRegex(ValueError, f'invalid {label}'):
                     self.ab['_check_contract'](*args)
+            with patch.dict(os.environ, {}, clear=True), self.assertRaisesRegex(ValueError, 'invalid disk_sha256'):
+                self.ab['assemble'](sums_sha256=valid[0], manifest_sha256=valid[1], disk_sha256=None,
+                                    disk_sectors=valid[3], android_gib=valid[4])
+            self.assertEqual(list(self.work.iterdir()), [])
             for env, pat in (({'PROJECT_REVISION': 'deadbeef'}, 'PROJECT_REVISION'), ({'BOARD': 'other'}, 'BOARD')):
                 with patch.dict(os.environ, env, clear=True), self.assertRaisesRegex(ValueError, pat):
                     self.ab['_check_contract'](*valid)
@@ -1012,6 +1017,76 @@ class Arm64BundleTests(Temporary):
             ):
                 check(tag, edit_version=ver_edit)
 
+    def _write_apple_inputs(self, *, edit=None, extra=(), skip_files=()):
+        import shutil
+        apple_root = self.inp / 'apple'
+        if apple_root.is_symlink():
+            apple_root.unlink()
+        elif apple_root.exists():
+            shutil.rmtree(apple_root)
+        apple_dir = apple_root / '26C62'
+        apple_dir.mkdir(parents=True)
+        specs = (
+            ('OS', 'os.dmg.aea', 'os.dmg', b'synthetic-os-plain'),
+            ('Cryptex1,SystemOS', 'sys.dmg.aea', 'sys.dmg', b'synthetic-syscryptex-plain'),
+            ('Cryptex1,AppOS', 'app.dmg', None, b'synthetic-appcryptex'),
+            ('StaticTrustCache', 'static.trustcache', None, b'synthetic-static-tc'),
+            ('Cryptex1,SystemTrustCache', 'sys.trustcache', None, b'synthetic-sys-tc'),
+            ('Cryptex1,AppTrustCache', 'app.trustcache', None, b'synthetic-app-tc'),
+            ('KernelCache', 'kernelcache.release.mac17j', None, b'synthetic-kernelcache'),
+        )
+        members, files_map = [], {}
+        for comp, fname, plain, data in specs:
+            entry = dict(source='26C62', component=comp, file=fname, bytes=len(data), sha256=SHA(data))
+            disk_name = plain or fname
+            if plain:
+                entry.update(bytes=len(data) + 8, sha256='0' * 64,
+                             plain=plain, plain_bytes=len(data), plain_sha256=SHA(data))
+            members.append(entry)
+            files_map[comp] = (disk_name, data)
+            if comp not in skip_files:
+                (apple_dir / disk_name).write_bytes(data)
+        members.extend([
+            dict(source='26C62', component='DeviceTree', file='dt.im4p', bytes=4, sha256=SHA(b'dt00')),
+            dict(source='25A00', component='OS', file='old.aea', bytes=12, sha256='1' * 64,
+                 plain='old.dmg', plain_bytes=4, plain_sha256=SHA(b'old0')),
+            *extra,
+        ])
+        if edit:
+            edit(members)
+        lines = []
+        for m in members:
+            lines.append('[[member]]')
+            for k, v in m.items():
+                lines.append(f'{k} = {json.dumps(v) if isinstance(v, str) else v}')
+        (self.proj / 'pins').mkdir(exist_ok=True)
+        (self.proj / 'pins/apple.lock.toml').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        return apple_dir, files_map
+
+    def _write_seeding_files(self, *, mismatch=None, missing=None):
+        for root in (self.proj, self.port):
+            img = root / 'image'
+            img.mkdir(exist_ok=True)
+            for name in ('seed_settings.py', 'disabled-jobs', 'data-template.sh', 'system-cryptex.sh'):
+                path = img / name
+                if root == self.port and name == missing:
+                    path.unlink(missing_ok=True)
+                    continue
+                body = f'# {name} mismatch\n' if (root == self.port and name == mismatch) else f'# {name}\n'
+                path.write_text(body, encoding='utf-8')
+
+    def _write_board(self, preboot_uuid='0BAB6062-B9B4-4F63-BA6D-B774C1509568', *, raw=None, missing=False):
+        board_file = self.proj / 'boards/piano/board.toml'
+        if missing:
+            board_file.unlink(missing_ok=True)
+            return
+        board_file.parent.mkdir(parents=True, exist_ok=True)
+        body = raw if raw is not None else (
+            f'[adt.chosen.string]\nowner-preboot-uuid = "{preboot_uuid}"\n'
+            '[adt.defaults.u32]\nsleep-disabled = 1\n'
+        )
+        board_file.write_text(body, encoding='utf-8')
+
     def test_assemble_publishes_with_real_installer_exports_and_gnu_cpio(self):
         import platform, shutil
         from types import SimpleNamespace
@@ -1038,18 +1113,36 @@ class Arm64BundleTests(Temporary):
         (self.inp / 'dist').mkdir()
         (self.inp / 'dist' / SUM).write_bytes(sums)
         (self.inp / 'desktop_collection.bin').write_bytes(dc)
+        recipe_calls, project_profiles, base_kc_calls, apple_bundle_calls = [], [], [], []
+        populate_calls, check_calls, scan_layouts, boot_layouts = [], [], [], []
+        vol_tools_obj = object()
+        checked_layout = {'checked': True}
 
         def hydrate(dist, p_in, build_out, helpers, *a, **k):
             (build_out / 'builder').mkdir(parents=True, exist_ok=True)
             (build_out / 'UniXNU.efi').write_bytes(b'unixnu')
             (build_out / 'stage0.bin').write_bytes(b'stage0')
 
+        def desktop_recipe(build_out, recipe_path, desktop_dir, **kw):
+            self.assertTrue(Path(recipe_path).is_file())
+            empty_text = Path(recipe_path).read_text(encoding='utf-8')
+            desktop_dir.mkdir(parents=True, exist_ok=True)
+            profile = desktop_dir / 'desktop.toml'
+            profile.write_text(
+                'project_mounts = []\n\n[settings]\n\n'
+                '[[file]]\nvolume = "Data"\nsource = "sentinel.dat"\npath = "opt/piano/sentinel"\nmode = 420\n',
+                encoding='utf-8')
+            recipe_calls.append({'empty': empty_text, 'profile': profile})
+            return profile
+
         def project_image(vol_tools, profile, project_dir):
+            project_profiles.append(profile)
             packed = project_dir / 'project.img'
             packed.write_bytes(b'proj')
             return packed
 
         def boot_files(build, build_out, work_disk, inv_path, seed, trust, packed, disk_layout, boot_dir):
+            boot_layouts.append(disk_layout)
             boot_dir.mkdir(parents=True, exist_ok=True)
             payload, uefi = boot_dir / 'BOOT.BIN', boot_dir / 'uefi-esp.img'
             payload.write_bytes(b'boot')
@@ -1057,6 +1150,7 @@ class Arm64BundleTests(Temporary):
             return payload, uefi
 
         def scan(work_disk, seed, inv_dir, scanner_path, **kw):
+            scan_layouts.append(kw.get('layout'))
             (inv_dir / 'root-inventory.json').write_text('{}', encoding='utf-8')
             return {'records': []}
 
@@ -1065,22 +1159,24 @@ class Arm64BundleTests(Temporary):
             disk.write_bytes(b'disk')
             return disk, {}
 
-        apfs_vm = SimpleNamespace(Arm64VolumeTools=lambda *a: object(), Arm64InventoryTools=lambda *a: object())
+        preboot_uuid = '0BAB6062-B9B4-4F63-BA6D-B774C1509568'
+        apfs_vm = SimpleNamespace(Arm64VolumeTools=lambda *a: vol_tools_obj, Arm64InventoryTools=lambda *a: object())
         trust_gate = SimpleNamespace(scan=scan, make_trust=lambda *a: b'tc', gate=lambda *a, **k: True)
         system_disk = SimpleNamespace(empty_seed=lambda p, *a: p.write_bytes(b'seed'))
-        build_volumes = SimpleNamespace()
+        build_volumes = SimpleNamespace(UUID={'Preboot': preboot_uuid})
         fw_cache = {**fw_mod, 'pins': lambda: captured_fw, 'bundle_inventory': lambda *a, **k: captured_fw,
                     'stage_esp': lambda *a, **k: None, 'resolve': lambda *a, **k: captured_fw}
         mods = {
-            'tools/build': {'PIN': {'desktop_collection': {'build': '26C62', 'sha256': SHA(dc)}},
+            'tools/build': {'PIN': {'desktop_collection': {'build': '26C62', 'member': 'kernelcache.release.mac17j',
+                                                           'sha256': SHA(dc)}},
                             '_prebuilt_helpers': lambda: {}},
             'tools/build-support/tablet.py': {'desktop_dir': lambda b: b / 'desktop',
                                               'project_image': project_image, 'boot_files': boot_files},
             'tools/build-support/prebuilt.py': {**P, '_identity': lambda _: self.identity, 'hydrate': hydrate},
-            'tools/build-support/desktop.py': {'desktop_recipe': lambda *a, **k: {}},
+            'tools/build-support/desktop.py': {'desktop_recipe': desktop_recipe},
             'tools/build-support/firmware_cache.py': fw_cache,
             'tools/installer/layout.py': {'disk_capacity_mib': lambda *a, **k: 64, 'macos_bytes': lambda *a, **k: 32 << 20},
-            'image/apple_trust.py': {'apple_bundle': lambda *a: b'apple'},
+            'image/apple_trust.py': {'apple_bundle': lambda cache_dir, members: (apple_bundle_calls.append((cache_dir, members)), b'apple')[1]},
             'tools/project_identity.py': proj_id,
             'boot/installer/installer-self-image': self_img,
             'tools/build-support/release_manifest.py': rel_mod,
@@ -1088,7 +1184,7 @@ class Arm64BundleTests(Temporary):
         orig_run = subprocess.run
 
         def dispatch_run(cmd, *a, **kw):
-            if cmd and cmd[0] == 'cpio':
+            if cmd and cmd[0] in ('cpio', 'cp'):
                 return orig_run(cmd, *a, **kw)
             name = Path(cmd[1]).name if len(cmd) > 1 else ''
             if name == 'collection.py':
@@ -1101,15 +1197,20 @@ class Arm64BundleTests(Temporary):
                 return subprocess.CompletedProcess(cmd, 0)
             raise AssertionError(f'unexpected subprocess command: {cmd}')
 
-        def run_assemble(members):
+        def run_assemble(members, *, from_apple=False, extra_globals=None):
             image, manifest_sha = self._write_installer_inputs(self._newc_xz(members))
+            g_patch = dict(_load=lambda rel: mods[rel],
+                           _load_port_modules=lambda: (apfs_vm, trust_gate, system_disk, build_volumes),
+                           _prepare_disk=prep_disk)
+            g_patch.update(extra_globals or {})
             with patch.object(sys, 'platform', 'linux'), patch.object(platform, 'machine', return_value='aarch64'), \
                     patch.dict(os.environ, {'PATH': os.environ.get('PATH', '')}, clear=True), \
                     patch.object(subprocess, 'check_output', return_value=''), \
                     patch.object(subprocess, 'run', side_effect=dispatch_run), \
-                    patch.dict(self.g, _load=lambda rel: mods[rel],
-                               _load_port_modules=lambda: (apfs_vm, trust_gate, system_disk, build_volumes),
-                               _prepare_disk=prep_disk):
+                    patch.dict(self.g, **g_patch):
+                if from_apple:
+                    return image, self.ab['assemble_from_apple'](
+                        sums_sha256=SHA(sums), manifest_sha256=manifest_sha, disk_sectors=100000, android_gib=16)
                 return image, self.ab['assemble'](sums_sha256=SHA(sums), manifest_sha256=manifest_sha,
                                                    disk_sha256='2' * 64, disk_sectors=100000, android_gib=16)
 
@@ -1132,6 +1233,93 @@ class Arm64BundleTests(Temporary):
                 run_assemble(bad)
             self.assertFalse((self.work / 'bundle').exists())
             self.assertEqual(list(self.work.iterdir()), [])
+
+        # Exercise assemble_from_apple with the same real installer/cpio/manifest fixtures and no disk.img or desktop_collection.bin.
+        (self.inp / 'desktop_collection.bin').unlink()
+        self.assertFalse((self.inp / 'disk.img').exists())
+        self.assertFalse((self.inp / 'desktop_collection.bin').exists())
+        apple_dir, files_map = self._write_apple_inputs()
+        apple_before = {p.name: p.read_bytes() for p in apple_dir.iterdir()}
+        self._write_seeding_files()
+        self._write_board(preboot_uuid)
+        (self.port / 'boards/piano').mkdir(parents=True, exist_ok=True)
+        (self.port / 'boards/piano/board.toml').write_text(
+            f'[adt.chosen.string]\nowner-preboot-uuid = "{preboot_uuid}"\n[adt.defaults.u32]\nsleep-disabled = 0\n',
+            encoding='utf-8')
+        for seq_list in (recipe_calls, project_profiles, base_kc_calls, apple_bundle_calls,
+                         populate_calls, check_calls, scan_layouts, boot_layouts):
+            seq_list.clear()
+
+        def populate_system(tools, disk, size, image_fn, recipe, in_system, tmp=None, grown=None):
+            self.assertIs(tools, vol_tools_obj)
+            self.assertFalse(Path(disk).exists())
+            self.assertEqual(size, 64 << 20)
+            self.assertIs(in_system, False)
+            self.assertIsNone(grown)
+            self.assertTrue(tmp is not None and Path(tmp).is_dir() and Path(tmp) != Path(disk).parent)
+            self.assertEqual(recipe.get('base'), recipe_calls[-1]['profile'].parent)
+            self.assertEqual(recipe.get('settings'), {})
+            self.assertEqual(recipe.get('file'), [
+                {'volume': 'Data', 'source': 'sentinel.dat', 'path': 'opt/piano/sentinel', 'mode': 420},
+            ])
+            for comp in ('OS', 'Cryptex1,SystemOS', 'Cryptex1,AppOS'):
+                staged = Path(image_fn(comp))
+                self.assertTrue(staged.is_relative_to(self.work) and not staged.is_relative_to(self.inp))
+                self.assertEqual(staged.read_bytes(), files_map[comp][1])
+            Path(disk).write_bytes(b'populated-disk')
+            populate_calls.append(Path(disk))
+            return {'initial': True}
+
+        def check_disk(sd, bv, tg, vt, expected_bytes, disk):
+            self.assertIs(vt, vol_tools_obj)
+            self.assertEqual((expected_bytes, Path(disk).read_bytes()), (64 << 20, b'populated-disk'))
+            check_calls.append(Path(disk))
+            return checked_layout
+
+        def base_collection(kernelcache, build_out):
+            kc = Path(kernelcache)
+            self.assertTrue(kc.is_relative_to(self.work) and not kc.is_relative_to(self.inp))
+            self.assertEqual(kc.read_bytes(), files_map['KernelCache'][1])
+            base_kc_calls.append(kc)
+            target = Path(build_out) / 'driver-inputs/desktop_collection.bin'
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(dc)
+
+        def apple_bundle_staged(cache_dir, members):
+            cdir = Path(cache_dir)
+            self.assertTrue(cdir.is_relative_to(self.work) and cdir != apple_dir)
+            by_comp = {m['component']: m for m in members}
+            for comp in ('StaticTrustCache', 'Cryptex1,SystemTrustCache', 'Cryptex1,AppTrustCache'):
+                self.assertIn(comp, by_comp)
+                self.assertEqual((cdir / by_comp[comp]['file']).read_bytes(), files_map[comp][1])
+            apple_bundle_calls.append(cdir)
+            return b'apple'
+
+        def forbid_prep(*a, **k):
+            raise AssertionError('legacy _prepare_disk must not run in assemble_from_apple')
+
+        build_volumes._populate_system = populate_system
+        mods['tools/build-support/tablet.py']['base_collection'] = base_collection
+        mods['image/apple_trust.py']['apple_bundle'] = apple_bundle_staged
+        apple_globals = dict(_prepare_disk=forbid_prep, _check_disk=check_disk)
+        image_a, published_a = run_assemble(base, from_apple=True, extra_globals=apple_globals)
+        self.assertEqual(published_a, self.work / 'bundle')
+        self.assertEqual((published_a / 'installer.img').read_bytes(), image_a)
+        self.assertEqual({p.name for p in self.work.iterdir()}, {'bundle'})
+        self.assertEqual(len(recipe_calls), 1)
+        self.assertEqual(recipe_calls[0]['empty'], '')
+        self.assertEqual(project_profiles, [recipe_calls[0]['profile']])
+        self.assertEqual((len(populate_calls), len(check_calls), len(base_kc_calls), len(apple_bundle_calls)), (1, 1, 1, 1))
+        self.assertEqual((scan_layouts, boot_layouts), ([checked_layout], [checked_layout]))
+        self.assertEqual({p.name: p.read_bytes() for p in apple_dir.iterdir()}, apple_before)
+        self.assertFalse((self.inp / 'disk.img').exists())
+        self.assertFalse((self.inp / 'desktop_collection.bin').exists())
+        shutil.rmtree(published_a)
+
+        with self.assertRaisesRegex(ValueError, 'installer identity mismatch'):
+            run_assemble({**base, 'opt/installer/release-identity.json': bad_id}, from_apple=True, extra_globals=apple_globals)
+        self.assertFalse((self.work / 'bundle').exists())
+        self.assertEqual(list(self.work.iterdir()), [])
 
     def test_assemble_cleans_up_without_publishing_on_early_failure(self):
         import platform
@@ -1235,6 +1423,16 @@ class Arm64BundleTests(Temporary):
         self.assertEqual(last['dd'], [('isc.img', 512, 1024), ('main.img', 2048, 1536)])
         self.assertEqual(last['checked'], [('isc.img', isc_b), ('main.img', main_b)])
         self.assertTrue(all(not w.exists() for w in last['windows']) and not list(last['scan'].glob('.apfsck-*')))
+        direct_sd = SimpleNamespace(
+            ISC_VOLUMES={'iSCPreboot': 'P', 'xART': 'X'}, volume_tools=lambda: vt,
+            gpt=lambda n: [(0, gpt), (3584, gpt_bak)], volumes=lambda d, mk: make_layout())
+        def direct_run(cmd, **kw):
+            if cmd[0] == 'dd':
+                kv = dict(a.split('=', 1) for a in cmd[1:])
+                Path(kv['of']).write_bytes(Path(kv['if']).read_bytes()[int(kv['skip']):int(kv['skip']) + int(kv['count'])])
+        with patch.object(subprocess, 'run', side_effect=direct_run):
+            self.assertEqual(self.ab['_check_disk'](direct_sd, bv, tg, tools, len(raw), work_disk), make_layout())
+        self.assertFalse(list(last['scan'].glob('.apfsck-*')))
         work_disk.write_bytes(b'mutated')
         self.assertEqual(src.read_bytes(), raw)
         with self.assertRaisesRegex(ValueError, 'digest'):
@@ -1254,6 +1452,279 @@ class Arm64BundleTests(Temporary):
             self.assertEqual([n for n, _ in last['checked']], ['isc.img', 'main.img'])
             self.assertTrue(all(not w.exists() for w in last['windows']) and not list(last['scan'].glob('.apfsck-*')))
         self.assertEqual(src.read_bytes(), raw)
+
+    def test_stage_apple_selection_validation_and_isolation(self):
+        import shutil
+        seq = 0
+
+        def next_stage():
+            nonlocal seq
+            seq += 1
+            stage = self.root / f'apple-stage-{seq}'
+            stage.mkdir()
+            return stage
+
+        apple_dir, files_map = self._write_apple_inputs()
+        before = {p.name: p.read_bytes() for p in apple_dir.iterdir()}
+        stage = next_stage()
+        cache, images = self.ab['_stage_apple'](stage)
+        self.assertTrue(cache.is_dir() and not cache.is_symlink() and cache.is_relative_to(stage) and cache != stage)
+        self.assertEqual(set(images), set(files_map))
+        for comp, (fname, data) in files_map.items():
+            staged = images[comp]
+            self.assertEqual((staged.parent, staged.name, staged.is_file(), staged.is_symlink(), staged.read_bytes()),
+                             (cache, fname, True, False, data))
+        self.assertEqual({p.name for p in cache.iterdir()}, {fname for fname, _ in files_map.values()})
+        images['OS'].write_bytes(b'mutated-copy')
+        self.assertEqual((apple_dir / files_map['OS'][0]).read_bytes(), files_map['OS'][1])
+        self.assertEqual({p.name: p.read_bytes() for p in apple_dir.iterdir()}, before)
+
+        # Never trust stamps; fresh copy + hash must reject modified input even with stamp files present.
+        (apple_dir / 'COMPLETE').write_text('ok\n', encoding='utf-8')
+        (apple_dir / '.staged').write_text('ok\n', encoding='utf-8')
+        kc_name, kc_data = files_map['KernelCache']
+        (apple_dir / kc_name).write_bytes(kc_data[:-1] + b'X')
+        with self.assertRaisesRegex(ValueError, 'staged Apple input mismatch: KernelCache'):
+            self.ab['_stage_apple'](next_stage())
+
+        # Missing required component, wrong source, and duplicate component in apple.lock.toml.
+        for case, edit, pat in (
+            ('missing-os', lambda ms: ms.remove(next(m for m in ms if m['source'] == '26C62' and m['component'] == 'OS')), 'missing Apple pin components'),
+            ('missing-kc', lambda ms: ms.remove(next(m for m in ms if m['source'] == '26C62' and m['component'] == 'KernelCache')), 'missing Apple pin components'),
+            ('wrong-source', lambda ms: next(m for m in ms if m['source'] == '26C62' and m['component'] == 'KernelCache').update(source='99Z99'), 'missing Apple pin components'),
+            ('dup-os', lambda ms: ms.append(dict(next(m for m in ms if m['source'] == '26C62' and m['component'] == 'OS'))), 'duplicate Apple pin component: OS'),
+            ('dup-kc', lambda ms: ms.append(dict(next(m for m in ms if m['source'] == '26C62' and m['component'] == 'KernelCache'))), 'duplicate Apple pin component: KernelCache'),
+        ):
+            with self.subTest(case=case):
+                self._write_apple_inputs(edit=edit)
+                with self.assertRaisesRegex(ValueError, pat):
+                    self.ab['_stage_apple'](next_stage())
+
+        # Missing input files, wrong size (rejected before copying that member), wrong digest (plain and non-plain).
+        for comp in ('OS', 'KernelCache'):
+            with self.subTest(missing_file=comp):
+                self._write_apple_inputs(skip_files=(comp,))
+                with self.assertRaisesRegex(ValueError, f'missing Apple input: {comp}'):
+                    self.ab['_stage_apple'](next_stage())
+            with self.subTest(wrong_size=comp):
+                adir, fmap = self._write_apple_inputs()
+                (adir / fmap[comp][0]).write_bytes(fmap[comp][1] + b'x')
+                orig_copy = shutil.copyfile
+                def checked_copy(src, dst, *, bad=fmap[comp][0], label=comp):
+                    if Path(src).name == bad:
+                        self.fail(f'copied wrong-size Apple member before rejection: {label}')
+                    return orig_copy(src, dst)
+                with patch.object(shutil, 'copyfile', side_effect=checked_copy), \
+                        self.assertRaisesRegex(ValueError, f'invalid Apple input file: {comp}'):
+                    self.ab['_stage_apple'](next_stage())
+            with self.subTest(wrong_digest=comp):
+                adir, fmap = self._write_apple_inputs()
+                (adir / fmap[comp][0]).write_bytes(fmap[comp][1][:-1] + b'!')
+                with self.assertRaisesRegex(ValueError, f'staged Apple input mismatch: {comp}'):
+                    self.ab['_stage_apple'](next_stage())
+
+        # Unsafe names in lockfile for both file and plain fields.
+        for comp, key in (('KernelCache', 'file'), ('OS', 'plain')):
+            for bad in ('../escape', 'sub/name', '/abs/name', '..', '.', ''):
+                with self.subTest(comp=comp, bad_name=bad):
+                    self._write_apple_inputs(
+                        edit=lambda ms, c=comp, k=key, b=bad: next(
+                            m for m in ms if m['source'] == '26C62' and m['component'] == c).update({k: b}))
+                    with self.assertRaisesRegex(ValueError, 'unsafe Apple member filename'):
+                        self.ab['_stage_apple'](next_stage())
+
+        # Non-regular file (directory in place of file).
+        adir, fmap = self._write_apple_inputs()
+        kc_path = adir / fmap['KernelCache'][0]
+        kc_path.unlink()
+        kc_path.mkdir()
+        with self.assertRaisesRegex(ValueError, 'invalid Apple input file: KernelCache'):
+            self.ab['_stage_apple'](next_stage())
+
+        # Symlink path components: leaf file, build dir (26C62), and apple parent dir.
+        adir, fmap = self._write_apple_inputs()
+        real_kc = self.root / 'real-kc'
+        real_kc.write_bytes(fmap['KernelCache'][1])
+        (adir / fmap['KernelCache'][0]).unlink()
+        (adir / fmap['KernelCache'][0]).symlink_to(real_kc)
+        with self.assertRaisesRegex(ValueError, 'invalid Apple input file: KernelCache'):
+            self.ab['_stage_apple'](next_stage())
+
+        adir, _ = self._write_apple_inputs()
+        real_build = self.root / 'real-26C62'
+        shutil.move(str(adir), str(real_build))
+        adir.symlink_to(real_build)
+        with self.assertRaisesRegex(ValueError, 'invalid Apple input directory'):
+            self.ab['_stage_apple'](next_stage())
+
+        self._write_apple_inputs()
+        real_apple = self.root / 'real-apple'
+        shutil.move(str(self.inp / 'apple'), str(real_apple))
+        (self.inp / 'apple').symlink_to(real_apple)
+        with self.assertRaisesRegex(ValueError, 'invalid Apple input directory'):
+            self.ab['_stage_apple'](next_stage())
+
+        # Corrupt only the staged destination (same size), leaving the valid input untouched.
+        adir, fmap = self._write_apple_inputs()
+        kc_name, kc_data = fmap['KernelCache']
+        orig_copy = shutil.copyfile
+        def corrupt_staged(src, dst):
+            orig_copy(src, dst)
+            if Path(src).name == kc_name:
+                Path(dst).write_bytes(kc_data[:-1] + (b'Y' if kc_data[-1:] != b'Y' else b'Z'))
+        with patch.object(shutil, 'copyfile', side_effect=corrupt_staged), \
+                self.assertRaisesRegex(ValueError, 'staged Apple input mismatch: KernelCache'):
+            self.ab['_stage_apple'](next_stage())
+        self.assertEqual((adir / kc_name).read_bytes(), kc_data)
+
+    def test_assemble_from_apple_rejects_seeding_and_cleans_up_on_failures(self):
+        import platform
+        from types import SimpleNamespace
+        (self.proj / 'VERSION').write_text(self.identity['version'] + '\n', encoding='utf-8')
+        (self.inp / 'dist').mkdir()
+        sums = b'sums-fixture\n'
+        (self.inp / 'dist' / SUM).write_bytes(sums)
+        dc = b'desktop-collection-fixture'
+        preboot_uuid = '0BAB6062-B9B4-4F63-BA6D-B774C1509568'
+        args = dict(sums_sha256=SHA(sums), manifest_sha256='1' * 64, disk_sectors=100000, android_gib=16)
+
+        self._write_seeding_files()
+        self._write_board(preboot_uuid)
+        (self.port / 'boards/piano').mkdir(parents=True, exist_ok=True)
+        (self.port / 'boards/piano/board.toml').write_text(
+            f'[adt.chosen.string]\nowner-preboot-uuid = "{preboot_uuid}"\n[adt.defaults.u32]\nsleep-disabled = 0\n',
+            encoding='utf-8')
+        self.ab['_check_port_helpers'](SimpleNamespace(UUID={'Preboot': preboot_uuid}))
+
+        def run_case(*, mismatch=None, missing=None, board_raw=None, board_missing=False,
+                     port_uuid=preboot_uuid, nonempty_settings=False, pop_exc=None,
+                     check_exc=None, inst_exc=None, bad_dc=False, bad_id=False):
+            self._write_apple_inputs()
+            self._write_seeding_files(mismatch=mismatch, missing=missing)
+            self._write_board(preboot_uuid, raw=board_raw, missing=board_missing)
+            self.assertFalse((self.inp / 'disk.img').exists())
+            self.assertFalse((self.inp / 'desktop_collection.bin').exists())
+            orig_stage = self.ab['_stage_apple']
+
+            def hydrate(dist, p_in, build_out, helpers, *a, **k):
+                if bad_id:
+                    self.fail('progressed past release identity check')
+                (build_out / 'builder').mkdir(parents=True, exist_ok=True)
+                (build_out / 'UniXNU.efi').write_bytes(b'unixnu')
+                (build_out / 'stage0.bin').write_bytes(b'stage0')
+
+            def verify_inst(identity, prebuilt, manifest_sha, stage, *a, **k):
+                if inst_exc is not None:
+                    raise inst_exc
+                inst, scanner = stage / 'installer.img', stage / 'macho-inventory'
+                inst.write_bytes(b'inst')
+                scanner.write_bytes(b'scan')
+                return inst, SHA(b'inst'), scanner, SHA(b'scan')
+
+            def stage_apple(stage):
+                if inst_exc is not None:
+                    self.fail('progressed past installer verification')
+                if mismatch or missing or board_missing or board_raw is not None or port_uuid != preboot_uuid:
+                    self.fail('progressed past port helper parity check')
+                return orig_stage(stage)
+
+            def desktop_recipe(build_out, recipe_path, desktop_dir, **kw):
+                desktop_dir.mkdir(parents=True, exist_ok=True)
+                profile = desktop_dir / 'desktop.toml'
+                body = 'project_mounts = []\n\n[settings]\nuser = "alice"\n' if nonempty_settings else 'project_mounts = []\n\n[settings]\n'
+                profile.write_text(body, encoding='utf-8')
+                return profile
+
+            def populate_system(tools, disk, size, image_fn, recipe, in_system, tmp=None, grown=None):
+                if nonempty_settings:
+                    self.fail('progressed past nonempty recipe settings check')
+                if pop_exc is not None:
+                    raise pop_exc
+                Path(disk).write_bytes(b'populated')
+                return {'initial': True}
+
+            def check_disk(sd, bv, tg, vt, expected_bytes, disk):
+                if pop_exc is not None:
+                    self.fail('progressed past populate failure')
+                if check_exc is not None:
+                    raise check_exc
+                return {'checked': True}
+
+            def base_collection(kc, build_out):
+                target = Path(build_out) / 'driver-inputs/desktop_collection.bin'
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b'wrong-dc' if bad_dc else dc)
+
+            def project_image(vt, profile, project_dir):
+                if check_exc is not None:
+                    self.fail('progressed past disk checker failure')
+                packed = project_dir / 'project.img'
+                packed.write_bytes(b'proj')
+                return packed
+
+            def scan(work_disk, seed, inv_dir, scanner_path, **kw):
+                (inv_dir / 'root-inventory.json').write_text('{}', encoding='utf-8')
+                return {'records': []}
+
+            ident = dict(self.identity, board='other') if bad_id else self.identity
+            apfs_vm = SimpleNamespace(Arm64VolumeTools=lambda *a: object(), Arm64InventoryTools=lambda *a: object())
+            trust_gate = SimpleNamespace(scan=scan, make_trust=lambda *a: b'tc', gate=lambda *a, **k: True)
+            system_disk = SimpleNamespace(empty_seed=lambda p, *a: p.write_bytes(b'seed'))
+            build_volumes = SimpleNamespace(
+                _populate_system=populate_system,
+                UUID={} if port_uuid is None else {'Preboot': port_uuid},
+            )
+            mods = {
+                'tools/build': {'PIN': {'desktop_collection': {'build': '26C62', 'member': 'kernelcache.release.mac17j',
+                                                               'sha256': SHA(dc)}},
+                                '_prebuilt_helpers': lambda: {}},
+                'tools/build-support/tablet.py': {'desktop_dir': lambda b: b / 'desktop',
+                                                  'base_collection': base_collection,
+                                                  'project_image': project_image, 'boot_files': lambda *a: (None, None)},
+                'tools/build-support/prebuilt.py': {'SUMS_NAME': SUM, 'LIMITS': P['LIMITS'],
+                                                    '_identity': lambda _: ident, 'hydrate': hydrate},
+                'tools/build-support/desktop.py': {'desktop_recipe': desktop_recipe},
+                'tools/build-support/firmware_cache.py': {'bundle_inventory': lambda *a, **k: []},
+                'tools/installer/layout.py': {'disk_capacity_mib': lambda *a, **k: 64, 'macos_bytes': lambda *a, **k: 32 << 20},
+                'image/apple_trust.py': {'apple_bundle': lambda *a: b'apple'},
+                'tools/project_identity.py': {'version_parts': lambda v: (v, 'release')},
+            }
+            with patch.object(sys, 'platform', 'linux'), patch.object(platform, 'machine', return_value='aarch64'), \
+                    patch.dict(os.environ, {'PATH': os.environ.get('PATH', '')}, clear=True), \
+                    patch.object(subprocess, 'check_output', return_value=''), \
+                    patch.object(subprocess, 'run', side_effect=lambda cmd, *a, **kw: self.fail(f'progressed past decompressed KC check: {cmd}')), \
+                    patch.dict(self.g, _load=lambda rel: mods[rel],
+                               _load_port_modules=lambda: (apfs_vm, trust_gate, system_disk, build_volumes),
+                               _verify_installer=verify_inst, _stage_apple=stage_apple, _check_disk=check_disk,
+                               _prepare_disk=lambda *a, **k: (_ for _ in ()).throw(AssertionError('legacy _prepare_disk'))):
+                self.ab['assemble_from_apple'](**args)
+
+        cases = (
+            ('mismatch-seed', dict(mismatch='seed_settings.py'), ValueError, 'port helper mismatch: image/seed_settings.py'),
+            ('mismatch-disabled-jobs', dict(mismatch='disabled-jobs'), ValueError, 'port helper mismatch: image/disabled-jobs'),
+            ('mismatch-data-template', dict(mismatch='data-template.sh'), ValueError, 'port helper mismatch: image/data-template.sh'),
+            ('mismatch-system-cryptex', dict(mismatch='system-cryptex.sh'), ValueError, 'port helper mismatch: image/system-cryptex.sh'),
+            ('missing-seed', dict(missing='seed_settings.py'), ValueError, 'port helper mismatch: image/seed_settings.py'),
+            ('missing-disabled-jobs', dict(missing='disabled-jobs'), ValueError, 'port helper mismatch: image/disabled-jobs'),
+            ('missing-data-template', dict(missing='data-template.sh'), ValueError, 'port helper mismatch: image/data-template.sh'),
+            ('missing-system-cryptex', dict(missing='system-cryptex.sh'), ValueError, 'port helper mismatch: image/system-cryptex.sh'),
+            ('board-uuid-mismatch', dict(port_uuid='11111111-2222-3333-4444-555555555555'), ValueError, 'port Preboot UUID mismatch'),
+            ('board-missing', dict(board_missing=True), ValueError, 'missing or invalid piano board.toml'),
+            ('board-invalid-uuid', dict(board_raw='[adt.chosen.string]\nowner-preboot-uuid = "not-a-uuid"\n'), ValueError, 'port Preboot UUID mismatch'),
+            ('port-missing-uuid', dict(port_uuid=None), ValueError, 'port Preboot UUID mismatch'),
+            ('nonempty-settings', dict(nonempty_settings=True), ValueError, 'empty recipe must not set account or settings'),
+            ('populate-failure', dict(pop_exc=RuntimeError('populate boom')), RuntimeError, 'populate boom'),
+            ('checker-failure', dict(check_exc=ValueError('check boom')), ValueError, 'check boom'),
+            ('installer-identity-failure', dict(inst_exc=ValueError('installer identity mismatch')), ValueError, 'installer identity mismatch'),
+            ('release-identity-failure', dict(bad_id=True), ValueError, 'invalid release identity'),
+            ('desktop-collection-digest', dict(bad_dc=True), ValueError, 'staged desktop_collection.bin mismatch'),
+        )
+        for name, kw, exc, pat in cases:
+            with self.subTest(case=name):
+                with self.assertRaisesRegex(exc, pat):
+                    run_case(**kw)
+                self.assertFalse((self.work / 'bundle').exists())
+                self.assertEqual(list(self.work.iterdir()), [])
 
 
 if __name__ == '__main__':

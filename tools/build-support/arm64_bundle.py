@@ -2,10 +2,10 @@
 """Experimental offline native arm64 assembly of a private piano android-macos bundle.
 
 Assumes /project is a trusted release checkout in a caller-isolated sanitized process,
-/port and /input are stable read-only inputs including an authenticated preassembled disk,
-and /work is private writable scratch.
+/port and /input are stable read-only inputs (an authenticated preassembled disk or pinned
+raw Apple inputs), and /work is private writable scratch.
 """
-import hashlib, importlib, json, lzma, re, runpy, tomllib
+import hashlib, importlib, json, lzma, re, runpy, stat, tomllib
 import os, platform, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -13,6 +13,11 @@ PROJECT, PORT, INPUT, WORK, BUILD_LINK = Path('/project'), Path('/port'), Path('
 LAYOUT, APPLE_BUILD, MIB = 'android-macos', '26C62', 1 << 20
 XZ_MEMLIMIT, XZ_MAX_BYTES = 128 * MIB, 256 * MIB  # Match tools/installer/main.py verify_installer.
 SHA256_RE = re.compile(r'[0-9a-f]{64}')
+UUID_RE = re.compile(r'[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}')
+APPLE_PLAIN = frozenset(('OS', 'Cryptex1,SystemOS'))
+APPLE_COMPONENTS = frozenset((*APPLE_PLAIN, 'Cryptex1,AppOS', 'StaticTrustCache',
+                              'Cryptex1,SystemTrustCache', 'Cryptex1,AppTrustCache', 'KernelCache'))
+PORT_PARITY_FILES = ('image/seed_settings.py', 'image/disabled-jobs', 'image/data-template.sh', 'image/system-cryptex.sh')
 ROLE_NAMES = {
     'payload': 'BOOT.BIN', 'installer': 'installer.img', 'stage0': 'stage0.bin', 'uefi_esp': 'uefi-esp.img',
     'uni_xnu_efi': 'UniXNU.efi', 'unixnu_toml': 'unixnu.toml', 'disk': 'disk.sparse', 'disk_header': 'disk-header.sparse',
@@ -51,9 +56,12 @@ def _cpio_extract(archive, member):
     return out
 
 
-def _check_contract(sums_sha256, manifest_sha256, disk_sha256, disk_sectors, android_gib):
+def _check_contract(sums_sha256, manifest_sha256, disk_sha256, disk_sectors, android_gib, *, require_disk_sha256=True):
     _need(sys.platform == 'linux' and platform.machine() == 'aarch64', 'native Linux arm64 required')
-    for label, val in (('sums_sha256', sums_sha256), ('manifest_sha256', manifest_sha256), ('disk_sha256', disk_sha256)):
+    digests = [('sums_sha256', sums_sha256), ('manifest_sha256', manifest_sha256)]
+    if require_disk_sha256:
+        digests.append(('disk_sha256', disk_sha256))
+    for label, val in digests:
         _need(isinstance(val, str) and bool(SHA256_RE.fullmatch(val)), f'invalid {label}')
     for label, val in (('disk_sectors', disk_sectors), ('android_gib', android_gib)):
         _need(type(val) is int and val > 0, f'invalid {label}')
@@ -85,11 +93,72 @@ def _verify_installer(identity, prebuilt, manifest_sha256, stage, sums_bytes):
     return inst_copy, files['installer.img']['sha256'], scanner, hashlib.sha256(scanner_bytes).hexdigest()
 
 
-def _prepare_disk(system_disk, build_volumes, trust_gate, vol_tools, expected_bytes, disk_sha256, scan_dir):
-    src, disk = INPUT / 'disk.img', scan_dir / 'disk.img'
-    _need(src.is_file() and not src.is_symlink() and src.stat().st_size == expected_bytes, 'input disk.img missing or wrong size')
-    subprocess.run(['cp', '--sparse=always', '--', str(src), str(disk)], check=True)
-    _need(disk.stat().st_size == expected_bytes and _sha256_file(disk) == disk_sha256, 'staged disk.img size or digest mismatch')
+def _check_port_helpers(build_volumes):
+    for rel in PORT_PARITY_FILES:
+        proj_file, port_file = PROJECT / rel, PORT / rel
+        _need(proj_file.is_file() and not proj_file.is_symlink()
+              and port_file.is_file() and not port_file.is_symlink()
+              and proj_file.read_bytes() == port_file.read_bytes(), f'port helper mismatch: {rel}')
+    board_file = PROJECT / 'boards/piano/board.toml'
+    _need(board_file.is_file() and not board_file.is_symlink(), 'missing or invalid piano board.toml')
+    expected = tomllib.loads(board_file.read_text(encoding='utf-8'))
+    for key in ('adt', 'chosen', 'string', 'owner-preboot-uuid'):
+        expected = expected.get(key) if isinstance(expected, dict) else None
+    uuids = getattr(build_volumes, 'UUID', None)
+    actual = uuids.get('Preboot') if isinstance(uuids, dict) else None
+    _need(isinstance(expected, str) and bool(UUID_RE.fullmatch(expected))
+          and isinstance(actual, str) and bool(UUID_RE.fullmatch(actual))
+          and actual == expected, 'port Preboot UUID mismatch')
+
+
+def _stage_apple(stage):
+    apple_root = INPUT / 'apple'
+    src_dir = apple_root / APPLE_BUILD
+    for directory in (INPUT, apple_root, src_dir):
+        _need(directory.is_dir() and not directory.is_symlink(), f'invalid Apple input directory: {directory}')
+    lock = tomllib.loads((PROJECT / 'pins/apple.lock.toml').read_text(encoding='utf-8'))
+    members = {}
+    for member in lock.get('member', []):
+        if member.get('source') == APPLE_BUILD and member.get('component') in APPLE_COMPONENTS:
+            comp = member['component']
+            _need(comp not in members, f'duplicate Apple pin component: {comp}')
+            members[comp] = member
+    _need(set(members) == APPLE_COMPONENTS, 'missing Apple pin components')
+    cache = Path(stage) / 'apple'
+    cache.mkdir()
+    images, seen_names = {}, set()
+    for comp in sorted(APPLE_COMPONENTS):
+        member = members[comp]
+        if comp in APPLE_PLAIN:
+            name, expected_size, expected_sha = member.get('plain'), member.get('plain_bytes'), member.get('plain_sha256')
+        else:
+            name, expected_size, expected_sha = member.get('file'), member.get('bytes'), member.get('sha256')
+        _need(isinstance(name, str) and bool(name) and name not in ('.', '..')
+              and '/' not in name and '\\' not in name and '\x00' not in name and Path(name).name == name,
+              f'unsafe Apple member filename: {name!r}')
+        _need(name not in seen_names, f'duplicate Apple member filename: {name}')
+        seen_names.add(name)
+        _need(type(expected_size) is int and expected_size > 0
+              and isinstance(expected_sha, str) and bool(SHA256_RE.fullmatch(expected_sha)),
+              f'invalid Apple pin metadata: {comp}')
+        src = src_dir / name
+        try:
+            st = os.lstat(src)
+        except OSError as exc:
+            raise ValueError(f'missing Apple input: {comp}') from exc
+        _need(stat.S_ISREG(st.st_mode) and st.st_size == expected_size, f'invalid Apple input file: {comp}')
+        dst = cache / name
+        shutil.copyfile(src, dst)
+        dst_st = os.lstat(dst)
+        _need(stat.S_ISREG(dst_st.st_mode) and dst_st.st_size == expected_size and _sha256_file(dst) == expected_sha,
+              f'staged Apple input mismatch: {comp}')
+        images[comp] = dst
+    return cache, images
+
+
+def _check_disk(system_disk, build_volumes, trust_gate, vol_tools, expected_bytes, disk):
+    disk = Path(disk)
+    _need(disk.is_file() and not disk.is_symlink() and disk.stat().st_size == expected_bytes, 'disk.img missing or wrong size')
     with disk.open('rb') as fh:
         for offset, expected in system_disk.gpt(expected_bytes):
             fh.seek(offset)
@@ -103,7 +172,7 @@ def _prepare_disk(system_disk, build_volumes, trust_gate, vol_tools, expected_by
           and main[0x1]['group'] == main[0x40]['group'] == main[0x40]['uuid'] == uuids['Data']
           and main[0x10]['uuid'] == uuids['Preboot'] and main[0x8]['uuid'] == uuids['VM'],
           'unexpected main container volume roles or UUIDs')
-    with tempfile.TemporaryDirectory(prefix='.apfsck-', dir=scan_dir) as tmp:
+    with tempfile.TemporaryDirectory(prefix='.apfsck-', dir=disk.parent) as tmp:
         for name in ('isc', 'main'):
             window, offset, size = Path(tmp) / f'{name}.img', layout[name]['offset'], layout[name]['size']
             try:
@@ -114,7 +183,15 @@ def _prepare_disk(system_disk, build_volumes, trust_gate, vol_tools, expected_by
                 subprocess.run([str(vol_tools.apfsck()), str(window)], check=True, timeout=600)
             finally:
                 window.unlink(missing_ok=True)
-    return disk, layout
+    return layout
+
+
+def _prepare_disk(system_disk, build_volumes, trust_gate, vol_tools, expected_bytes, disk_sha256, scan_dir):
+    src, disk = INPUT / 'disk.img', scan_dir / 'disk.img'
+    _need(src.is_file() and not src.is_symlink() and src.stat().st_size == expected_bytes, 'input disk.img missing or wrong size')
+    subprocess.run(['cp', '--sparse=always', '--', str(src), str(disk)], check=True)
+    _need(disk.stat().st_size == expected_bytes and _sha256_file(disk) == disk_sha256, 'staged disk.img size or digest mismatch')
+    return disk, _check_disk(system_disk, build_volumes, trust_gate, vol_tools, expected_bytes, disk)
 
 
 def _crosscheck_bundle(bundle, identity, disk_bytes, store_bytes, disk_sectors, android_gib,
@@ -147,9 +224,12 @@ def _crosscheck_bundle(bundle, identity, disk_bytes, store_bytes, disk_sectors, 
         _need(e['bytes'] == m['size'] and e['sha256'] == m['sha256'], f"digest/size mismatch: {e['name']}")
 
 
-def assemble(*, sums_sha256, manifest_sha256, disk_sha256, disk_sectors, android_gib):
-    """Assemble a verified private piano android-macos bundle into /work/bundle."""
-    _check_contract(sums_sha256, manifest_sha256, disk_sha256, disk_sectors, android_gib)
+def _assemble(*, mode, sums_sha256, manifest_sha256, disk_sha256, disk_sectors, android_gib):
+    _need(mode in ('prebuilt', 'apple'), f'invalid assembly mode: {mode!r}')
+    if mode == 'apple':
+        _check_contract(sums_sha256, manifest_sha256, None, disk_sectors, android_gib, require_disk_sha256=False)
+    else:
+        _check_contract(sums_sha256, manifest_sha256, disk_sha256, disk_sectors, android_gib)
     apfs_vm, trust_gate, system_disk, build_volumes = _load_port_modules()
     build, tablet, prebuilt = _load('tools/build'), _load('tools/build-support/tablet.py'), _load('tools/build-support/prebuilt.py')
     desktop, fw_cache = _load('tools/build-support/desktop.py'), _load('tools/build-support/firmware_cache.py')
@@ -177,24 +257,42 @@ def assemble(*, sums_sha256, manifest_sha256, disk_sha256, disk_sectors, android
         vol_tools = apfs_vm.Arm64VolumeTools(stage / 'vol-tools', INPUT / 'kit')
         inv_tools = apfs_vm.Arm64InventoryTools(stage / 'inv-tools', INPUT / 'kit', scanner, scanner_sha)
         scan_dir, inv_dir = stage / 'scan', stage / 'inventory'
-        work_disk, disk_layout = _prepare_disk(system_disk, build_volumes, trust_gate, vol_tools, disk_bytes, disk_sha256, scan_dir)
         empty_recipe = stage / 'empty-recipe.toml'
         empty_recipe.write_text('', encoding='utf-8')
-        profile = desktop['desktop_recipe'](build_out, empty_recipe, tablet['desktop_dir'](build_out), firmware_root=fw_root)
+        if mode == 'apple':
+            _check_port_helpers(build_volumes)
+            apple_cache, images = _stage_apple(stage)
+            profile = desktop['desktop_recipe'](build_out, empty_recipe, tablet['desktop_dir'](build_out), firmware_root=fw_root)
+            recipe_data = tomllib.loads(profile.read_text(encoding='utf-8'))
+            _need(not recipe_data.get('settings'), 'empty recipe must not set account or settings')
+            recipe_data['base'] = profile.parent
+            work_disk, disk_tmp = scan_dir / 'disk.img', stage / 'disk' / 'tmp'
+            disk_tmp.mkdir(parents=True)
+            build_volumes._populate_system(vol_tools, work_disk, disk_bytes, images.__getitem__, recipe_data, False, tmp=disk_tmp)
+            disk_layout = _check_disk(system_disk, build_volumes, trust_gate, vol_tools, disk_bytes, work_disk)
+        else:
+            work_disk, disk_layout = _prepare_disk(system_disk, build_volumes, trust_gate, vol_tools, disk_bytes, disk_sha256, scan_dir)
+            profile = desktop['desktop_recipe'](build_out, empty_recipe, tablet['desktop_dir'](build_out), firmware_root=fw_root)
+            apple_cache, images = INPUT / 'apple' / APPLE_BUILD, None
         packed, seed = tablet['project_image'](vol_tools, profile, stage / 'project'), scan_dir / 'scratch-disk.img'
         system_disk.empty_seed(seed, disk_bytes)
         apple_blob = apple_trust['apple_bundle'](
-            INPUT / 'apple' / APPLE_BUILD,
+            apple_cache,
             [m for m in tomllib.loads((PROJECT / 'pins/apple.lock.toml').read_text())['member'] if m['source'] == APPLE_BUILD])
         inventory = trust_gate.scan(work_disk, seed, inv_dir, scanner, project_image=packed, tools=inv_tools, layout=disk_layout)
         (inv_dir / 'root-inventory.json').replace(work_disk.parent / 'root-inventory.json')
         trust = scan_dir / 'graphics.trustcache'
         trust.write_bytes(trust_gate.make_trust(inventory['records'], apple_blob))
-        dc_src, dc_dst = INPUT / 'desktop_collection.bin', build_out / 'driver-inputs/desktop_collection.bin'
-        _need(dc_src.is_file() and not dc_src.is_symlink(), 'desktop_collection.bin missing')
-        dc_dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(dc_src, dc_dst)
-        _need(_sha256_file(dc_dst) == build['PIN']['desktop_collection']['sha256'], 'staged desktop_collection.bin mismatch')
+        dc_dst = build_out / 'driver-inputs/desktop_collection.bin'
+        if mode == 'apple':
+            tablet['base_collection'](images['KernelCache'], build_out)
+        else:
+            dc_src = INPUT / 'desktop_collection.bin'
+            _need(dc_src.is_file() and not dc_src.is_symlink(), 'desktop_collection.bin missing')
+            dc_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(dc_src, dc_dst)
+        _need(dc_dst.is_file() and not dc_dst.is_symlink() and _sha256_file(dc_dst) == build['PIN']['desktop_collection']['sha256'],
+              'staged desktop_collection.bin mismatch')
         subprocess.run([sys.executable, str(PROJECT / 'tools/build-support/collection.py'), '--persistent-data'], check=True, cwd=str(BUILD_LINK / 'builder'))
         payload, uefi_esp = tablet['boot_files'](build, build_out, work_disk, inv_dir / 'inventory.json', seed, trust, packed, disk_layout, stage / 'boot')
         _need(trust_gate.gate(inventory, work_disk, seed, [payload], project_image=packed), 'trust_gate failed on BOOT.BIN')
@@ -214,3 +312,15 @@ def assemble(*, sums_sha256, manifest_sha256, disk_sha256, disk_sectors, android
         os.umask(old_umask)
         shutil.rmtree(stage, ignore_errors=True)
         shutil.rmtree(build_out, ignore_errors=True)
+
+
+def assemble(*, sums_sha256, manifest_sha256, disk_sha256, disk_sectors, android_gib):
+    """Assemble a verified private piano android-macos bundle into /work/bundle."""
+    return _assemble(mode='prebuilt', sums_sha256=sums_sha256, manifest_sha256=manifest_sha256,
+                     disk_sha256=disk_sha256, disk_sectors=disk_sectors, android_gib=android_gib)
+
+
+def assemble_from_apple(*, sums_sha256, manifest_sha256, disk_sectors, android_gib):
+    """Assemble a verified private piano android-macos bundle from pinned raw Apple inputs into /work/bundle."""
+    return _assemble(mode='apple', sums_sha256=sums_sha256, manifest_sha256=manifest_sha256,
+                     disk_sha256=None, disk_sectors=disk_sectors, android_gib=android_gib)
