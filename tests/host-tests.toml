@@ -1805,7 +1805,7 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 
 [[test]]
 name = "metal-recording"
-paths = ["userland/metal/driver/Recording.h", "userland/metal/driver/Recording.mm", "userland/metal/driver/metal4/CommandBuffer4.h", "userland/metal/driver/metal4/CommandBuffer4.mm", "userland/metal/driver/metal4/Queue4.mm", "userland/metal/backend/record.cc", "tests/metal/recording.cpp", "tests/metal/recording.py"]
+paths = ["userland/metal/driver/Upkeep.mm", "userland/metal/driver/Recording.h", "userland/metal/driver/Recording.mm", "userland/metal/driver/metal4/CommandBuffer4.h", "userland/metal/driver/metal4/CommandBuffer4.mm", "userland/metal/driver/metal4/Queue4.mm", "userland/metal/backend/record.cc", "tests/metal/recording.cpp", "tests/metal/recording.py"]
 run = '''
 python3 tests/metal/recording.py > "$OUT/recording.cpp"
 c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/recording.cpp" -o "$OUT/t"

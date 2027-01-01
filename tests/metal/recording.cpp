@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <span>
 #include <vector>
 
 enum Packet { Start, Work, Wfi, CpBarrier, Payload, Sample, End, Release, Closed };
@@ -37,7 +39,26 @@ using SEL = NSString *;
 using os_unfair_lock = int;
 constexpr int OS_UNFAIR_LOCK_INIT = 0, MTLCommandBufferErrorOutOfMemory = 1;
 struct AdrenoEvent { int _event; };
-struct AdrenoDevice { int _gpu; };
+namespace adreno {
+struct PoolMutex {
+    int acquisitions = 0;
+    bool held = false;
+    void lock() { assert(!held); held = true; ++acquisitions; }
+    void unlock() { assert(held); held = false; }
+};
+struct Device {
+    PoolMutex commandsMutex;
+    Device *handle = this;
+    int commands = 2;
+    int frees = 0;
+    size_t returned = 0;
+};
+Device &state(Device *gpu) { return *gpu; }
+}
+struct AdrenoDevice {
+    adreno::Device gpu;
+    adreno::Device *_gpu = &gpu;
+};
 struct AdrenoMemory { bool _givenUp = false; int _surface = 1; };
 struct AdrenoFence {};
 struct AdrenoResidencySet {};
@@ -52,8 +73,8 @@ namespace adreno {
 struct EventPoint { int event; uint64_t value; };
 struct Step {};
 struct Dispatch {};
-VkCommandBuffer begin(int, int, void *) { return new tu_cmd_buffer; }
-uint64_t hostTime(int, uint64_t t) { ++conversions; return t + 1; }
+VkCommandBuffer begin(Device *, int, void *) { return new tu_cmd_buffer; }
+uint64_t hostTime(Device *, uint64_t t) { ++conversions; return t + 1; }
 }
 int vkEndCommandBuffer(VkCommandBuffer cmd) { cmd->cs.push_back(Closed); return VK_SUCCESS; }
 constexpr Units everyUnit = 255;
@@ -77,13 +98,22 @@ struct Upkeep {
     uint64_t ticks[2] = {11, 22};
     int allocations = 0;
     bool released = false;
-    std::vector<VkCommandBuffer> owned;
-    void begin(AdrenoDevice *) {}
+    AdrenoDevice *_device;
+    std::vector<VkCommandBuffer> _commands;
+    void begin(AdrenoDevice *device) { _device = device; }
     void retain(AdrenoEvent *) {}
-    void retain(VkCommandBuffer cmd) { owned.push_back(cmd); }
+    void retain(VkCommandBuffer cmd) { _commands.push_back(cmd); }
     Slice allocate(size_t bytes) { assert(bytes == sizeof ticks); ++allocations; return {ticks, 8}; }
     bool lacksMemory() { return false; }
-    void release() { for (auto cmd : owned) delete cmd; released = true; }
+    void release();
+    void finishRelease() {
+        const auto &gpu = *_device->_gpu;
+        assert(!gpu.commandsMutex.held);
+        assert(gpu.commandsMutex.acquisitions == int(!_commands.empty()));
+        assert(gpu.frees == int(!_commands.empty()) && gpu.returned == _commands.size());
+        _commands.clear();
+        released = true;
+    }
 };
 struct Commit {
     void finish(NSError *);
@@ -92,6 +122,12 @@ struct Commit {
     struct Interval { uint64_t start, end; };
     Interval reported = {};
 };
+void vkFreeCommandBuffers(adreno::Device *retiring, int pool, uint32_t count, const VkCommandBuffer *commands) {
+    assert(retiring->commandsMutex.held && count && pool == retiring->commands);
+    ++retiring->frees;
+    retiring->returned += count;
+    for (uint32_t i = 0; i < count; ++i) delete commands[i];
+}
 // Driver definitions
 void Recording::failWith(NSError *e) { _failure = e; }
 void Recording::failWithoutMemoryFor(NSString *) { failWith(&error); }

@@ -2062,12 +2062,20 @@ static void aClosedQueueFinishesItsJobs() {
 }
 
 static void aCommandBufferIsUsedAgain(Queue *queue) {
-    VkCommandBuffer buffer = commands();
-    CHECK(run(queue, buffer));
-    recycle(device, buffer);
-    const unsigned before = fake::calls[GpuMethodBoCreate];
-    CHECK(commands() == buffer && fake::calls[GpuMethodBoCreate] == before);
-    recycle(device, buffer);
+    for (size_t count : {0, 1, 4}) {
+        std::vector<VkCommandBuffer> buffers(count), reused(count);
+        for (auto &buffer : buffers) {
+            buffer = commands();
+            const uint64_t done = run(queue, buffer);
+            CHECK(done && wait(device, queue, done, UINT64_MAX));
+        }
+        recycle(device, buffers);
+        const unsigned before = fake::calls[GpuMethodBoCreate];
+        for (auto &buffer : reused) buffer = commands();
+        CHECK(std::ranges::is_permutation(buffers, reused));
+        CHECK(fake::calls[GpuMethodBoCreate] == before);
+        for (auto buffer : reused) recycle(device, buffer);
+    }
 }
 
 static size_t threads() { return std::distance(std::filesystem::directory_iterator("/proc/self/task"), {}); }

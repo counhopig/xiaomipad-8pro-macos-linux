@@ -88,6 +88,22 @@ struct Queue {
     }
 };
 
+void aBatchStopsAtTheLastCompletedValue() {
+    Queue queue;
+    queue.retirement.push({{1, [&] { queue.finished.push_back(1); }},
+                           {0, [&] { queue.finished.push_back(2); }},
+                           {2, [&] { queue.finished.push_back(3); }}});
+    queue.retirement.finishDone();
+    expect("nothing before the first completion", queue.finished.empty());
+    queue.gpu.reach(1);
+    queue.retirement.finishDone();
+    expect("abandoned work follows the completed work", queue.finished == std::vector{1, 2});
+    queue.gpu.reach(2);
+    queue.retirement.wait(2);
+    queue.retirement.finishDone();
+    expect("the remainder finishes once", queue.finished == std::vector{1, 2, 3});
+}
+
 void aWaiterFinishesUpToWhatItWaitsFor() {
     Queue queue;
     for (int name = 1; name <= 3; name++) queue.submit(name);
@@ -220,6 +236,7 @@ void everythingOnceAndInOrder() {
 
 int main() {
     alarm(60);                                         // a deadlock is a failure
+    aBatchStopsAtTheLastCompletedValue();
     aWaiterFinishesUpToWhatItWaitsFor();
     aHandlerWaitsForLaterWork();
     aWaiterIsNotHeldUpByALaterHandler();
