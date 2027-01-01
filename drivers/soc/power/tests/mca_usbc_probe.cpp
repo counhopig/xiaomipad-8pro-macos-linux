@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include "McaUsbCProbe.h"
+
+using namespace pianopower;
+using sm8750power::McaUsbCProbe;
+
+struct Link {
+    McaUsbCProbe probe;
+    McaUsbCProbe::Reply r{};
+    McaInput in;
+    unsigned gets = 0, serial = 0;
+    uint64_t now = 10;
+    uint8_t frame[281]{};
+    char text[640]{};
+
+    char digestText[65]{};
+    void setProperty(const char *key, const char *value) {
+        if (!strcmp(key,"AdspMetadataSha256")) snprintf(digestText,sizeof digestText,"%s",value);
+        else {
+            assert(!strcmp(key,"McaUsbCProbe"));
+            snprintf(text,sizeof text,"%s",value);
+        }
+    }
+    void removeProperty(const char *key) { setProperty(key,""); }
+
+    void issue(int rc = 0) {
+        const unsigned before = gets;
+        assert(probe.poll(in,now,[&](const uint8_t *p, unsigned n) {
+            constexpr unsigned ids[] = {0x2100c,0x2100d,0x2100e,0x21011};
+            assert(n == 276 && pbat_le32(p) == PBM_OWNER && pbat_le32(p+4) == PBM_TYPE_REQUEST);
+            assert(pbat_le32(p+8) == 1 && pbat_le32(p+12) == ids[gets%4]);
+            for (unsigned i = 20; i < n; ++i) assert(!p[i]);
+            ++gets;
+            r.prop = pbat_le32(p+12);
+            r.id = pbat_le32(p+16);
+            assert(r.id == ((3u << 30) | ++serial));
+            memset(frame,0,sizeof frame);
+            memcpy(frame,p,16);
+            pbat_put32(frame+20,r.id);
+            return rc;
+        }) == (rc != 0));
+        assert(gets == before+1);
+        if (rc) r = {};
+    }
+    void blocked() {
+        assert(!probe.poll(in,now,[](const uint8_t *, unsigned) { assert(false); return 1; }));
+    }
+    enum Fault { None, Mismatch, Short, Long, Error, Timeout, Late, Send, Tail, Duplicate, Padding };
+    void run(bool os3, Fault fault = None, bool empty = false) {
+        for (unsigned i = 0; i < 8; ++i) {
+            const Fault f = i == 7 ? fault : None;
+            issue(f == Send ? -5 : 0);
+            if (f == Send) continue;
+            blocked();
+            assert(!probe.collect(r,now+999));
+            if (f == Timeout) {
+                now += 1000;
+                assert(probe.collect(r,now));
+                continue;
+            }
+            constexpr unsigned old[] = {1,2,0,5000}, current[] = {0,1,2,0};
+            const unsigned idx = i % 4;
+            const unsigned v = empty ? 0u : (os3 ? old[idx] : current[idx]);
+            pbat_put32(frame+24,f == Mismatch ? 1 : v);
+            if (os3 && idx == 3) {
+                pbat_put32(frame+28,5000);
+                pbat_put32(frame+32,3000);
+                pbat_put32(frame+36,9000);
+                pbat_put32(frame+40,9000);
+                pbat_put32(frame+44,f == Tail ? 2000 : 3000);
+            }
+            if (f == Padding) frame[279] = 1;
+            if (f == Error) pbat_put32(frame+16,17);
+            assert(!r.capture(1,0,frame,280,now) && !r.capture(0,1,frame,280,now));
+            for (unsigned j = 0; j < 24; j += 4) {
+                if (j == 16) continue;
+                frame[j] ^= 1;
+                assert(!r.capture(0,0,frame,280,now));
+                frame[j] ^= 1;
+            }
+            assert(!r.capture(0,0,frame,23,now));
+            now += f == Late ? 1000 : 1;
+            assert(r.capture(0,0,frame,f == Short ? 27 : f == Long ? 281 : 280,now));
+            if (f == Duplicate) assert(r.capture(0,0,frame,280,now));
+            assert(probe.collect(r,now));
+            assert(!r.capture(0,0,frame,280,now));
+            probe.publish(this,snprintf);
+            if (i < 7) assert(strstr(text,"class=unknown"));
+        }
+        blocked();
+        probe.publish(this,snprintf);
+        assert(probe.complete() && strstr(text,"rounds=2"));
+        assert(strstr(text,fault != None ? "class=unknown" : empty ? "class=ambiguous" :
+                           os3 ? "class=os3-candidate" : "class=os4-candidate"));
+    }
+};
+
+int main() {
+    uint8_t digest[32] = {0x01,0xab,0xff};
+    char hex[65];
+    assert(!pianoMcaOs4(digest) && !McaUsbCProbe::digest(nullptr,hex));
+    assert(McaUsbCProbe::digest(digest,hex));
+    assert(!strcmp(hex,"01abff0000000000000000000000000000000000000000000000000000000000"));
+    Link link;
+    link.probe.reset(&link,true,digest,snprintf);
+    assert(!strcmp(hex,link.digestText));
+    link.run(false);
+    assert(link.gets == 8 && !pianoMcaOs4(digest));
+    assert(strstr(link.text,"r1.2100c=ok/0/280/0,0,0 r1.2100d=ok/0/280/1,0,0"));
+    assert(strstr(link.text,"r2.2100e=ok/0/280/2,0,0 r2.21011=ok/0/280/0,0,0"));
+    link.probe.reset(&link,false,nullptr,snprintf);
+    assert(!*link.text && !*link.digestText);
+    link.probe.reset(&link,true,digest,snprintf);
+    link.issue();
+    link.r = {};
+    link.probe.reset(&link,true,nullptr,snprintf);
+    assert(!*link.digestText && !strcmp(link.text,"rounds=0 class=unknown"));
+    assert(!link.r.capture(0,0,link.frame,280,link.now));
+    link.gets = 0; // Restart at 0x2100c, retaining the wire serial.
+    link.run(true);
+    assert(strstr(link.text,"r2.21011=ok/0/280/1388,1388,bb8"));
+    Link{}.run(false,Link::None,true);
+    for (int f = Link::Mismatch; f <= Link::Padding; ++f) {
+        Link bad;
+        bad.run(f == Link::Tail,Link::Fault(f));
+        if (f == Link::Short) assert(strstr(bad.text,"length/0/27"));
+        if (f == Link::Error) assert(strstr(bad.text,"error/11/280"));
+        if (f == Link::Timeout) assert(strstr(bad.text,"timeout/0/0"));
+        if (f == Link::Send) assert(strstr(bad.text,"send/fffffffb/0"));
+    }
+    // A pending diagnostic cannot hold up a telemetry train. Its next
+    // slot must wait while the telemetry reply is outstanding.
+    Link busy;
+    busy.issue();
+    Sm8750ChargeContract c{};
+    c.linked = c.connected = c.sink = c.status_valid = c.seq = 1;
+    unsigned reads = 0;
+    busy.in.poll(c,busy.now,0,[&](const uint8_t *p, unsigned n) {
+        assert(n == 276 && pbat_le32(p+8) == 1 && pbat_le32(p+12) == 0x20002);
+        assert(pbat_le32(p+16) == busy.serial+1);
+        ++reads;
+        return 0;
+    });
+    assert(reads == 1 && busy.r.capture(0,0,busy.frame,280,busy.now));
+    assert(busy.probe.collect(busy.r,busy.now));
+    busy.blocked();
+    puts("PASS MCA USB-C probe");
+}

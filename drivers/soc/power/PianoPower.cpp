@@ -22,6 +22,7 @@
 #if PIANO_POWER_USE_BQ27Z561
 #include "Bq27z561Gauge.h"
 #include "McaControl.h"
+#include "McaUsbCProbe.h"
 #include "Sm8750PowerContract.h"
 #include "pump/Sc8541Probe.h"
 #include <libkern/c++/OSString.h>
@@ -46,6 +47,9 @@ using sm8750power::ChargeRequestSnapshot;
 using sm8750power::LifecycleController;
 using sm8750power::PowerLifecycle;
 using sm8750power::StopPlan;
+#if PIANO_POWER_USE_BQ27Z561
+using sm8750power::McaUsbCProbe;
+#endif
 constexpr uint32_t pdUp = 0x1fffffff;
 constexpr unsigned slots = 32;
 struct Frame {
@@ -67,6 +71,8 @@ struct Runtime {
     Frame inbox[slots];
 #if PIANO_POWER_USE_BQ27Z561
     // All accesses under lock, including from the DSP and PM callbacks.
+    McaUsbCProbe::NormalGet normalGet;
+    McaUsbCProbe::Reply probeReply;
     McaTicket ticket;
     uint32_t events, controls, permitEpoch, permitPd, unsentRaise;
     bool joined, running, supervised, pumpBusy;
@@ -347,13 +353,29 @@ static void receive(void *, const uint8_t *bytes, uint32_t size) {
              (mode == McaMode::Active && McaControl::answer(bytes, size));
 #endif
 #endif
-    if (!wanted || sm8750_qrtr_charger_pd(&generation) != pdUp) return;
+#if PIANO_POWER_USE_BQ27Z561 && !PIANO_POWER_ALLOW_OPLUS_BATTMGR
+    const bool get = owner == PBM_OWNER && pbat_le32(bytes+8) == 1;
+    if (!wanted && !get) return;
+#else
+    if (!wanted) return;
+#endif
+    if (sm8750_qrtr_charger_pd(&generation) != pdUp) return;
     IOLockLock(lock);
     if (!runtime.lifecycle.acceptsCallbacks()) {
         IOLockUnlock(lock);
         return;
     }
 #if PIANO_POWER_USE_BQ27Z561
+#if !PIANO_POWER_ALLOW_OPLUS_BATTMGR
+    const auto route = get ? runtime.probeReply.route(runtime.normalGet,runtime.epoch,generation,bytes,size,uptimeMs())
+                           : McaUsbCProbe::Reply::Inbox;
+    if (route != McaUsbCProbe::Reply::Inbox) {
+        if (runtime.up && route == McaUsbCProbe::Reply::Captured) signal();
+        IOLockUnlock(lock);
+        return;
+    }
+    if (!wanted) { IOLockUnlock(lock); return; }
+#endif
     // Invalidate before enqueue. The worker removes an event from the ring
     // before dispatching it, and a full ring may never dispatch it at all.
     if (mode == McaMode::Active && (!runtime.up || runtime.count == slots || owner == USBC_PAN_OWNER ||
@@ -392,6 +414,9 @@ static bool usbDecided;            // the model has decided on the USB fields: i
 #endif
 #if PIANO_POWER_USE_BQ27Z561
 static McaInput busInput;
+#if !PIANO_POWER_ALLOW_OPLUS_BATTMGR
+static McaUsbCProbe usbProbe;
+#endif
 static McaPolicy policy;
 static McaControl control;
 static uint32_t reviewedEvent, seenControls, floorEvent;
@@ -597,6 +622,13 @@ static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     flag("FirstQueryQueued", false); flag("FirstScalarReply", false);
     runtime.service->removeProperty("LastValidSampleUptimeMS");
 #if PIANO_POWER_USE_BQ27Z561
+#if !PIANO_POWER_ALLOW_OPLUS_BATTMGR
+    IOLockLock(runtime.lock);
+    runtime.normalGet = {};
+    runtime.probeReply = {};
+    IOLockUnlock(runtime.lock);
+    usbProbe.reset(runtime.service,ready,sm8750_adsp_metadata_sha256(),snprintf);
+#endif
     busInput.source.revoke(session.contract);
     policy.resetLink();
     clearLastMcaReadings();
@@ -756,6 +788,49 @@ static uint32_t checkBusSource(uint64_t now, const Frame *priorUcsi = nullptr) {
 #endif
 
 #if PIANO_POWER_USE_BQ27Z561 && !PIANO_POWER_ALLOW_OPLUS_BATTMGR
+// DSP thread. Revalidate the offer immediately before GLINK submission.
+static int fillProbe(uint32_t token, uint8_t *out, uint32_t n) {
+    uint32_t pd;
+    auto *lock = loadRuntimeLock();
+    if (!lock || sm8750_qrtr_charger_pd(&pd) != pdUp) return 0;
+    IOLockLock(lock);
+    const bool valid = runtime.lifecycle.acceptsCallbacks() && runtime.up && !runtime.count &&
+                       !runtime.sleepHandover && !runtime.pumpBusy && (!active() || runtime.running) &&
+                       runtime.probeReply.fill(runtime.epoch,pd,token,out,n,uptimeMs());
+    IOLockUnlock(lock);
+    return valid;
+}
+
+// Worker thread, after control, source and telemetry.
+static void serviceProbe(bool exclusive) {
+    auto *lock = runtime.lock;
+    auto &r = runtime.probeReply;
+    IOLockLock(lock);
+    bool changed = usbProbe.resume(r);
+    changed |= usbProbe.collect(r,uptimeMs());
+    const bool idle = runtime.up && runtime.epoch == session.epoch && !runtime.count &&
+                      (!active() || runtime.running) && !runtime.sleepHandover && !runtime.pumpBusy;
+    IOLockUnlock(lock);
+    if (idle && !exclusive && !control.busy() && !mcaPump.active() && !mcaPump.mippsBusy()) {
+        const uint64_t started = uptimeMs();
+        changed |= usbProbe.poll(busInput,started,[&](const uint8_t *p, unsigned n) {
+            IOLockLock(lock);
+            if (r.waking) { IOLockUnlock(lock); return -1; }
+            r.arm(session.epoch,session.pd,p,started);
+            const uint32_t token = r.id;
+            IOLockUnlock(lock);
+            int rc = sm8750_adsp_send_idle(runtime.channel,fillProbe,token,n);
+            if (rc) {
+                IOLockLock(lock);
+                if (r.id == token) r = {};
+                IOLockUnlock(lock);
+            }
+            return rc;
+        });
+    }
+    if (changed) usbProbe.publish(runtime.service,snprintf);
+}
+
 // Publish rejected tuples separately. They must never populate SourcePDOs.
 static void sourceTrace(uint64_t now, bool committed) {
     if (mode == McaMode::Off) return;
@@ -1514,9 +1589,7 @@ static void pump(uint64_t now) {
 #else
 #if PIANO_POWER_USE_BQ27Z561
     const uint32_t lost = checkBusSource(now);
-    if (busInput.readSource(c, now, [](const uint8_t *p, unsigned size) {
-            return sm8750_adsp_send(runtime.channel, p, size);
-        })) return;
+    if (busInput.readSource(c, now, sendMcaGet)) return;
     // next() can expire a contract. Serialize that decision, not GLINK.
     IOLockLock(runtime.lock);
     inspectGuardLocked(busInput.guardRead(),runtime.count);
@@ -1754,6 +1827,7 @@ static void worker(void *, wait_result_t) {
         pumpPen(ready, now);
 #if PIANO_POWER_USE_BQ27Z561 && !PIANO_POWER_ALLOW_OPLUS_BATTMGR
         sourceTrace(uptimeMs(),false);
+        if (ready) serviceProbe(exclusive);
 #endif
         feedPump(now);
         publishPresence();
@@ -1836,6 +1910,8 @@ static void worker(void *, wait_result_t) {
                 session.slowRefresh = 0;
                 session.contractRefresh = 0;
 #if PIANO_POWER_USE_BQ27Z561
+                runtime.normalGet = {};
+                runtime.probeReply.wake();
                 mcaPump.noteSleepWake(slept);
                 runtime.resumeAt = wokeAt;
                 inspectGuardLocked(busInput.guardRead(),runtime.count);
@@ -2086,6 +2162,8 @@ public:
                     IOLockLock(lock);
                     if (r.lifecycle.acceptsRequests()) {
                         r.sleepHandover = false;
+                        r.normalGet = {};
+                        r.probeReply.wake();
                         r.wakeReset = true;
                         r.sleepIclMa = r.sleepFccMa = 0;
                         ++r.events;

@@ -3,6 +3,7 @@
 // the actual worker and checked write callback with a simulated transport.
 #pragma once
 #include "Sm8750PowerState.h"
+#include "McaUsbCProbe.h"
 #include "../../../common/include/Sm8750AdspContract.h"
 
 extern "C" void sm8750_adsp_health(Sm8750AdspHealth *h) {
@@ -18,6 +19,7 @@ static sm8750power::ChargeConfigStore chargeConfig;
 static constexpr unsigned pdUp = 0x1fffffff;
 static struct Runtime {
     struct Service { template<class T> void setProperty(const char *, T) {} } *service = nullptr;
+    sm8750power::McaUsbCProbe::NormalGet normalGet{};
     McaTicket ticket{};
     bool shutdownPending = false, verifyVbus = false;
     uint64_t releasedAt = 0;

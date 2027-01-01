@@ -1070,8 +1070,7 @@ public:
         pbat_put32(p+4, PBM_TYPE_REQUEST);
         pbat_put32(p+8, writing() ? 2 : 1);
         pbat_put32(p+12, prop);
-        if (!++in.serial) ++in.serial;
-        id = in.serial;
+        id = in.nextSerial();
         pbat_put32(p+16, id);
         if (writing()) {
             if (phase == PumpOp && pumpLen) {
