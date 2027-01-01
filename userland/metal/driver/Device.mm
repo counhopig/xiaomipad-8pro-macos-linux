@@ -78,9 +78,6 @@ void startThread(const char *name, std::function<void()> run) {
     NSMapTable<NSNumber *, AdrenoTexture *> *_specialTextures;          // by slot
     std::vector<std::weak_ptr<Submissions>> _queues;
     std::mutex _queuesLock;
-    adreno::Queue *_queue;                             // for work of the driver's own
-    std::mutex _queueLock;
-
     MemorylessPool<AdrenoMemory *> _memoryless;
     dispatch_source_t _memoryPressure;
 }
@@ -88,7 +85,7 @@ void startThread(const char *name, std::function<void()> run) {
 @synthesize registryID = _registryID, noMemory = _noMemory;
 
 - (instancetype)initWithAccelerator:(io_service_t)accelerator {
-    if (!(self = [super init]) || !(_gpu = adreno::open(accelerator)) || !(_queue = adreno::makeQueue(_gpu))) return nil;
+    if (!(self = [super init]) || !(_gpu = adreno::open(accelerator)) || !(_transferQueue = adreno::makeQueue(_gpu))) return nil;
     if (!(_compiler = [self newCompilerWithFlags:shader::serviceFlags])) return nil;
     _surfaces = [NSMapTable strongToWeakObjectsMapTable];
     _specialTextures = [NSMapTable strongToWeakObjectsMapTable];
@@ -103,7 +100,10 @@ void startThread(const char *name, std::function<void()> run) {
         __weak AdrenoDevice *weakSelf = self;
         dispatch_source_set_event_handler(_memoryPressure, ^{
             AdrenoDevice *strongSelf = weakSelf;
-            if (strongSelf) [strongSelf drainMemoryless];
+            if (strongSelf) {
+                strongSelf->_staging.drain();
+                [strongSelf drainMemoryless];
+            }
         });
         dispatch_resume(_memoryPressure);
     }
@@ -113,6 +113,7 @@ void startThread(const char *name, std::function<void()> run) {
 - (void)dealloc {
     if (_memoryPressure) dispatch_source_cancel(_memoryPressure);
     // AdrenoMemory uses its unretained device during destruction.
+    _staging.drain();
     _memoryless.drain();
     if (_accelerator) IOObjectRelease(_accelerator);
 }
@@ -127,19 +128,6 @@ void startThread(const char *name, std::function<void()> run) {
 - (void)_setDeviceWrapper:(id)wrapper { _wrapper = wrapper; }
 
 // ---- work of its own
-
-- (bool)run:(const std::function<void(VkCommandBuffer)> &)record on:(AdrenoMemory *)memory {
-    VkCommandBuffer commands = adreno::begin(_gpu, VK_COMMAND_BUFFER_LEVEL_PRIMARY, nullptr);
-    if (!commands) return false;
-    record(commands);
-    const bool recorded = vkEndCommandBuffer(commands) == VK_SUCCESS;
-    const adreno::SurfaceUse surface = {memory->_allocation.memory, true};
-    std::lock_guard lock(_queueLock);
-    const uint64_t value = recorded ? adreno::submit(_gpu, _queue, {&commands, 1}, {&surface, memory->_surface ? 1u : 0u}, {}, {}) : 0;
-    const bool done = value && adreno::wait(_gpu, _queue, value, UINT64_MAX) && adreno::newestFault(_queue) != value;
-    adreno::recycle(_gpu, commands);
-    return done;
-}
 
 - (AdrenoMemory *)memoryOfSurface:(IOSurfaceRef)surface {
     NSNumber *name = @(IOSurfaceGetID(surface));

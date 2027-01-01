@@ -18,7 +18,7 @@ static void bindHeap(Device *d, VkCommandBuffer commands) {
         vkCmdSetDescriptorBufferOffsetsEXT(commands, point, d->layout, 0, 1, &buffer, &offset);
 }
 
-VkCommandBuffer begin(Device *d, VkCommandBufferLevel level, const VkCommandBufferInheritanceInfo *inheritance) {
+static VkCommandBuffer start(Device *d, VkCommandBufferLevel level, const VkCommandBufferInheritanceInfo *inheritance, bool checked) {
     const VkCommandBufferAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = state(d).commands,
                                               .level = level, .commandBufferCount = 1};
     VkCommandBuffer commands;
@@ -31,9 +31,18 @@ VkCommandBuffer begin(Device *d, VkCommandBufferLevel level, const VkCommandBuff
     if (inheritance && vk_find_struct_const(inheritance->pNext, COMMAND_BUFFER_INHERITANCE_RENDERING_INFO))
         usage |= VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
     const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = usage, .pInheritanceInfo = inheritance};
-    vkBeginCommandBuffer(commands, &begin);            // Turnip keeps a failure until the end
+    if (vkBeginCommandBuffer(commands, &begin) != VK_SUCCESS && checked) {
+        recycle(d, commands);
+        return VK_NULL_HANDLE;
+    }
     bindHeap(d, commands);
     return commands;
+}
+
+VkCommandBuffer beginTransfer(Device *d) { return start(d, VK_COMMAND_BUFFER_LEVEL_PRIMARY, nullptr, true); }
+
+VkCommandBuffer begin(Device *d, VkCommandBufferLevel level, const VkCommandBufferInheritanceInfo *inheritance) {
+    return start(d, level, inheritance, false);          // other recorders rely on Turnip keeping the failure until end
 }
 
 void recycle(Device *d, VkCommandBuffer commands) {
@@ -158,7 +167,7 @@ static_assert(DrawCommand::primitives == (DI_PT_POINTLIST | DI_PT_LINELIST << 4 
                                        DI_PT_LINELOOP << 20 | DI_PT_TRIFAN << 24));
 static_assert(lineLoop == TU_PRIMITIVE_TOPOLOGY_LINE_LOOP);
 constexpr uint32_t ofPatches(a6xx_patch_type type) {
-    return DI_PT_PATCHES0 + 1 | CP_DRAW_INDX_OFFSET_0_PATCH_TYPE(type) | CP_DRAW_INDX_OFFSET_0_TESS_ENABLE;
+    return (DI_PT_PATCHES0 + 1) | CP_DRAW_INDX_OFFSET_0_PATCH_TYPE(type) | CP_DRAW_INDX_OFFSET_0_TESS_ENABLE;
 }
 static_assert(PatchCommand::primitives[0] == ofPatches(TESS_TRIANGLES) && PatchCommand::primitives[1] == ofPatches(TESS_QUADS));
 static_assert(shader::CP_COND_REG_EXEC == ::CP_COND_REG_EXEC && PatchCommand::predicates[0] > TU_PREDICATE_NON_SUBSAMPLED_NO_FAST_STORE);

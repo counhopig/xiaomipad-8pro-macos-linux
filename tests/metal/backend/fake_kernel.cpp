@@ -19,6 +19,7 @@ std::vector<Job> jobs;
 unsigned calls[GpuMethodCount];
 uint64_t budget = UINT64_MAX;
 bool refuseSubmit;
+unsigned refuseAtSubmit;
 
 alignas(GpuPageBytes) GpuPage page;
 static std::mutex mutex;
@@ -176,6 +177,7 @@ static kern_return_t submitBind(const char *in, size_t bytes, GpuSubmitted &out)
 }
 
 static kern_return_t submit(const char *in, size_t bytes, GpuSubmitted &out) {
+    if (calls[GpuMethodSubmit] == refuseAtSubmit) return kIOReturnBadArgument;
     const GpuSubmit &head = *reinterpret_cast<const GpuSubmit *>(in);
     if (refuseSubmit || bytes > GpuMaxInput || bytes != sizeof(head) + 16 * (head.ibs + head.surfaces + head.waits + head.signals) || !timelines.count(head.queue))
         return kIOReturnBadArgument;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #import "Formats.h"
+#include "Staging.h"
 #include "../backend/adreno.h"
 
 #include <atomic>
@@ -17,6 +18,9 @@ class Submissions;
 @interface AdrenoDevice : _MTLDevice <MTLDeviceSPI> {
 @public
     adreno::Device *_gpu;
+    adreno::Queue *_transferQueue;
+    StagingPool<AdrenoBuffer *> _staging;
+    AdrenoTexture *_Nullable _quarantinedTexture;
     std::atomic<uint64_t> _allocatedBytes;
     std::mutex _sparseLock;                            // of where the tiles of all sparse resources are, in the order of their changes
 }
@@ -40,9 +44,6 @@ class Submissions;
 - (void)add:(const std::shared_ptr<Submissions> &)queue;
 - (bool)isUsing:(AdrenoMemory *)memory;
 - (void)waitForUseOf:(AdrenoMemory *)memory;
-
-// Records work outside any command buffer, runs it and waits for it: false when the GPU failed.
-- (bool)run:(const std::function<void(VkCommandBuffer)> &)record on:(AdrenoMemory *)memory;
 @end
 
 // Capabilities.mm: every answer about what the device can do.
