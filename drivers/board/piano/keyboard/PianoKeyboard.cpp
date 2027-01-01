@@ -1817,7 +1817,7 @@ void PianoKeyboard::dispatch(const Report &r)
       note("touch gesture %u: %u finger%s, %u ms, travel %u, %u moves, %u scrolls%s%s%s%s%s%s%s",
            fPointer.gestures(), g.most, g.most == 1 ? "" : "s", g.ms, g.travel, g.moves, g.scrolls,
            !g.pressed ? "" : g.pressButton == 2 ? ", pressed (right)" : ", pressed (left)",
-           g.tap == 1 ? ", TAP (left click)" : g.tap == 2 ? ", TAP (right click)" : g.tap == 4 ? ", TAP (middle click)" : "",
+           g.tap == 1 ? ", left tap candidate" : g.tap == 2 ? ", TAP (right click)" : g.tap == 4 ? ", TAP (middle click)" : "",
            g.vetoed ? ", tap dropped (a finger on the screen)" : "", g.rested ? ", a resting thumb left out" : "",
            g.typing ? ", ignored (typing)" : "", g.swipe != Swipe::none ? ", three-finger swipe " : "",
            g.swipe != Swipe::none ? swipeName(g.swipe) : "");
@@ -2055,6 +2055,11 @@ void PianoKeyboard::serve()
       }
     }
     now = nowMs();   // frame handlers and unblank timestamp input after the I2C reads
+    if (!fReadAgain && fPointer.tapDeadlineMs() && fGate.pass() && fCover.running()) {
+      uint8_t out[2][kPointerBytes];
+      const unsigned n = fPointer.flushTap(now, fMtHid ? fMtHid->fFeatures.session() : 0, out);
+      for (unsigned i = 0; i < n; ++i) send(Kind::touchpad, out[i], kPointerBytes);
+    }
     if (fAttached && fCover.running() && now >= fKeepaliveMs) {
       sendCommand(kCmdKeyboardPower, 1, "keyboard power (every 12 s)");
       fKeepaliveMs = now + 12000;
@@ -2087,6 +2092,7 @@ void PianoKeyboard::serve()
       sm8750irq::Earliest due{};
       due.add(after + planWaitMs);
       due.add(fCover.nextDeadlineMs());
+      due.add(fPointer.tapDeadlineMs());
       if (!hallLive && fHallNextMs) due.add(fHallNextMs);
       if (fAttached && fCover.running() && fKeepaliveMs) due.add(fKeepaliveMs);
       waitMs = due.waitMs(after);

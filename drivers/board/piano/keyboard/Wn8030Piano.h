@@ -861,6 +861,8 @@ class Pointer {
     uint8_t switchBits = tp[1];
     unsigned slots = count ? (count < kFingers ? count : kFingers) : (countSeen_ ? 0 : kFingers);
     if (count) {
+      // The tap deadline can fall between this primary and its continuation.
+      if (count >= 2 || (switchBits & 3)) tapDue_ = 0;
       if (scan_.total) tapDisqualified_ = true;   // a new primary supersedes an incomplete scan
       scan_.total = 0;
       countSeen_ = true;
@@ -1091,20 +1093,38 @@ class Pointer {
     buttons_ = frameClaim_ ? 0 : buttons;   // claimed: the plain mouse holds nothing, the frames carry the press
     if (emit) {
       put(out[n++], buttons, mx, my, sy, sx);
-      if (mx || my) ++g_.moves;
+      if (mx || my) {
+        // Do not commit during a staggered landing or click later at the moved cursor.
+        tapDue_ = 0;
+        ++g_.moves;
+      }
       if (sx || sy) ++g_.scrolls;
     } else if (claimRelease) {
       put(out[n++], 0, 0, 0, 0, 0);   // the plain mouse lets go as the multitouch frames take the press
     }
     mt_.finalize(fingers != 0, &mo);
-    if (tapButton) {
-      ++taps_;
-      n = 0;   // at a lift or replacement, the tap's two reports are all
-      put(out[n++], tapButton, 0, 0, 0, 0);
-      put(out[n++], 0, 0, 0, 0, 0);
+    // #295: a short lift can precede the first two-tip frame by 47–68 ms.
+    // A replacement can even finish the old tap on the very frame that claims it.
+    if (frameClaim_ || buttons || pendingSession_ != mtSession_) tapDue_ = 0;
+    if (frameClaim_ && tapButton) tapButton = finished_.tap = 0;
+    if (tapButton == 1 && mtSession_) {
+      // A second completed tap commits the first if still pending.
+      tapButton = tapDue_ ? 1 : 0;
+      pendingSession_ = mtSession_;
+      tapDue_ = ms + 80;   // lower end of the reporter's proposed 80–120 ms window
     }
+    if (tapButton) n = emitTap(tapButton, out);
     if (mt) *mt = mo;
     return n;
+  }
+  // Run after draining input so a queued claim wins over the deadline.
+  uint64_t tapDeadlineMs() const { return tapDue_; }
+  unsigned flushTap(uint64_t ms, uint32_t session, uint8_t out[2][kPointerBytes])
+  {
+    if (session != pendingSession_) tapDue_ = 0;
+    if (!tapDue_ || ms < tapDue_) return 0;
+    tapDue_ = 0;
+    return emitTap(1, out);
   }
   // The touch that just ended (once per touch), for the log.
   bool takeGesture(Gesture *g)
@@ -1210,6 +1230,14 @@ class Pointer {
   {
     return kYDen * (dx < 0 ? -dx : dx) + kYNum * (dy < 0 ? -dy : dy);
   }
+  unsigned emitTap(uint8_t button, uint8_t out[2][kPointerBytes])
+  {
+    ++taps_;
+    put(out[0], button, 0, 0, 0, 0);
+    release(out[1]);
+    return 2;
+  }
+
   uint8_t finishTouch(uint64_t ms, bool buttonsDown)
   {
     const uint64_t duration = elapsedMs(ms, downMs_);
@@ -1278,7 +1306,8 @@ class Pointer {
   }
   PointerConfig cfg_;
   CoverMt mt_;
-  uint32_t mtSession_ = 0;
+  uint32_t mtSession_ = 0, pendingSession_ = 0;
+  uint64_t tapDue_ = 0;
   struct Contact {
     uint8_t id;
     int32_t x, y;
