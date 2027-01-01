@@ -110,6 +110,8 @@ inline bool hostGate(bool fresh, const PortView &v)
 struct PortSession {
   bool host = false;                 // the committed view's host witness (hostGate)
   bool connected = false;            // and whether a partner is in
+  int vbus = -1;                     // committed VBUS direction (1 source, 0 sink, -1 unknown)
+  unsigned orientation = 0;          // committed orientation witness (0 unknown, 1 normal, 2 reverse)
   bool counted = false;              // the presence word was read
   uint32_t detaches = 0;             // its detach count then
 
@@ -120,15 +122,37 @@ struct PortSession {
     if (fresh) {
       host = hostGate(true, v);
       connected = v.connected;
+      vbus = v.vbus;
+      orientation = v.orientation;
+    } else if (connected && v.panO && v.agree) {
+      // A verified port notification (agreeing with any active orientation
+      // witnesses such as GPIO61) updates committed orientation while UCSI
+      // status is in flight so a fast reverse replug selects the new lane.
+      orientation = v.orientation;
     }
     if (!presence) return false;
     const uint32_t n = sm8750usbc::UsbcPresence::detaches(*presence);
     const bool detached = counted && n != detaches;
     counted = true;
     detaches = n;
+    if (detached && !fresh) {
+      host = false;
+      connected = false;
+      vbus = -1;
+      orientation = 0;
+    }
     return detached;
   }
 };
+
+// While UCSI status is in flight (!fresh) on a committed connection, a live PAN
+// whose orientation disagreed with GPIO61 on arrival will not re-dirty the view
+// when GPIO61 settles on its own; re-sample GPIO61 and rebuild PortView before
+// follow() and lane selection.
+inline bool pendingPanOrientation(bool fresh, const PortSession &session, const PortView &v)
+{
+  return !fresh && session.connected && v.panO != 0 && !v.agree;
+}
 
 // ------------------------------------------------------------------------------------------------------------ the switch
 enum class SwitchAction : uint8_t { none, toHost, toDevice };

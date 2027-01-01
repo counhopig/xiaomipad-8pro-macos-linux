@@ -2209,6 +2209,7 @@ void portManager(IOService *self, PortLines &lines)
       }
       previous = observed;
     }
+    if (!viewDirty && pendingPanOrientation(ready, session, v)) viewDirty = true;
     if (viewDirty) {
       if constexpr (pianousb::hasOrientationGpio) {
         const PinWords orientPin = surveyOrientationPin(load);
@@ -2266,7 +2267,7 @@ void portManager(IOService *self, PortLines &lines)
         a = SwitchAction::toDevice;
       } else if (gLoan.diagnostic) a = SwitchAction::none;
     }
-    const int orientation = ordered ? pins.usbOrientation(v.orientation) : -1;
+    const int orientation = ordered ? pins.usbOrientation(session.orientation) : -1;
     const bool reassign = ordered && gLive.active && !gLoan.diagnostic && gLive.reassign(orientation);
     if (reassign) {
       a = SwitchAction::toDevice;
@@ -2295,9 +2296,9 @@ void portManager(IOService *self, PortLines &lines)
       if (!dwc3Owns || !sharedDomain(diagnostic)) {
         rs.defer(nowMs() + 2000);
       } else if (gLoan.begin(nowMs(), gArgs.diagnosticSeconds <= 3600 ? gArgs.diagnosticSeconds * 1000 : 0, diagnostic)) {
-        note("usb-a2b loan BEGIN budget-s %u diagnostic %u VBUS-witness %d", diagnostic ? gArgs.diagnosticSeconds : 0, diagnostic, v.vbus);
+        note("usb-a2b loan BEGIN budget-s %u diagnostic %u VBUS-witness %d", diagnostic ? gArgs.diagnosticSeconds : 0, diagnostic, session.vbus);
         __atomic_store_n(&gLoanRequest, 2u, __ATOMIC_RELEASE);
-        traceBegin(v.vbus, diagnostic);
+        traceBegin(session.vbus, diagnostic);
         traceStep(trace::kRelease);
         uint32_t st = dwc3Ask(sm8750usb::kAskRelease, 2000);
         // Not done in time: cancelled. A release the USB thread already took is waited out, and a released controller is lent
@@ -2309,12 +2310,13 @@ void portManager(IOService *self, PortLines &lines)
         if (!free) loanFailure("gadget-release");
         else traceStep(trace::kReleased);
         gNubPowerInputs = sm8750usbhost::UsbPowerInputs{};
-        gNubPowerInputs.vbusDirection = v.vbus;
-        gNubPowerInputs.sinkHost = (v.vbus == 0);
+        gNubPowerInputs.vbusDirection = session.vbus;
+        gNubPowerInputs.sinkHost = (session.vbus == 0);
         gNubPowerInputs.superSpeedActive = false;
         gNubPowerInputs.otgBoostLimitMa = pianousb::otgBoostMa;
         gNubPowerInputs.diagnostic = diagnostic;
-        const bool ok = free && liveUp(gLive, v.orientation, orientation);
+        const unsigned liveOrientation = orientation >= 0 ? unsigned(orientation + 1) : session.orientation;
+        const bool ok = free && liveUp(gLive, liveOrientation, orientation);
         if (free && gReturnSafe && gLive.usb3 && (!ok || gLive.sw.pipeFallback)) {
           gPhy.off(kPhyUsb3);
           gLive.usb3 = false;
