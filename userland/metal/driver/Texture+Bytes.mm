@@ -39,8 +39,6 @@ struct TextureTransfer {
             }
     }
     bool begin() {
-        if (!staging.contents) return false;
-        if (upload) copyRows();
         commands = adreno::beginTransfer(gpu);
         return commands != nullptr;
     }
@@ -78,6 +76,9 @@ struct TextureTransfer {
               level:(NSUInteger)level
               slice:(NSUInteger)slice
           toTexture:(bool)toTexture {
+    // Resources hold an unretained device. Keep its pool alive through waits and
+    // destruction of both callers' local buffers, including on failed transfers.
+    __attribute__((objc_precise_lifetime)) AdrenoDevice *owner = _device;
     format::Info info = format::info(_shape.pixelFormat);
     const format::Coded *coded = info.blockBytes ? nullptr : format::coded(_shape.pixelFormat);
     if (coded && coded->second == MTLPixelFormatInvalid) info.blockBytes = coded->texelBytes;
@@ -104,11 +105,14 @@ struct TextureTransfer {
     if (region.size.depth > 1 && (bytesPerImage < plane || bytesPerImage > (SIZE_MAX - plane) / (region.size.depth - 1)))
         return logRefusal(@"texture image pitch");
     if (_rows) {
-        for (NSUInteger y = 0; y < rows; y++) {
-            char *row = _rows + (region.origin.y / info.blockHeight + y) * _bytesPerRow + region.origin.x / info.blockWidth * info.blockBytes;
-            char *line = bytes + y * bytesPerRow;
-            memcpy(toTexture ? row : line, toTexture ? line : row, rowBytes);
-        }
+        if (!owner->_staging.direct([&] {
+            for (NSUInteger y = 0; y < rows; y++) {
+                char *row = _rows + (region.origin.y / info.blockHeight + y) * _bytesPerRow + region.origin.x / info.blockWidth * info.blockBytes;
+                char *line = bytes + y * bytesPerRow;
+                memcpy(toTexture ? row : line, toTexture ? line : row, rowBytes);
+            }
+            return true;
+        })) logRefusal(@"linear texture transfer");
         return;
     }
     if (_tenBit) {                                     // two dimensions, one level
@@ -172,7 +176,7 @@ struct TextureTransfer {
     const VkDevice device = _device->_gpu->handle;
     if (_hostTransfer && !(bytesPerRow % info.blockBytes) && !(bytesPerImage % bytesPerRow) &&
         bytesPerRow / info.blockBytes <= UINT32_MAX / info.blockWidth && bytesPerImage / bytesPerRow <= UINT32_MAX / info.blockHeight) {
-        VkResult result;
+        bool done;
         const uint32_t rowTexels = uint32_t(bytesPerRow / info.blockBytes * info.blockWidth);
         const uint32_t imageRows = bytesPerImage ? uint32_t(bytesPerImage / bytesPerRow * info.blockHeight) : 0;
         if (toTexture) {
@@ -192,7 +196,7 @@ struct TextureTransfer {
                 .regionCount = 1,
                 .pRegions = &part,
             };
-            result = vkCopyMemoryToImage(device, &copy);
+            done = _device->_staging.direct([&] { return vkCopyMemoryToImage(device, &copy) == VK_SUCCESS; });
         } else {
             const VkImageToMemoryCopy part = {
                 .sType = VK_STRUCTURE_TYPE_IMAGE_TO_MEMORY_COPY,
@@ -210,10 +214,10 @@ struct TextureTransfer {
                 .regionCount = 1,
                 .pRegions = &part,
             };
-            result = vkCopyImageToMemory(device, &copy);
+            done = _device->_staging.direct([&] { return vkCopyImageToMemory(device, &copy) == VK_SUCCESS; });
         }
-        if (result != VK_SUCCESS) logRefusal(@"host texture transfer");
-        return result == VK_SUCCESS;
+        if (!done) logRefusal(@"host texture transfer");
+        return done;
     }
     const NSUInteger rowBytes = (region.size.width + info.blockWidth - 1) / info.blockWidth * info.blockBytes;
     const NSUInteger rows = (region.size.height + info.blockHeight - 1) / info.blockHeight;
@@ -222,11 +226,23 @@ struct TextureTransfer {
         logRefusal(@"texture staging size");
         return false;
     }
-    const bool done = _device->_staging.run(rowBytes * rows * region.size.depth, [&](size_t length) {
+    // Compare whole Vulkan allocations, including all views and small suballocations.
+    // Imported, sparse and heap resources may alias even across different handles.
+    const bool independent = toTexture && storageMode(_options) == MTLStorageModePrivate &&
+                             !_heap && !_sparse && !_copied && !self.buffer && _memory &&
+                             !_memory->_surface && !_memory->_memoryless;
+    const VkDeviceMemory destination = independent ? _memory->_allocation.memory : VK_NULL_HANDLE;
+    TextureTransfer copy{self, nil, part, toTexture, bytes, bytesPerRow, bytesPerImage, rowBytes, rows};
+    const size_t packedBytes = rowBytes * rows * region.size.depth;
+    const bool done = _device->_staging.run(packedBytes, destination, [&](size_t length) {
         if (adreno::lost(_device->_gpu)) return (AdrenoBuffer *)nil;
         return [[AdrenoBuffer alloc] initWithDevice:_device length:length options:MTLResourceStorageModeShared];
     }, [&](AdrenoBuffer *buffer) {
-        TextureTransfer copy{self, buffer, part, toTexture, bytes, bytesPerRow, bytesPerImage, rowBytes, rows};
+        if (!buffer.contents) return false;
+        copy.staging = buffer;
+        if (toTexture) copy.copyRows();
+        return true;
+    }, [&](AdrenoBuffer *) {
         const auto result = checkedTransfer(toTexture, copy);
         if (result == Transfer::uncertain) _device->_quarantinedTexture = self;
         return result;
