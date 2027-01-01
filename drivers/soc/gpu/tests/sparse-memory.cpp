@@ -57,6 +57,9 @@ static void binding()
     a.bind(a.q.handle,{a.sparse.handle,two.handle,{{0,1,1},{9,1,1},{62,0,2}}});
     rig.settle();
     CHECK(rig.load(a.at(0))==0x21 && rig.load(a.at(9))==0x21 && rig.load(a.at(63))==0x21 && rig.load(a.at(3))==0x21 && !rig.load(a.at(10)));
+    const auto cuts=rig.space.tlbStats().origins[unsigned(GpuCut::Rebind)];
+    CHECK(cuts.removed==7 && cuts.gaps==60 && cuts.spans[0].cuts==2 && cuts.spans[1].cuts==1);
+    CHECK(cuts.spans[1].transactions==1 && rig.space.tlbStats().writes==67);
     /* None again. */
     a.bind(a.q.handle,{a.sparse.handle,0,{{0,0,3},{63,0,1}}});
     rig.settle();

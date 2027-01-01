@@ -116,9 +116,11 @@ IOReturn NativeAdrenoSmmuContext::flush(uint64_t iova,uint64_t bytes)
         ++t.reads;
         return t.io->read32(t.io->cookie,at,value);
     };
+    const uint64_t start=GpuNow();
     const auto status=bytes && bytes<=uint64_t(ArmSmmu4KTlbPageLimit)*4096?
         ArmSmmu4KSyncContextTlbPages(&io,offset,config_.asid,iova,bytes,Budget):
         ArmSmmu4KSyncContextTlb(&io,offset,config_.asid,Budget);
+    maintenance_.ticks+=GpuNow()-start;
     maintenance_.ranges+=tx.writes!=0;
     maintenance_.asids+=tx.asid;
     maintenance_.writes+=tx.writes;

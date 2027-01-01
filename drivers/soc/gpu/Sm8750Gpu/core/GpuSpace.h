@@ -14,8 +14,19 @@ struct GpuRange {
 };
 struct GpuAccess {unsigned permissions;bool cached;};  /* ArmSmmu4KRead...; cached: write-back, snooping the CPU's caches */
 
-struct GpuTlbStats {
+enum class GpuCut {Unmap,Release,Purge,Evict,Rebind,Count};
+struct GpuCutStats {
+    /* One cut even if asleep. Transactions and absolute time only while programming the bank, excluding wake settle. */
+    struct Span {uint64_t cuts=0,transactions=0,ticks=0;};
+    Span spans[6]{};                                  /* through 16, 64, 128, 256, 512 pages, then larger */
+    uint64_t removed=0,gaps=0;                        /* gaps between pieces may still have translations */
+};
+struct GpuTlbMaintenance {
+    uint64_t ticks=0;                                 /* including settle, converted once at readout */
     uint64_t ranges=0,asids=0,writes=0,syncs=0,retries=0,maxRetries=0;
+};
+struct GpuTlbStats : GpuTlbMaintenance {
+    GpuCutStats origins[unsigned(GpuCut::Count)]{};
     uint64_t notReady=0,settled=0;
 };
 
@@ -31,7 +42,7 @@ public:
     GpuSpace(const GpuSpace &)=delete;
     GpuSpace &operator=(const GpuSpace &)=delete;
     IOReturn prepare(const GpuSpaceConfig &,uint64_t *root);
-    IOReturn attach(const GpuWalker &,const GpuTlbStats *maintenance=nullptr);
+    IOReturn attach(const GpuWalker &,const GpuTlbMaintenance *maintenance=nullptr);
     GpuTlbStats tlbStats();
 
     /* The lowest free addresses of the pool, 64 KiB aligned and never across a 4 GiB line, which the firmware cannot fetch over. Refused
@@ -47,7 +58,7 @@ public:
      * for what they had. */
     IOReturn rebind(GpuRange *,const GpuBindRange *pieces,unsigned count,const GpuMemory *,GpuAccess);
     /* When this returns the GPU no longer reaches the pages. It may wait for a recovery. */
-    void unmap(GpuRange *);
+    void unmap(GpuRange *,GpuCut origin=GpuCut::Unmap);
     void release(GpuRange *);
     /* What was unmapped while the GPU slept leaves the TLB here, before the first job after the wake. */
     void settle();
@@ -74,8 +85,8 @@ private:
     size_t chunk_count_=0,free_pages_=0;
     uint64_t free_head_=0;                             /* free table pages, linked through their first word */
     GpuWalker walker_{};
-    const GpuTlbStats *maintenance_=nullptr;           /* same lifetime and serialization as walker_ */
-    uint64_t not_ready_=0,settled_=0;
+    const GpuTlbMaintenance *maintenance_=nullptr;           /* same lifetime and serialization as walker_ */
+    GpuTlbStats stats_{};
     GpuMemory nothing_;                                /* the page of zeros that hollow ranges have everywhere */
     GpuAccess nothing_access_{};
     bool attached_=false,dead_=false,stale_=false;
@@ -85,8 +96,8 @@ private:
     IOReturn grow(size_t pages);
     IOReturn addChunk(size_t bytes);
     IOReturn mapRuns(GpuRange *,const ArmSmmu4KPagedRuns &,GpuAccess);
-    void cut(const GpuRange *,const GpuBindRange *pieces,unsigned count);
-    bool flush(uint64_t iova,uint64_t bytes);
+    void cut(const GpuRange *,const GpuBindRange *pieces,unsigned count,GpuCut);
+    bool flush(uint64_t iova,uint64_t bytes,GpuCutStats::Span &);
     void fail();
     static int tableAllocate(void *,uint64_t *,volatile uint64_t **);
     static void tableRelease(void *,uint64_t,volatile uint64_t *);

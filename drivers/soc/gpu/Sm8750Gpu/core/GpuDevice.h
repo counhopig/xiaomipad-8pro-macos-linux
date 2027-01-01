@@ -214,13 +214,13 @@ private:
     uint64_t doneUpTo(const GpuConnection *c) const {return c->first?c->first->serial-1:c->submitted;}
     GpuBuffer *newBuffer(GpuConnection *);
     IOReturn back(GpuBuffer *);                        /* wires and maps; the bytes are charged */
-    void unback(GpuBuffer *);
+    void unback(GpuBuffer *,GpuCut);
     IOReturn hollow(GpuBuffer *,uint64_t bytes,uint64_t kept);
     void assign(GpuBuffer *sparse,const GpuBindRange &,GpuBuffer *memory);
     void destroy(GpuBuffer *);
     IOReturn importSurface(GpuConnection *,void *task,uint32_t id,GpuBoCreated *);
     void askLocked(GpuSurface *,bool render_server);
-    void unpin(GpuSurface *);
+    void unpin(GpuSurface *,GpuCut);
     void destroy(GpuSurface *);
     static GpuJob *newJob(size_t ibs,size_t surfaces,size_t waits,size_t signals,size_t ranges=0);
     static void deleteJob(GpuJob *);

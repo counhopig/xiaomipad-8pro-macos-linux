@@ -697,6 +697,16 @@ size_t GpuDevice::describe(char *out,size_t size)
     line("TLB ranges %llu ASIDs %llu TLBIVAL %llu TLBSYNC %llu retries %llu max %llu NotReady %llu settled %llu\n",
         number(tlb.ranges),number(tlb.asids),number(tlb.writes),number(tlb.syncs),number(tlb.retries),number(tlb.maxRetries),
         number(tlb.notReady),number(tlb.settled));
+    const auto us=[&](uint64_t ticks) {return number(GpuAbsToNs(ticks)/1000);};
+    line("TLB total %llu us including settle, cuts/transactions/us by pages <=16 <=64 <=128 <=256 <=512 >512\n",us(tlb.ticks));
+    const char *const names[]={"unmap","release","purge","evict","rebind"};
+    static_assert(sizeof names/sizeof *names==unsigned(GpuCut::Count));
+    for(unsigned i=0;i<unsigned(GpuCut::Count);++i) {
+        const auto &source=tlb.origins[i];
+        line("TLB %s removed %llu gap pages %llu",names[i],number(source.removed),number(source.gaps));
+        for(const auto &span:source.spans)line(" %llu/%llu/%llu",number(span.cuts),number(span.transactions),us(span.ticks));
+        line("%s","\n");
+    }
     for(unsigned r=0;r<GpuRings::Count;++r) {
         const auto &f=stats.frames[r];
         line("ring %u: framed %llu resets %llu IBs %llu separators %llu NOPs %llu same-context outstanding at enqueue %llu\n",

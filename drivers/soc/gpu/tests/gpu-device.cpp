@@ -151,6 +151,7 @@ static void purgeable()
     *reinterpret_cast<uint32_t *>(b.cpu)=8;
     CHECK(state(b.handle,GpuBoVolatile)==GpuBoKeep && !rig.reach(b.iova));
     CHECK(state(b.handle,GpuBoKeep)==GpuBoVolatile && *rig.cpu(b.iova)==8);
+    CHECK(rig.space.tlbStats().origins[unsigned(GpuCut::Purge)].spans[0].cuts==2);
     /* Memoryless: an address, until something needs it. */
     const GpuBoCreated later=a.bo(Page,GpuBoUnbacked|GpuBoNoCpu);
     CHECK(!rig.reach(later.iova) && state(later.handle,GpuBoKeep)==GpuBoEmpty && rig.reach(later.iova));
@@ -250,6 +251,7 @@ static void arrivalPhases()
         CHECK(rig.device.describe(text,sizeof text)<sizeof text-1);
         CHECK(strstr(text,"arrival ns total/max: queue 5002000/5001000 charge 3000/3000 wire 5000000/5000000 map 0/0 scan 0/0"));
         CHECK(strstr(text,"pins first 2 rewired 0 render asks 1 cold jobs 0 failed 0 skipped 0"));
+        CHECK(strstr(text,"TLB release removed 1 gap pages 0 1/1/0"));
         CHECK(strstr(text,"TLB ranges 1 ASIDs 0 TLBIVAL 1 TLBSYNC 1 retries 0 max 0 NotReady 0 settled 0"));
     }
     char tiny[3]={'x','x','x'};
@@ -278,6 +280,7 @@ static void surfacePages()
     /* A job that comes while the sweeper gives the pages back gets them again. */
     pages.unwired=[&] {a.submit(q.handle,{{a.ib(3)},uses});CHECK(!rig.onRing());};
     for(int i=0;i<3;++i) {rig.device.tick();rig.settle();}
+    CHECK(rig.space.tlbStats().origins[unsigned(GpuCut::Evict)].removed==3);
     CHECK(!pages.unwired && pages.wired==1 && rig.onRing()==1);
     rig.run();
     CHECK((rig.ran==Tags{2,1,3}) && !a.slot(q.fault_slot));

@@ -69,7 +69,7 @@ class NativeAdrenoSmmuContext final {
     size_t stream_count_=0,routed_=0;
     uint64_t upper_guard_=0;
     NativeAdrenoSmmuPower power_{};
-    GpuTlbStats maintenance_{};
+    GpuTlbMaintenance maintenance_{};
     unsigned bank_=0;
     bool prepared_=false,programmed_=false,attached_=false,poisoned_=false;
     IOReturn flush(uint64_t iova,uint64_t bytes);

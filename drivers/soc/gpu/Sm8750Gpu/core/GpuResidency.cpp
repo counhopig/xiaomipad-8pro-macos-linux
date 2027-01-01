@@ -51,9 +51,9 @@ IOReturn GpuDevice::back(GpuBuffer *b)
     if(status)wired_-=b->memory.bytes();else b->owner->bytes+=b->memory.bytes();
     return status;
 }
-void GpuDevice::unback(GpuBuffer *b)
+void GpuDevice::unback(GpuBuffer *b,GpuCut origin)
 {
-    config_.space->unmap(&b->range);
+    config_.space->unmap(&b->range,origin);
     b->memory.unwire();
     GpuHeld held(lock_);
     wired_-=b->memory.bytes();b->owner->bytes-=b->memory.bytes();
@@ -106,7 +106,7 @@ void GpuDevice::rebind()
 void GpuDevice::destroy(GpuBuffer *b)
 {
     if(b->cpu)config_.services.unmap(b->cpu);
-    if(b->range.mapped && !b->range.hollow)unback(b);
+    if(b->range.mapped && !b->range.hollow)unback(b,GpuCut::Release);
     const uint32_t hollow=uint32_t(b->range.bytes/GpuPageSize);
     config_.space->release(&b->range);
     if(b->bound) {
@@ -328,9 +328,9 @@ void GpuDevice::work()
     }
     drive();
 }
-void GpuDevice::unpin(GpuSurface *s)
+void GpuDevice::unpin(GpuSurface *s,GpuCut origin)
 {
-    config_.space->unmap(&s->range);
+    config_.space->unmap(&s->range,origin);
     s->memory.unwire();
     s->memory.settlePurge();
     GpuHeld held(lock_);
@@ -338,7 +338,7 @@ void GpuDevice::unpin(GpuSurface *s)
 }
 void GpuDevice::destroy(GpuSurface *s)
 {
-    if(s->range.mapped)unpin(s);
+    if(s->range.mapped)unpin(s,GpuCut::Release);
     config_.space->release(&s->range);
     s->memory.release();
     if(s->written.timeline)s->written.timeline->release();
@@ -394,10 +394,10 @@ bool GpuDevice::giveBack()
     }
     if(b) {
         if(b->closed) {if(!b->bindings)destroy(b);}    /* else assign() brings it back */
-        else if(b->wanted!=GpuPurge::Keep && b->applied==GpuPurge::Keep) {unback(b);b->memory.purge(b->wanted);b->applied=b->wanted;}
+        else if(b->wanted!=GpuPurge::Keep && b->applied==GpuPurge::Keep) {unback(b,GpuCut::Purge);b->memory.purge(b->wanted);b->applied=b->wanted;}
     } else if(gone)destroy(gone);
     else if(cold) {
-        unpin(cold);
+        unpin(cold,GpuCut::Evict);
         GpuHeld held(lock_);
         cold->pages=GpuSurfacePages::Cold;
         if(--cold->jobs)askLocked(cold,false);         /* a job came meanwhile */
