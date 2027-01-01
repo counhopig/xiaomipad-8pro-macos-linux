@@ -10,6 +10,11 @@
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
 static A830SmmuModel model;
 static unsigned cases;
+uint64_t GpuNow()
+{
+    static uint64_t clock;
+    return clock+=750;                                /* absolute ticks per native transaction */
+}
 
 static uint32_t sctlrRead() {return 0x167u;}
 static uint32_t tcrOf(unsigned cb) {return cb==0?0xB5A03520u:0x80803520u;}
@@ -746,6 +751,22 @@ static void takeOverCases()
     CHECK(!space.ownerAt(top));
     CHECK(model.tlbival.size()==4);
     for(size_t i=0;i<4;++i)CHECK(model.tlbival[i]==(uint64_t(1)<<48|((top>>12)+i)));
+    const unsigned release=unsigned(GpuCut::Release);
+    for(const auto &[pages,bucket]:{std::pair{16,0},{17,1},{64,1},{65,2},{128,2},{129,3},{256,3},{257,4}}) {
+        GpuRange edge;
+        CHECK(!space.reserve(&edge,pages*4096));
+        CHECK(!space.fill(&edge,page,{ArmSmmu4KRead,false}));
+        const auto prior=space.tlbStats();
+        space.release(&edge);
+        const auto after=space.tlbStats();
+        CHECK(after.writes==prior.writes+pages && after.asids==prior.asids && after.syncs==prior.syncs+1);
+        for(int i=0;i<6;++i) {
+            const auto &a=prior.origins[release].spans[i],&b=after.origins[release].spans[i];
+            CHECK(b.cuts==a.cuts+(i==bucket) && b.transactions==a.transactions+(i==bucket));
+            CHECK(b.ticks==a.ticks+750*(i==bucket));
+        }
+    }
+    const auto writes=model.tlbival.size();
     const auto before=space.tlbStats();
     GpuRange big;
     CHECK(space.reserve(&big,512*4096)==0);
@@ -754,9 +775,10 @@ static void takeOverCases()
     model.tlb_busy=7;
     space.release(&big);
     const auto range=space.tlbStats();
+    CHECK(range.origins[release].spans[4].cuts==before.origins[release].spans[4].cuts+1 && range.ticks==before.ticks+750);
     CHECK(range.ranges==before.ranges+1 && range.asids==before.asids && range.writes==before.writes+512);
     CHECK(range.syncs==before.syncs+1 && range.retries==before.retries+7 && range.maxRetries==7);
-    CHECK(model.tlbival.size()==516 && model.reads==range_reads+8);
+    CHECK(model.tlbival.size()==writes+512 && model.reads==range_reads+8);
     model.tlb_busy=2;
     CHECK(space.reserve(&big,513*4096)==0);
     CHECK(big.iova==GpuPoolStart);
@@ -766,6 +788,7 @@ static void takeOverCases()
     space.release(&big);
     CHECK(model.tlbiasid==asids+1);
     const auto full=space.tlbStats();
+    CHECK(full.origins[release].spans[5].transactions==range.origins[release].spans[5].transactions+1 && full.ticks==range.ticks+750);
     CHECK(full.ranges==range.ranges && full.asids==range.asids+1 && full.writes==range.writes);
     CHECK(full.syncs==range.syncs+1 && full.retries==range.retries+2 && full.maxRetries==7);
     CHECK(model.last_tlbiasid==1);
@@ -781,6 +804,7 @@ static void takeOverCases()
     const uint32_t syncs=model.tlbsync;
     space.release(&sleeper);
     const auto deferred=space.tlbStats();
+    CHECK(deferred.origins[release].spans[0].cuts==full.origins[release].spans[0].cuts+1 && deferred.ticks==full.ticks);
     CHECK(deferred.notReady==full.notReady+1 && deferred.settled==full.settled && deferred.syncs==full.syncs);
     CHECK(!leafOf(0,GpuPoolStart));
     CHECK(model.tlbsync==syncs);
@@ -791,6 +815,8 @@ static void takeOverCases()
     space.settle();
     CHECK(model.tlbsync==syncs+1);
     const auto resumed=space.tlbStats();
+    CHECK(resumed.ticks==full.ticks+750 && resumed.origins[release].spans[0].ticks==full.origins[release].spans[0].ticks);
+    CHECK(resumed.origins[release].spans[0].transactions==full.origins[release].spans[0].transactions);
     CHECK(resumed.settled==full.settled+1 && resumed.notReady==deferred.notReady);
     CHECK(resumed.asids==full.asids+1 && resumed.syncs==full.syncs+1 && resumed.retries==full.retries+2);
     gpu.setPower({});
@@ -812,6 +838,8 @@ static void takeOverCases()
     model.tlb_stuck=true;
     space.unmap(&poison);
     const auto failed=space.tlbStats();
+    CHECK(failed.origins[unsigned(GpuCut::Unmap)].spans[0].cuts==resumed.origins[unsigned(GpuCut::Unmap)].spans[0].cuts+1);
+    CHECK(failed.ticks==resumed.ticks+750);
     CHECK(failed.syncs==resumed.syncs+1 && failed.ranges==resumed.ranges+1 && failed.writes==resumed.writes+1);
     CHECK(failed.maxRetries>7 && failed.retries==resumed.retries+failed.maxRetries && failed.settled==resumed.settled);
     CHECK(space.dead());

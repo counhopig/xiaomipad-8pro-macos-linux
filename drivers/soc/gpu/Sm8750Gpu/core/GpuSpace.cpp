@@ -112,7 +112,7 @@ IOReturn GpuSpace::prepare(const GpuSpaceConfig &config,uint64_t *root)
     *root=space_.root_physical;
     return kIOReturnSuccess;
 }
-IOReturn GpuSpace::attach(const GpuWalker &walker,const GpuTlbStats *maintenance)
+IOReturn GpuSpace::attach(const GpuWalker &walker,const GpuTlbMaintenance *maintenance)
 {
     if(!space_.prepared || attached_ || walker.root!=space_.root_physical)return kIOReturnBadArgument;
     walker_=walker;maintenance_=maintenance;attached_=true;
@@ -180,7 +180,7 @@ IOReturn GpuSpace::reserveAt(GpuRange *range,uint64_t iova,uint64_t bytes)
 void GpuSpace::release(GpuRange *range)
 {
     if(!range->bytes)return;
-    unmap(range);
+    unmap(range,GpuCut::Release);
     GpuHeld held(lock_);
     const size_t at=after(range->iova);
     memmove(ranges_+at,ranges_+at+1,(count_-at-1)*sizeof *ranges_);
@@ -259,7 +259,7 @@ IOReturn GpuSpace::rebind(GpuRange *range,const GpuBindRange *pieces,unsigned co
     if(!range->hollow || (memory && !memory->wired()))return kIOReturnBadArgument;
     const ArmSmmu4KPagedAttrs attrs=attrsOf(memory?access:nothing_access_);
     uint64_t nothing=nothing_.spans()[0].physical;
-    cut(range,pieces,count);
+    cut(range,pieces,count,GpuCut::Rebind);
     GpuHeld held(lock_);
     for(unsigned i=0;i<count;++i) {
         if(dead_)return kIOReturnNotReady;
@@ -273,14 +273,20 @@ IOReturn GpuSpace::rebind(GpuRange *range,const GpuBindRange *pieces,unsigned co
     return dead_?kIOReturnIOError:kIOReturnSuccess;
 }
 /* Under lock_. False: left to settle(). */
-bool GpuSpace::flush(uint64_t iova,uint64_t bytes)
+bool GpuSpace::flush(uint64_t iova,uint64_t bytes,GpuCutStats::Span &span)
 {
+    const uint64_t before=maintenance_?maintenance_->ticks:0;
+    const uint64_t attempts=maintenance_?maintenance_->ranges+maintenance_->asids:0;
     const IOReturn status=walker_.flush(walker_.context,iova,bytes);
-    if(status==kIOReturnNotReady) {++not_ready_;stale_=true;return false;}
+    if(maintenance_) {
+        span.ticks+=maintenance_->ticks-before;
+        span.transactions+=maintenance_->ranges+maintenance_->asids-attempts;
+    }
+    if(status==kIOReturnNotReady) {++stats_.notReady;stale_=true;return false;}
     if(status)fail();
     return true;
 }
-void GpuSpace::unmap(GpuRange *range)
+void GpuSpace::unmap(GpuRange *range,GpuCut origin)
 {
     if(!range->mapped)return;
     {
@@ -288,28 +294,36 @@ void GpuSpace::unmap(GpuRange *range)
         range->mapped=false;
     }
     const GpuBindRange all={0,0,uint32_t(range->bytes/GpuPageSize)};
-    cut(range,&all,1);
+    cut(range,&all,1,origin);
     range->hollow=false;
 }
 /* The pieces have no page, and the TLB knows none for them, when this returns. */
-void GpuSpace::cut(const GpuRange *range,const GpuBindRange *pieces,unsigned count)
+void GpuSpace::cut(const GpuRange *range,const GpuBindRange *pieces,unsigned count,GpuCut origin)
 {
     const GpuBindRange &first=pieces[0],&last=pieces[count-1];
     const uint64_t iova=range->iova+first.page*uint64_t(GpuPageSize),bytes=(uint64_t(last.page)+last.pages-first.page)*GpuPageSize;
+    const uint64_t pages=bytes/GpuPageSize;
+    auto &source=stats_.origins[unsigned(origin)];
+    auto &span=source.spans[pages<=16?0:pages<=64?1:pages<=128?2:pages<=256?3:pages<=512?4:5];
     bool flushed;
     {
         GpuHeld held(lock_);
         if(dead_)return;
+        uint64_t removed=0;
         for(unsigned i=0;i<count;++i) {
             ArmSmmu4KPagedPlan plan;
             if(ArmSmmu4KPagedUnmap(&space_,range->iova+pieces[i].page*uint64_t(GpuPageSize),pieces[i].pages*uint64_t(GpuPageSize),
                 range->hollow?nullptr:&range->attrs,nullptr,0,&plan)) {fail();return;}
+            removed+=pieces[i].pages;
         }
-        flushed=flush(iova,bytes);
+        ++span.cuts;
+        source.removed+=removed;
+        source.gaps+=pages-removed;
+        flushed=flush(iova,bytes,span);
     }
     while(!flushed && !walker_.still(walker_.context)) {
         GpuHeld held(lock_);
-        flushed=dead_ || flush(iova,bytes);
+        flushed=dead_ || flush(iova,bytes,span);
     }
 }
 void GpuSpace::settle()
@@ -318,13 +332,13 @@ void GpuSpace::settle()
     if(!stale_ || dead_)return;
     stale_=false;
     if(walker_.settle(walker_.context))fail();
-    else ++settled_;
+    else ++stats_.settled;
 }
 GpuTlbStats GpuSpace::tlbStats()
 {
     GpuHeld held(lock_);
-    GpuTlbStats stats=maintenance_?*maintenance_:GpuTlbStats{};
-    stats.notReady=not_ready_;stats.settled=settled_;
+    GpuTlbStats stats=stats_;
+    if(maintenance_)static_cast<GpuTlbMaintenance &>(stats)=*maintenance_;
     return stats;
 }
 
