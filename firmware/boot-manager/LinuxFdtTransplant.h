@@ -256,11 +256,11 @@ static inline int lfdt_exact(const char *p, unsigned n, const char *word)
 }
 
 static inline int lfdt_record(struct lfdt_words *words, const char *key, unsigned k,
-                              const char *v, unsigned n)
+                              const char *v, unsigned n, int scalar)
 {
     for (unsigned i = 0; i < LFDT_KEYS; ++i) {
         if (!lfdt_exact(key, k, lfdt_keys[i].key)) continue;
-        if (words->v[i]) return 0;
+        if (!scalar || words->v[i]) return 0;
         if (i == LFDT_ID) {
             if (n < 4 || n > 64) return 0;
             for (unsigned j = 0; j < n; ++j) if (!lfdt_word(v[j])) return 0;
@@ -291,7 +291,7 @@ static inline int lfdt_cmdline(const char *args, unsigned size, struct lfdt_word
             while (k < i && args[k] != '=') ++k;
             unsigned v = k < i ? k + 1 : i, n = i - v;
             if (n >= 2 && args[v] == '"' && args[i-1] == '"') { ++v; n -= 2; }
-            if (!lfdt_record(words, args + start, k - start, args + v, n)) return 0;
+            if (!lfdt_record(words, args + start, k - start, args + v, n, 1)) return 0;
         }
         if (lfdt_exact(args + start, i - start, "bootconfig")) flag = 1;
     }
@@ -320,18 +320,36 @@ static inline int lfdt_records(const char *p, unsigned n, struct lfdt_words *wor
         unsigned k = p - key;
         while (p < e && LFDT_SPACE(*p)) ++p;
         if (p == e || *p++ != '=') return 0;
-        while (p < e && LFDT_SPACE(*p)) ++p;
-        int quoted = p < e && *p == '"';
-        if (quoted) ++p;
-        const char *v = p;
-        while (p < e && *p != '"' && (quoted || (!LFDT_SPACE(*p) && *p != '#'))) {
-            if (!quoted && (*p == '{' || *p == '}' || *p == ',' || *p == ';' || *p == '=' || *p == '\'')) return 0;
+        /* Linux __xbc_parse_value treats '=' and spaces as data. Accept
+         * same-line arrays, but never consume another statement or block. */
+        for (;;) {
+            while (p < e && LFDT_SPACE(*p)) ++p;
+            if (p == e) return 0;
+            char quote = (*p == '"' || *p == '\'') ? *p++ : 0;
+            const char *v = p;
+            if (quote) {
+                while (p < e && *p != quote) ++p;
+                if (p == e) return 0;
+            } else {
+                while (p < e && *p != ',' && *p != '#') {
+                    if (*p == '{' || *p == '}' || *p == ';') return 0;
+                    ++p;
+                }
+                if (p == v) return 0;
+            }
+            const char *stop = p;
+            if (quote) {
+                ++p;
+                while (p < e && LFDT_SPACE(*p)) ++p;
+            } else {
+                while (stop > v && LFDT_SPACE(stop[-1])) --stop;
+            }
+            int more = p < e && *p == ',';
+            /* Tracked keys require one bare or double-quoted scalar. */
+            if (!lfdt_record(words, key, k, v, stop - v, !more && quote != '\'')) return 0;
+            if (!more) break;
             ++p;
         }
-        if (!lfdt_record(words, key, k, v, p - v)) return 0;
-        if (!quoted && p == v) return 0;
-        if (quoted && (p == e || *p++ != '"')) return 0;
-        while (p < e && LFDT_SPACE(*p)) ++p;
         if (p < e && *p != '#') return 0;
         p = next;
     }

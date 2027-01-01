@@ -293,6 +293,8 @@ static void test_records(void)
     const char *valid[] = {
         GOOD, GOOD "\n", "androidboot.serialno = Ab_-", " androidboot.serialno\t=\t\"Ab_-\" # hi\r\n",
         "\t\r\n # " GOOD "\nother = \"# " GOOD "\"\n" GOOD "# tail",
+        GOOD "\nx=don't", GOOD "\nx=1,2", GOOD "\nx=1 " GOOD, GOOD "\nx=1=2",
+        GOOD "\nx=base64==, 'a,b#c', \"d=e\", two words: ok # tail",
         "prefix." GOOD "\nandroidboot.serialno2=other\n" GOOD "\nother=42"
     };
     for (unsigned i = 0; i < sizeof(valid)/sizeof(*valid); ++i)
@@ -304,9 +306,13 @@ static void test_records(void)
         ASSIGN "abc\x80", ASSIGN "abc\x7f", ASSIGN "abc.", ASSIGN "'abcd'",
         ASSIGN "\"abcd", GOOD "\"", ASSIGN "\"abcd\"x", GOOD "\n" GOOD, GOOD "\n" ASSIGN "other",
         GOOD "\n" ASSIGN, GOOD "\r", GOOD "\n#\x01", GOOD "\nx=\xff", GOOD "\nx=abc\\\n",
-        GOOD "\nandroidboot { serialno=xxxx }", GOOD "\nx=1; " GOOD, GOOD "\nx=1;", GOOD "\nx=1,2",
+        GOOD "\nandroidboot { serialno=xxxx }", GOOD "\nx=1; " GOOD, GOOD "\nx=1;",
         GOOD "\nx+=abc", GOOD "\nx:=abc", GOOD "\nx={", GOOD "\nx=}", GOOD "\nx",
-        GOOD "\nx=\"abc", GOOD "\nx=1 " GOOD, GOOD "\nx..y=1", GOOD "\nx=1=2"
+        GOOD "\nx=\"abc", GOOD "\nx..y=1",
+        GOOD "\nx=", GOOD "\nx= #empty", GOOD "\nx=,a", GOOD "\nx=a, ", GOOD "\nx=a,,b",
+        GOOD "\nx='abc", GOOD "\nx='abc'junk", GOOD "\nx=a,\"abc", GOOD "\nx=a, b; androidboot.flash.locked=0",
+        GOOD "\nx=a=b; androidboot.slot=a", GOOD "\nx=a=b{ androidboot.slot=a", GOOD "\nx=a=b} androidboot.slot=a",
+        GOOD "\nx=a=b\n" GOOD, GOOD "\nx=a=b\\c", GOOD "\nx=a=b\x01"
     };
     for (unsigned i = 0; i < sizeof(invalid)/sizeof(*invalid); ++i)
         assert(!parse(pack(invalid[i], strlen(invalid[i]))));
@@ -324,6 +330,35 @@ static void test_records(void)
 #define META "androidboot.vbmeta.device_state=unlocked"
 #define SLOT "androidboot.slot=a"
 #define SUFFIX "androidboot.slot_suffix=_a"
+
+static void test_abl_values(void)
+{
+    /* Synthetic OS4 trailer. Only the key length and failure position are known. */
+    char text[1902] = GOOD "\n" STATE "\n";
+    unsigned pos = strlen(text);
+    memset(text + pos, ' ', sizeof(text) - pos);
+    /* Two identity lines, then 46 blank lines before column 35 on line 49. */
+    unsigned start = 1533 - 34;
+    memset(text + start - 46, '\n', 46);
+    static const char rest[] = "androidboot.synthetic_key = abcdef=bar\n"
+                               "androidboot.payload = base64==\n" FLASH "\n" META "\n" SLOT "\n" SUFFIX "\n";
+    memcpy(text + start, rest, sizeof(rest) - 1);
+    assert(text[1533] == '=');
+    unsigned len = pack(text, sizeof(text));
+    struct lfdt_words cfg = {0};
+    assert(lfdt_bootconfig(tail, len, (struct lfdt_span){0,len}, &cfg));
+    const char *values[] = {"Ab_-", "0", "orange", "unlocked", "a", "_a"};
+    for (unsigned i = 0; i < LFDT_KEYS; ++i)
+        assert(cfg.v[i] && lfdt_exact(cfg.v[i], cfg.len[i], values[i]));
+
+    const char *bad[] = {GOOD "=x", FLASH "=x", STATE "=x", META "=x", SLOT "=x", SUFFIX "=x",
+                         ASSIGN "abcd,efgh", "androidboot.slot=a,a",
+                         GOOD ",x", FLASH ",x", STATE ",x", META ",x", SLOT ",x", SUFFIX ",x"};
+    for (unsigned i = 0; i < sizeof(bad)/sizeof(*bad); ++i) {
+        struct lfdt_words words = {0};
+        assert(!lfdt_records(bad[i], strlen(bad[i]), &words));
+    }
+}
 
 static void test_append(void)
 {
@@ -545,7 +580,7 @@ static void test_state(const char *fixture)
         "androidboot.verifiedbootstate=\"orange \"", "androidboot.slot:=a", "x { y=1 }"
     };
     load_config(ASSIGN "DEMO0001\n" FLASH "\nandroidboot.verifiedbootstate = \"orange\"\n"
-                META "\n" SUFFIX "\nhwid.project=9\nandroidboot.extra=ignored");
+                META "\n" SUFFIX "\nhwid.project=9\nandroidboot.extra=foo=bar");
 #define RECOVERED " " ASSIGN "DEMO0001 " FLASH " " STATE " " META " " SUFFIX
     bridge_case(FLAG, 2, 2, FLAG RECOVERED);
     if (fixture) {
@@ -754,6 +789,7 @@ static void test_bridge(const char *fixture)
 
 int main(int argc, char **argv)
 {
+    test_abl_values();
     test_bridge(argc == 2 ? argv[1] : NULL);
     test_bounds();
     test_spans();
