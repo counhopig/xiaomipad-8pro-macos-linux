@@ -106,34 +106,34 @@ static void contention()
         CHECK(s.maxWaitNs==wait && s.maxSwitchNs==arrival);
     };
     put(0);put(0);put(1);put(1);
-    HostAdvance(99999999);
+    HostAdvance(5999999);
     rings.look();
     check(1,0,0,0,0,0,0,0);
     HostAdvance(1);
     rings.look();
-    check(1,1,0,1,0,0,100000000,0);
+    check(1,1,0,1,0,0,6000000,0);
     CHECK(rig.step() && rig.step()); // Desktop fence, then yield and first application fence.
     rings.look();
-    check(1,1,0,1,0,1,100000000,200000);
+    check(1,1,0,1,0,1,6000000,200000);
     HostAdvance(1999999);
     rings.look();
-    check(1,1,0,1,0,1,100000000,200000);
+    check(1,1,0,1,0,1,6000000,200000);
     HostAdvance(1);
     rings.look();
-    check(1,1,1,2,0,1,100000000,200000);
+    check(1,1,1,2,0,1,6000000,200000);
     rig.run();
-    check(2,2,1,2,1,1,100000000,200000);
+    check(2,2,1,2,1,1,6000000,200000);
     put(0);
     rig.run();
-    check(2,2,2,2,2,1,100000000,200000);
+    check(2,2,2,2,2,1,6000000,200000);
     rig.restart();
-    check(2,2,2,2,2,1,100000000,200000);
+    check(2,2,2,2,2,1,6000000,200000);
     char text[8192];
     for(unsigned i=0;i<2;++i) {
         rig.device.describe(text,sizeof text);
         CHECK(std::strstr(text,"ring 1: framed 2 resets 1 IBs 0 separators 0 NOPs 2 same-context outstanding at enqueue 0"));
         CHECK(std::strstr(text,"contentions 2 requests desktop->app 2 app->desktop 2 departures busy 2 idle 2 protected turns 1 "
-            "max contention->request 100000000 ns request->arrival 200000 ns"));
+            "max contention->request 6000000 ns request->arrival 200000 ns"));
     }
     // Delay the look until the desktop has drained. The request ends contention without granting protection.
     put(0);put(1);
@@ -146,6 +146,53 @@ static void contention()
     put(2); // App to app adds a departure only.
     rig.run();
     check(3,3,2,2,4,1,101100000,200000);
+    HostSetTime(0);
+}
+
+static void interruptedWait()
+{
+    HostSetTime(1000000000);
+    Rig rig;
+    auto &rings=rig.rings;
+    const auto put=[&](unsigned on) {
+        uint32_t seq;
+        CHECK(!rings.submit(on,1,nullptr,0,&seq));
+    };
+    // Desktop drains at 5.1 ms. The app arrives unprotected with another job pending.
+    put(0);put(1);put(1);
+    HostAdvance(5000000);
+    CHECK(rig.step());
+    rings.look();
+    CHECK(rings.diagnostics().desktopToApp==1 && rings.diagnostics().maxWaitNs==5100000);
+    CHECK(rig.step());
+    rings.look();
+    CHECK(rings.current()==1 && !rings.diagnostics().protectedTurns);
+    put(0);put(0);put(0);
+    CHECK(rings.diagnostics().appToDesktop==1 && rig.step());
+    rings.look();
+    CHECK(rings.current()==0 && rings.diagnostics().contentions==2);
+
+    // The old alarm fires 0.7 ms into a fresh wait. Only the new deadline should trigger a switch.
+    HostAdvance(700000);
+    CHECK(HostRunCalls(false));
+    HostAdvance(5299999);
+    rings.look();
+    CHECK(rings.diagnostics().desktopToApp==1);
+    HostAdvance(1);
+    CHECK(HostRunCalls(false));
+    CHECK(rings.diagnostics().desktopToApp==2);
+    HostAdvance(3000000);
+    rings.look();
+    CHECK(rings.current()==0 && rings.diagnostics().desktopToApp==2 && !rings.diagnostics().protectedTurns);
+    CHECK(rig.step());
+    CHECK(rings.diagnostics().appToDesktop==1 && rings.diagnostics().protectedTurns==1);
+    // Miss the app fence IRQ. The next look should surrender the turn well before 2 ms.
+    HostAdvance(500000);
+    rings.look();
+    const auto s=rings.diagnostics();
+    CHECK(s.maxSwitchNs==3100000 && s.protectedTurns==1 && s.appToDesktop==2);
+    rig.run();
+    CHECK(!rig.onRing() && !rings.failed());
     HostSetTime(0);
 }
 
@@ -214,7 +261,7 @@ int main()
         rig.run();
         CHECK(rig.ran.back()==54 && !rings.failed() && rig.faults.empty());
     }
-    frames(0);frames(1);contention();
+    frames(0);frames(1);contention();interruptedWait();
     HostShutdown();
     return failures!=0;
 }

@@ -15,9 +15,9 @@ struct A830WatchdogSample;
  * drivers/gpu/drm/scheduler): a program brings its time to the ring it is given and takes it along when it leaves. */
 class A830Rings final : public GpuRings {
 public:
-    /* When the desktop always has work, the others wait so long and then have the CP for so long. Asked back at once instead, the CP could
-     * leave before it did anything. */
-    static constexpr uint64_t PatienceNs=100000000,TurnNs=2000000;
+    /* REQ-029 budgets 6 ms of desktop backlog plus the 2 ms app turn from commit 8068978844c7 within a nominal 120 Hz frame
+     * before switch costs. Desktop yields only between jobs. The protected turn starts on arrival. */
+    static constexpr uint64_t PatienceNs=6000000,TurnNs=2000000;
     /* An application gets so far ahead of the next before that one's turn, and whoever was idle starts as far behind: it need not wait. A
      * switch in the middle of a job costs the GPU 0.6 ms on the tablet, there and back; whoever it is made for pays, or a program that
      * waits for each of its small jobs would leave the others nothing. */
