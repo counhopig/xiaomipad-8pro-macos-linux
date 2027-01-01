@@ -820,6 +820,20 @@ clang++ -std=c++20 "${flags[@]}" -Idrivers/soc/power drivers/soc/power/tests/pia
 '''
 
 [[test]]
+name = "power-mca-probe-integration"
+paths = ["drivers/soc/power/", "drivers/common/include/Sm8750AdspContract.h", "boards/piano/board.toml"]
+run = '''
+power=drivers/soc/power
+python3 "$power/compile.py" --header boards/piano/board.toml "$OUT/PianoPowerBoard.h"
+flags=(-Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -I"$power" -I"$power/protocol" -I"$power/Sm8750Power" -Idrivers/common/include)
+sed -n '/^static void receive(void \*/,/^}$/p; /^static int fillProbe(/,/^}$/p; /^static void serviceProbe(/,/^}$/p' "$power/PianoPower.cpp" > "$OUT/ProbeWorker.inc"
+sed -n '/^static int sendMcaGet(/,/^}$/p' "$power/McaWorker.inc" >> "$OUT/ProbeWorker.inc"
+cc -std=c11 "${flags[@]}" -c "$power/Sm8750Power/QcomGlink.c" -o "$OUT/glink.o"
+c++ -std=c++17 "${flags[@]}" "$power/tests/mca_probe_integration.cpp" "$OUT/glink.o" -o "$OUT/probe"
+"$OUT/probe"
+'''
+
+[[test]]
 name = "power-mca"
 paths = ["drivers/soc/power/", "boards/piano/board.toml"]
 run = '''
@@ -831,6 +845,8 @@ c++ -std=c++17 "${flags[@]}" "$power/tests/piano_gauge.cpp" "$OUT/bm.o" -o "$OUT
 "$OUT/t"
 c++ -std=c++17 "${flags[@]}" "$power/tests/mca_source.cpp" -o "$OUT/source"
 "$OUT/source"
+c++ -std=c++17 "${flags[@]}" "$power/tests/mca_usbc_probe.cpp" -o "$OUT/probe"
+"$OUT/probe"
 cc -std=c11 "${flags[@]}" -c "$power/PianoCharging/PianoPower/ChargePolicy.c" -o "$OUT/buck.o"
 c++ -std=c++17 "${flags[@]}" "$power/tests/mca_policy.cpp" "$OUT/buck.o" -o "$OUT/policy"
 "$OUT/policy"

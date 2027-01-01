@@ -10,6 +10,8 @@
 #include "McaPolicy.h"
 #include "PowerValues.h"
 
+namespace sm8750power { class McaUsbCProbe; }
+
 namespace pianopower {
 inline bool directGaugeExternalOnline(const Sm8750ChargeContract &c, uint64_t now) {
     return sm8750_contract_status_fresh(&c, now) && c.connected && c.sink &&
@@ -26,6 +28,7 @@ inline bool shouldRefreshDirectGauge(bool publishedRating, bool polledOnline,
 
 class McaInput {
     friend class McaControl; // One sequence for all 0x800a requests, including readback.
+    friend class sm8750power::McaUsbCProbe; // Share GET framing and serial without joining a review.
     enum Field : uint8_t { Voltage, Current, Limit, Aicl, Type, Verify, Lpd, Wet,
                            Status, Enable, Suspend, AiclOn, Tbat, Otg, Fv, LpdControl, LpdUart, Count };
     // PianoMca.h: bus voltage/current (uV/uA), ICL request (mA), raw AICL status.
@@ -93,14 +96,22 @@ class McaInput {
         return status == c.seq && generation == c.generation && drops == lost &&
             c.linked && sm8750_contract_status_fresh(&c, now) && c.connected && c.sink;
     }
+    // Keep masked diagnostics outside the normal range even across wrap.
+    // Bit 31 routes probes, bit 30 survives loss of the sign bit.
+    static constexpr uint32_t normalLimit = 1u << 30;
+    static constexpr uint32_t probeBit = 1u << 31;
+    uint32_t nextSerial() {
+        if (++serial >= normalLimit) serial = 1;
+        return serial;
+    }
     template<class Send>
-    bool read(uint32_t prop, Send send) {
+    bool read(uint32_t prop, Send send, bool diagnostic = false) {
         uint8_t request[276] = {};
         pbat_put32(request, PBM_OWNER);
         pbat_put32(request+4, PBM_TYPE_REQUEST);
         pbat_put32(request+8, kRead);
         pbat_put32(request+12, prop);
-        pbat_put32(request+16, ++serial);
+        pbat_put32(request+16, nextSerial() | (diagnostic ? (probeBit | normalLimit) : 0u));
         return send(request, sizeof(request)) == 0;
     }
 public:

@@ -49,6 +49,12 @@ int sm8750_adsp_send(Sm8750AdspChannel *channel, const void *data, uint32_t leng
 typedef int (*Sm8750AdspCheck)(const uint8_t *p, uint32_t length, int again);
 int sm8750_adsp_send_checked(Sm8750AdspChannel *channel, const void *data, uint32_t length, Sm8750AdspCheck check);
 
+/* Best-effort diagnostic only. One replaceable callback per channel, outside
+ * the reliable FIFO. Return nonzero to supply a still-current frame on the
+ * DSP thread. A successful offer (0) does not guarantee transmission. */
+typedef int (*Sm8750AdspFill)(uint32_t token, uint8_t *data, uint32_t length);
+int sm8750_adsp_send_idle(Sm8750AdspChannel *channel, Sm8750AdspFill fill, uint32_t token, uint32_t length);
+
 /* ---- QRTR client ports on Sm8750Power's IPC router (the IPCRTR channel) ----
  * A port follows one remote service: server() reports it appearing (up 1) and going (up 0) as the DSP's name service announces it
  * (instance as announced: version | instance << 8, or SM8750_QRTR_ANY), and receive() gets every data packet sent to the port, from any

@@ -66,6 +66,7 @@ kern_return_t sm8750_rpmh_proxy_arc(uint32_t voter, uint32_t addr, uint32_t leve
 #include "QcomSmp2p.h"
 #include "Sm8750Scm.h"
 #include "Sm8750Adsp.h"
+#include "AdspIdleSend.h"
 #include "AdspHealth.h"
 #include "PianoAudioBoard.h"
 }
@@ -185,6 +186,7 @@ struct Sm8750AdspChannel {
     void *context;
     uint8_t *storage;
     QcomGlinkChannel *glink;
+    sm8750power::AdspIdleSend idle;
     Message *queue;  // kQueue slots
     uint32_t head, count;
 };
@@ -1048,6 +1050,15 @@ void pumpSends() {
             progress = true;
         }
     }
+    // Give reliable traffic the entire first pass, including any retries.
+    for (unsigned i = 0; i < gClientCount; ++i) {
+        auto &c = gClients[i];
+        IOLockLock(gClientLock);
+        const auto job = c.idle.take(c.count);
+        IOLockUnlock(gClientLock);
+        if (job.fill && gGlink.rx.head && *gGlink.rx.head == *gGlink.rx.tail)
+            job.attempt(&gGlink,c.glink,gClientLock,c.count);
+    }
 }
 
 // ---- the bring-up ----
@@ -1532,6 +1543,16 @@ static int queueMessage(Sm8750AdspChannel *c, const void *data, uint32_t length,
     const unsigned depth = c->count;
     IOLockUnlock(lock);
     if (firstSpf) say("first SPF query accepted by ADSP queue, depth %u", depth);
+    wake(kEvSend);
+    return 0;
+}
+
+extern "C" int sm8750_adsp_send_idle(Sm8750AdspChannel *c, Sm8750AdspFill fill, uint32_t token, uint32_t n) {
+    if (!c) return -2;
+    IOLockLock(gClientLock);
+    const bool accepted = c->idle.offer(c->count,fill,token,n);
+    IOLockUnlock(gClientLock);
+    if (!accepted) return -1;
     wake(kEvSend);
     return 0;
 }

@@ -130,6 +130,19 @@ static uint64_t pumpDeadline(uint64_t now, uint32_t prop, uint32_t val) {
     return mcaPump.permitUntil(now,session.pd,session.contract,busInput.source,pumpStamp(),prop,val);
 }
 
+// Serialize publication with receive(). Reliable enqueue copies the frame
+// without calling back into the client. A failed enqueue grants no slot.
+static int sendMcaGet(const uint8_t *p, unsigned n) {
+    const auto prop = pbat_le32(p+12);
+    if (!runtime.normalGet.shared(prop)) return sm8750_adsp_send(runtime.channel,p,n);
+    IOLockLock(runtime.lock);
+    runtime.normalGet = {};
+    const int rc = runtime.up && runtime.epoch == session.epoch ? sm8750_adsp_send(runtime.channel,p,n) : -1;
+    if (!rc) runtime.normalGet = {session.epoch,session.pd,prop,pbat_le32(p+16),uptimeMs()};
+    IOLockUnlock(runtime.lock);
+    return rc;
+}
+
 static int sendControl(const uint8_t *p, unsigned n) {
     const bool write = pbat_le32(p+8) == 2;
     const uint32_t prop = pbat_le32(p+12), val = pbat_le32(p+20);
@@ -177,7 +190,7 @@ static int sendControl(const uint8_t *p, unsigned n) {
     IOLockUnlock(runtime.lock);
     if (!valid) return -1;
     if (write) return sm8750_adsp_send_checked(runtime.channel,p,n,checkWrite);
-    return sm8750_adsp_send(runtime.channel,p,n);
+    return sendMcaGet(p,n);
 }
 
 // An ACK for a 5 V request does not measure VBUS. Use the existing McaPolicy.h
