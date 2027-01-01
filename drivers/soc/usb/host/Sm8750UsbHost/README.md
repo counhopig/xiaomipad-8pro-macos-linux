@@ -77,6 +77,11 @@ status: a pending notification, link loss or an expired snapshot leaves it
 standing, as Linux keeps the USB role until the next connector status
 (`ucsi.c`), and the detach count PianoPower publishes on IOResources
 (`PianoUsbcPresence`) ends the connection at each detach UCSI confirmed.
+`PortSession` retains committed orientation and VBUS while UCSI refreshes.
+`pendingPanOrientation` triggers another GPIO61 sample when a live PAN
+awaits agreement. For `kMuxUsb3Dp`, `liveOrientation` takes the PHY hint
+from the resolved SuperSpeed lane even if GPIO61 lags.
+
 The diagnostic loan waits for a fresh snapshot, but does not claim a VBUS
 source or request a role swap. The A2 class is checked before releasing CDC.
 

@@ -71,6 +71,12 @@ Host tests passed for #253 and #256. Both await a Xiaomi 67 W hardware retest.
   an unexpected idle ICL on `0x2008`. With no owner or pump, `floorSync`
   rereads, only lowers toward 100 mA, confirms and guards retries for 2 s.
   A retained value is never adopted as a verified vote.
+- `FirstBusFault` records the initial fault before withdrawal. An eligible
+  zero-current reading or a voltage dip during high-voltage settling can trigger one
+  supervised 500 mA buck probe after verified rollback, 10 s of backoff and
+  three fresh stable reviews. Quiesce invalidates late probe replies. Hard
+  and repeated faults stay latched across sleep and transport loss until
+  confirmed detach.
 - A 5 V sleep handover can fail even at the final ACK if the source
   changes. Preserve pending write identity, wait for dirty and busy
   state to clear, complete rollback and retire without restarting.

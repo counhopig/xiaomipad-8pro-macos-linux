@@ -34,6 +34,10 @@ Measured on 2026-12-27 on 16 GB / 512 GB `piano` with matching TurnipMetal v0.17
 
 Platform-signed `com.apple.WindowServer` owns ring 0 and preempts apps. Rings 1–3 use owner affinity, GPU-time fairness and cross-ring dependencies. The default is `sm8750-gpu-mem-ws-reserve-mib=1536`. A zero mapped cap derives the budget from RAM. The static backend shares Mesa with the compiler. Recovery tracks event and surface dependencies and rechecks the original ring and fence before assigning blame.
 
+After 6 ms of continuous desktop contention, the scheduler requests a protected 2 ms application turn. Job boundaries and switching add latency. Compare per-ring contention and switch requests with surface arrival timings before attributing a stall to rendering.
+
+Synchronous texture transfers serialize access to one shared staging slot per device. Only buffers up to 4 MiB are retained. A refused split may leave earlier work running, so the driver checks completion and faults before exposing readback data and quarantines uncertain work. Metal 4 commits without feedback omit implicit end-WFI timing. Explicit samples, classic timing and segment barriers remain in place.
+
 Metal 4 implements queues, command allocators, buffers and encoders, argument tables, compiler, counters, ICB, 8×8 SIMD-group matrices, hazard tracking, single-plane tensors, pipeline archives and texture view pools. Sparse heap, texture, depth and placement paths exist. Mesh shaders run as compute before the render pass. Ray tracing is capability-gated.
 
 Mesh in ICB, multi-plane tensors, ray curves and traversal metrics remain unsupported. Report per-case device results separately from implementation coverage. Exercise compositor contention, preemption recovery, memory pressure and sustained rendering.

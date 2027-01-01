@@ -194,7 +194,9 @@ A Linux build host needs x86_64 QEMU with access to `/dev/kvm`, busybox-static, 
 
 For synthetic image tests, explicitly select `Arm64Tools` (single disk) or `Arm64VolumeTools` (multiple volumes, up to three disks with at most one writable) in `image/apfs_vm.py` to run an ARM64 Linux guest under QEMU TCG. Keep the trusted offline kit read-only throughout. Construction verifies it against the [ARM64 pins](../pins/arm64-apfs.lock.toml). Standard host builds still use x86_64 KVM. Tablet Local and installer entry points are unchanged.
 
-Host assembly and scanning require x86_64 Linux. See [Apple Silicon build host](#apple-silicon-build-host). The tablet uses native APFS tools inside its arm64 RAM environment. The 1 GiB iSC has three volumes (xART, Hardware, iSCPreboot) and four slots. At `1988ee6a` the pinned `apfsprogs-volume-limit.patch` lets `apfsck` accept four slots while retaining the size-based minimum and upper bound of 100. Rebuild stale tools from current pins if they report `bad maximum volume number`.
+The experimental [ARM64 assembler](../tools/build-support/arm64_bundle.py) builds a private `android-macos` bundle in `/work/bundle`. In an isolated process with trusted read-only inputs, `assemble` uses a verified system disk and `assemble_from_apple` creates one from seven pinned Apple members. Both require matching release artifacts and firmware. Native ARM64 execution awaits validation.
+
+Standard host assembly and scanning require x86_64 Linux. See [Apple Silicon build host](#apple-silicon-build-host). The tablet uses native APFS tools inside its arm64 RAM environment. The 1 GiB iSC has three volumes (xART, Hardware, iSCPreboot) and four slots. At `1988ee6a` the pinned `apfsprogs-volume-limit.patch` lets `apfsck` accept four slots while retaining the size-based minimum and upper bound of 100. Rebuild stale tools from current pins if they report `bad maximum volume number`.
 
 ```sh
 tools/build volumes --inputs /path/to/inputs --output /path/to/build

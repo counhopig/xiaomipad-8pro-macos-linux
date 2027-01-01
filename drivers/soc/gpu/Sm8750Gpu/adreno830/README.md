@@ -22,6 +22,12 @@ A830 (Gen8, chip id `0x44050001`) kernel GPU driver for SM8750. Source-level: ev
 | S9 | `METAL` | `GpuPublish`: the device starts and the service programs open appears |
 | S10 | `DCVS` | power state machine, recovery and the DCVS service thread |
 
+`A830Rings` requests an application switch after 6 ms of desktop contention.
+The protected 2 ms turn starts on arrival. Memory diagnostics count PM4
+framing at publication and distinguish contention, requests and arrivals.
+Surface timings separate queue delay, charging, wiring, mapping and job
+scans. SMMU counters track invalidations and status retries.
+
 Submissions hold the GPU awake through `A830PowerState::acquire/release`. The clock is `A830Governor.h`'s: what the work and the
 frames the display waits for need, no more; `machdep.sm8750_gpu_busy` shows the time spent at each clock.
 
