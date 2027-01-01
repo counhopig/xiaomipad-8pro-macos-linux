@@ -59,6 +59,11 @@ samples = {
     # The image's account as image/seed_settings.py writes it: 100000 rounds.
     'Seed': record('admin', UID, shadow(b'secret', SALT, 100000)),
     'User': record('admin', UID, USER),
+    # Zero salt, and a different uid sharing User's salt, exercise the device probe cache.
+    'Empty': record('admin', UID, shadow(b'', bytes(32), 1000)),
+    'EmptyReset': record('admin', UID, shadow(b'', SALT, 1000)),
+    'Twin': record('other', 502, USER),
+    'EmptyOther': record('other', 502, shadow(b'', SALT, 1000)),
     # After an administrator reset ("changed"): opendirectoryd's two entries and a picture.
     'Reset': record('admin', UID, shadow(b'changed', bytes(range(32, 64)), 1000, srp=True),
                     dict(jpegphoto=[PICTURE], passwordpolicyoptions=[plistlib.dumps({}, fmt=plistlib.FMT_BINARY)])),

@@ -600,7 +600,7 @@ public:
 };
 
 // With no Secure Enclave, a password is checked as OpenDirectory checks it (shadowhash_helpers_verify), against
-// the SALTED-SHA512-PBKDF2 entry of the user's local record; nothing of it is kept.
+// the SALTED-SHA512-PBKDF2 entry of the user's local record. DeviceLock retains only a UID and record digest.
 constexpr char kUsersDirectory[] = "/private/var/db/dslocal/nodes/Default/users";
 constexpr size_t kMaxRecordBytes = 1u << 20;  // a record with its jpegphoto: tens of KiB
 constexpr size_t kMaxShadowBytes = 4096;      // SALTED-SHA512-PBKDF2 and SRP-RFC5054-4096-SHA512-PBKDF2: under 1 KiB
@@ -1085,6 +1085,8 @@ class DeviceLock {
     IOLock *fLock = nullptr;
     thread_call_t fExpiry = nullptr;
     bool fLocked = true, fBeenUnlocked = false;
+    uint32_t fPasswordUid = 0;  // No cached match. deviceBagUser only accepts UIDs >= kMinUserUid.
+    uint8_t fRecordDigest[SHA256_DIGEST_LENGTH] = {};
     uint64_t fDeadline = 0;  // continuous time at which a requested lock takes effect; 0 when none is pending
 
     // With fLock held: a lock whose grace period has run out takes effect; true when that happens now.
@@ -1169,6 +1171,38 @@ public:
             thread_call_enter1_delayed(fExpiry, nullptr, mach_absolute_time() + interval);
         if (changed)
             announce(kLockStateChangedMessage);
+    }
+
+    // loginwindow probes with an empty password on wake. A reset can reuse the salt, so compare all verifier fields.
+    bool opens(uint32_t uid, const uint8_t *password, size_t len, const ShadowHash &hash)
+    {
+        uint8_t digest[SHA256_DIGEST_LENGTH];
+        SHA256_CTX ctx;
+        SHA256_Init(&ctx);
+        SHA256_Update(&ctx, hash.salt, sizeof(hash.salt));
+        SHA256_Update(&ctx, &hash.iterations, sizeof(hash.iterations));
+        SHA256_Update(&ctx, hash.entropy, sizeof(hash.entropy));
+        SHA256_Final(digest, &ctx);
+        wipe(&ctx, sizeof(ctx));
+
+        if (!len) {
+            IOLockLock(fLock);
+            const bool knownNonempty = uid == fPasswordUid && ctEqual(digest, fRecordDigest, sizeof(digest));
+            IOLockUnlock(fLock);
+            if (knownNonempty)
+                return false;
+        }
+        if (!passwordMatches(password, len, hash))
+            return false;
+
+        IOLockLock(fLock);
+        fPasswordUid = len ? uid : 0;
+        if (len)
+            memcpy(fRecordDigest, digest, sizeof(digest));
+        else
+            wipe(fRecordDigest, sizeof(fRecordDigest));
+        IOLockUnlock(fLock);
+        return true;
     }
 
     // withPassword: already checked. Without, it succeeds only while unlocked.
@@ -2498,19 +2532,18 @@ class AppleKeyStoreUserClient final : public IOUserClient {
             return kIOReturnBadArgument;
         }
         uint32_t uid = 0;
-        bool matched = false;
-        if (len) {
-            ShadowHash hash;
-            const bool found = deviceBagUser(args->scalarInput[0], uid) && readShadowHash(uid, hash);
-            matched = found && passwordMatches(secret, static_cast<size_t>(len), hash);
-            wipe(&hash, sizeof(hash));
-            wipe(secret, static_cast<size_t>(len));
-            if (!matched) {
-                IOLog("AppleKeyStore: device keybag unlock for uid %u refused: %s\n", uid,
-                      found ? "the password does not match" : "no usable password record");
-                return kIOReturnNotPermitted;
-            }
+        ShadowHash hash;
+        const bool found = deviceBagUser(args->scalarInput[0], uid) && readShadowHash(uid, hash);
+        const bool matched = found && fDevice->opens(uid, secret, static_cast<size_t>(len), hash);
+        wipe(&hash, sizeof(hash));
+        wipe(secret, static_cast<size_t>(len));
+        if (len && !matched) {
+            IOLog("AppleKeyStore: device keybag unlock for uid %u refused: %s\n", uid,
+                  found ? "the password does not match" : "no usable password record");
+            return kIOReturnNotPermitted;
         }
+        if (matched && fStore)
+            fStore->setUnlocked(static_cast<uint64_t>(-static_cast<int64_t>(uid)), true);
         return fDevice->unlock(matched);
     }
 

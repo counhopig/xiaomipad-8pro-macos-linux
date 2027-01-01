@@ -195,6 +195,10 @@ Messages takeMessages(IOService *service)
 const std::map<std::string, std::string> kSamplePins = {
     {"Seed", "1e40d4dc8ec1dccff55db20c1158f56aa3603d01b49d3af6374cdc5e353bb629"},
     {"User", "59931368d328c75327d2582f32031c3a1e9cfa8f6b77785cf2e45049c29cbb9a"},
+    {"Empty", "fd37b4cb9e4f12ea9f692f7a9df6fd80a4de780e9c77cd092605b5c5bfc76cb5"},
+    {"EmptyReset", "6cee81463c25ab1cd5bc4a58de0ad10edf9e9c9204d447b4f7d1e7b94072b03f"},
+    {"Twin", "7c4bb3e37ac4aee6759a96260e9e0bc57a964868b5d0b5bf412688c91b4ed998"},
+    {"EmptyOther", "c3a07f866b3ed90343bdf449f4529f399e8e5556b353e6b9933f8116a4ae6402"},
     {"Reset", "32b69441dd33e3a774453a0bdf7404d4198597906ef983c31d472b1dcea1374c"},
     {"Other", "7d0258007b1de22e1792e209c5c293c3ebda5693078a9b2322228ddd2b0fdd75"},
     {"Root", "8c425043cc4200a60cc525c5d2908a699a9cd312600f1e1c4c5ed938527233fc"},
@@ -335,6 +339,78 @@ int main()
 
     gChosenChipId.data = {1, 2, 3, 4, 5, 6, 7, 8};
     gSessionUid = 501;
+    {
+        auto *store = new AppleKeyStore;
+        assert(store->init());
+        IOUserClient *login = openAs(store, loginwindow, 501);
+        IOUserClient *reader = openAs(store, chronod, 501);
+        IOUserClient *bags = openAs(store, applekeystored, 0);
+        IOUserClient *secd = openAs(store, userSecd, 501);
+        uint64_t handle = static_cast<uint64_t>(-501);
+        IOExternalMethodArguments lock{&handle, 1};
+        auto sessionState = [&] {
+            uint64_t bits = 0;
+            IOExternalMethodArguments args{&handle, 1, &bits, 1};
+            assert(secd->externalMethod(7, &args) == kIOReturnSuccess);
+            return bits;
+        };
+
+        // A zero salt is valid even on first unlock. Start with an explicitly locked session bag.
+        installUsers(sample("Empty"));
+        assert(bags->externalMethod(13, &lock) == kIOReturnSuccess && sessionState() == kLockedState);
+        assert(unlockDevice(login, -3, nullptr) == kIOReturnSuccess);
+        assert(lockState(reader, -3) == kUnlocked && sessionState() == kUnlockedSinceBoot);
+        assert((takeMessages(store) == Messages{kChanged, kFirstUnlock}));
+
+        installUsers(sample("User"));
+        assert(lockDevice(login, -3, true) == kIOReturnSuccess);
+        assert(bags->externalMethod(13, &lock) == kIOReturnSuccess);
+        gLog.clear();
+        gSha512Finals = 0;
+        assert(unlockDevice(login, -3, "") == kIOReturnNotPermitted);
+        assert(gSha512Finals > 0 && gLog.empty() && sessionState() == kLockedState);
+        assert(lockState(reader, -3) == kLocked);
+        assert(unlockDevice(login, -501, "secret") == kIOReturnSuccess);
+        assert(sessionState() == kUnlockedSinceBoot);
+
+        // A wake probe can cancel a pending lock but cannot reopen the session or a locked device.
+        assert(bags->externalMethod(13, &lock) == kIOReturnSuccess);
+        gSha512Finals = 0;
+        assert(unlockDevice(login, -3, nullptr) == kIOReturnSuccess && sessionState() == kLockedState);
+        assert(lockDevice(login, -3, true) == kIOReturnSuccess);
+        assert(unlockDevice(login, -3, "") == kIOReturnNotPermitted);
+        assert(gSha512Finals == 0 && gLog.empty() && lockState(reader, -3) == kLocked);
+
+        // A different UID with the identical verifier must still run PBKDF2.
+        gFiles[kUsers + "/other.plist"] = MockFile{sample("Twin")};
+        assert(unlockDevice(login, -502, "") == kIOReturnNotPermitted && gSha512Finals > 0);
+
+        // Same UID, salt and iteration count as User. Only the derived bytes changed.
+        installUsers(sample("EmptyReset"));
+        gSha512Finals = 0;
+        assert(unlockDevice(login, -3, "") == kIOReturnSuccess && gSha512Finals > 0);
+        assert(lockState(reader, -3) == kUnlocked && sessionState() == kUnlockedSinceBoot);
+
+        installUsers(sample("User"));
+        assert(unlockDevice(login, -3, "secret") == kIOReturnSuccess);
+        assert(lockDevice(login, -3, true) == kIOReturnSuccess);
+        assert(bags->externalMethod(13, &lock) == kIOReturnSuccess);
+        gFiles[kUsers + "/other.plist"] = MockFile{sample("EmptyOther")};
+        assert(unlockDevice(login, -502, "") == kIOReturnSuccess && sessionState() == kLockedState);
+        assert(unlockDevice(login, -3, "secret") == kIOReturnSuccess);
+        assert(lockDevice(login, -3, true) == kIOReturnSuccess);
+        installUsers(sample("Empty"));
+        assert(unlockDevice(login, -3, "") == kIOReturnSuccess && lockState(reader, -3) == kUnlocked);
+        installUsers(sample("User"));
+        gSha512Finals = 0;
+        assert(unlockDevice(login, -3, "") == kIOReturnSuccess && gSha512Finals > 0);
+
+        secd->release();
+        bags->release();
+        reader->release();
+        login->release();
+        destroyService(store);
+    }
     installUsers(sample("User"));
     // Opened by path before start().
     IOUserClient *lw = openAs(service, loginwindow, 501);

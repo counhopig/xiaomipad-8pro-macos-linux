@@ -376,8 +376,10 @@ inline void SHA512_Update(SHA512_CTX *ctx, const void *data, size_t len)
     std::memcpy(ctx->data + ctx->len, data, len);
     ctx->len += len;
 }
+inline thread_local size_t gSha512Finals = 0;
 inline void SHA512_Final(void *digest, SHA512_CTX *ctx)
 {
+    ++gSha512Finals;
     unsigned int outLen = 0;
     EVP_Digest(ctx->data, ctx->len, static_cast<unsigned char *>(digest), &outLen, EVP_sha512(), nullptr);
 }
