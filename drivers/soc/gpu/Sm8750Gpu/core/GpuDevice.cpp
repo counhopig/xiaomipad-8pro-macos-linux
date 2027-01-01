@@ -417,6 +417,7 @@ GpuJob *GpuDevice::lineUpLocked(GpuJobList &released)
                 }
                 if(s->pages!=GpuSurfacePages::Wired) {++job->cold;askLocked(s,job->owner->render_server);}
             }
+            if(job->cold)++residency_.cold;            /* once per job, even with several missing surfaces */
             for(unsigned i=0;i<job->writes;++i) {
                 GpuMoment &written=job->surface()[i]->written;
                 job->queue->retain();
@@ -661,8 +662,10 @@ size_t GpuDevice::describe(char *out,size_t size)
         const int n=snprintf(out+used,size-used,format,values...);
         if(n>0)used+=size_t(n)<size-used?size_t(n):size-used-1;
     };
+    if(!size)return 0;
     out[0]=0;
     if(!started_)return 0;
+    const auto tlb=config_.space->tlbStats();
     GpuHeld held(lock_);
     unsigned surfaces=0,wired=0;
     for(const GpuSurface *s=surfaces_;s;s=s->next) {++surfaces;wired+=s->pages==GpuSurfacePages::Wired;}
@@ -685,6 +688,15 @@ size_t GpuDevice::describe(char *out,size_t size)
     times("ring switches",config_.rings->switches());
     const auto stats=config_.rings->diagnostics();
     const auto number=[](uint64_t n) {return static_cast<unsigned long long>(n);};
+    const auto &p=residency_;
+    line("arrival ns total/max: queue %llu/%llu charge %llu/%llu wire %llu/%llu map %llu/%llu scan %llu/%llu\n",
+        number(p.queue.total),number(p.queue.longest),number(p.charge.total),number(p.charge.longest),number(p.wire.total),
+        number(p.wire.longest),number(p.map.total),number(p.map.longest),number(p.scan.total),number(p.scan.longest));
+    line("pins first %llu rewired %llu render asks %llu cold jobs %llu failed %llu skipped %llu\n",
+        number(p.first),number(p.rewired),number(p.render),number(p.cold),number(p.failed),number(p.skipped));
+    line("TLB ranges %llu ASIDs %llu TLBIVAL %llu TLBSYNC %llu retries %llu max %llu NotReady %llu settled %llu\n",
+        number(tlb.ranges),number(tlb.asids),number(tlb.writes),number(tlb.syncs),number(tlb.retries),number(tlb.maxRetries),
+        number(tlb.notReady),number(tlb.settled));
     for(unsigned r=0;r<GpuRings::Count;++r) {
         const auto &f=stats.frames[r];
         line("ring %u: framed %llu resets %llu IBs %llu separators %llu NOPs %llu same-context outstanding at enqueue %llu\n",

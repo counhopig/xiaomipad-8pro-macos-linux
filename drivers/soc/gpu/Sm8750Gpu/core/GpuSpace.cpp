@@ -112,10 +112,10 @@ IOReturn GpuSpace::prepare(const GpuSpaceConfig &config,uint64_t *root)
     *root=space_.root_physical;
     return kIOReturnSuccess;
 }
-IOReturn GpuSpace::attach(const GpuWalker &walker)
+IOReturn GpuSpace::attach(const GpuWalker &walker,const GpuTlbStats *maintenance)
 {
     if(!space_.prepared || attached_ || walker.root!=space_.root_physical)return kIOReturnBadArgument;
-    walker_=walker;attached_=true;
+    walker_=walker;maintenance_=maintenance;attached_=true;
     return kIOReturnSuccess;
 }
 
@@ -276,7 +276,7 @@ IOReturn GpuSpace::rebind(GpuRange *range,const GpuBindRange *pieces,unsigned co
 bool GpuSpace::flush(uint64_t iova,uint64_t bytes)
 {
     const IOReturn status=walker_.flush(walker_.context,iova,bytes);
-    if(status==kIOReturnNotReady) {stale_=true;return false;}
+    if(status==kIOReturnNotReady) {++not_ready_;stale_=true;return false;}
     if(status)fail();
     return true;
 }
@@ -318,6 +318,14 @@ void GpuSpace::settle()
     if(!stale_ || dead_)return;
     stale_=false;
     if(walker_.settle(walker_.context))fail();
+    else ++settled_;
+}
+GpuTlbStats GpuSpace::tlbStats()
+{
+    GpuHeld held(lock_);
+    GpuTlbStats stats=maintenance_?*maintenance_:GpuTlbStats{};
+    stats.notReady=not_ready_;stats.settled=settled_;
+    return stats;
 }
 
 bool GpuSpace::readable(uint32_t owner,uint64_t iova,uint64_t bytes)
