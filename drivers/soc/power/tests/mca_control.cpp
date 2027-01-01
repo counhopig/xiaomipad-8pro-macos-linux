@@ -446,6 +446,17 @@ static void bypass() {
         });
         assert(sent);
     };
+    // A normal fault handback restores 100 mA ICL, then fresh policy and readback own each raise.
+    Supply resumed;
+    resumed.ctl.syncAfterPump();
+    McaDecision resume{"step", 1500, 0, true};
+    resume.fcc = 1500;
+    assert(!resumed.ctl.offer(resume));
+    resumed.follow(500);
+    assert(resumed.ctl.offer(resume));
+    sendProp(resumed, kPropFcc, 1500);
+    assert(resumed.reply() && resumed.ctl.fccCurrent() == 1500);
+    resumed.follow(1000);
     Supply thermal;
     McaDecision hold{"step", 1500, 500, true};
     hold.wantBypass = true;
@@ -875,7 +886,8 @@ static void pumpFaultLatch() {
     assert(l.observeLink(false, 0, 3000, false, false));
     assert(!l.latched && !l.wokeFromSleep);
     // (d) Long sleep (>= 3000 ms) waking on PC USB SDP (non-PD) after PD fault clears immediately.
-    assert(l.recordHwFault(0x40u, stat, true, true, 8111, 4055, 4040, 3990));
+    assert(l.recordHwFault(0x40u, stat, true, true, 8111, 4055, 4040, 3990, 3001, 4587));
+    assert(l.lastFaultMs == 3001 && l.lastIbusMa == 4587);
     assert(l.lastVbusMv == 8111 && l.lastVoutMv == 4055 && l.lastVbatMv == 4040 && l.lastSysVbatMv == 3990);
     l.noteSleepWake(7200000);
     assert(l.observeLink(true, 4957, 4000, true, false));
@@ -921,7 +933,8 @@ static void pumpFaultLatch() {
     memcpy(bad, singleVbus, sizeof(bad)); bad[0] |= 0x80; // BAT_OVP STAT alongside VBUS_ERRORLO
     assert(!McaPumpFaultLatch::isDetachSignature(0x40u, bad, true, 165));
     assert(l.lastStatValid && l.lastAdcValid);
-    assert(l.recordHwFault(0x40u, nullptr, true, true));
+    assert(l.recordHwFault(0x40u, nullptr, true, true, -1, 0, 0, 0, 4001));
+    assert(l.lastFaultMs == 4001 && !l.lastIbusMa);
     assert(!l.lastStatValid && !l.lastAdcValid && !l.lastVbusMv && !l.lastVbatMv && !l.lastSysVbatMv);
     for (auto v : l.lastStat) assert(!v);
     memcpy(bad, unplug, sizeof(bad)); bad[2] = present;

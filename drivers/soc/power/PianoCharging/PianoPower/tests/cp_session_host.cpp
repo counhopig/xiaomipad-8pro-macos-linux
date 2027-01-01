@@ -72,7 +72,7 @@ struct Bench {
     if (p.out.action == PIANO_CP_ACT_STOP && pumpObeys) {d.switching = 0; d.stop_proven = 1;}   // the mca path's stop proof
     if (p.out.req_valid & PIANO_CP_REQ_PPS) {
       if (y.volt_pending || y.mipps_cleanup_pending) ++writesWhilePending;
-      const uint32_t ceiling = std::min<uint32_t>({y.apdo_max_mv, 2u * (uint32_t)y.vbat_max_mv + 2000u, 11000u});
+      const uint32_t ceiling = std::min<uint32_t>({y.apdo_max_mv, 2u * (uint32_t)y.vbat_max_mv + 1180u, 11000u});
       if (p.out.pps_mv > ceiling) ++raisesAboveCeiling;
       ppsWords.push_back(p.pps_word);
       CHECK(piano_cp_write_allowed(&c, PIANO_CHG_PPS, p.pps_word, 4));
@@ -774,8 +774,8 @@ static void qcSourceResponses() {
         qcDecision(pending, 500);
         CHECK(pending.s.state == PIANO_CPS_CC && pending.p.qc_pulse == PIANO_CHG_QC_UP);
       }
-      // 3900 mV cells give a 9800 mV bus ceiling, also subject to the QC class.
-      const int top = big ? PIANO_CPS_QC3B_MAX_MV : 9800;
+      // 3900 mV cells give an 8800 mV bus ceiling, also subject to the QC class.
+      const int top = 8800;
       for (int dv : {0, 1, step}) {
         Bench edge = b;
         edge.y.vbus_mv = top - step + dv;
@@ -930,7 +930,7 @@ static void sleepHandover() {
 }
 
 static void requestsBounded() {
-  // a long session with the pack voltage creeping up: every request within the APDO, 2 x VBAT + 2000 and 11 V
+  // a long session with the pack voltage creeping up: every request within the APDO, 2 x VBAT + 1000 and 11 V
   Bench b;
   b.y.apdo_max_mv = 9500;
   CHECK(b.toCC());
@@ -1287,9 +1287,9 @@ static Bench cvEntry() {
   b.d.adc.valid |= 1u << PIANO_CP_ADC_VOUT;
   b.d.adc.vout_mv = 4570; b.d.adc.ibus_ma = 4282;
   b.d.adc.vbus_mv = b.y.vbus_mv = 9528;
-  b.busDroopMv = 472;
-  b.s.req_mv = b.lastReqMv = 10000; b.s.req_ma = 5500; // below the 6 A cap
-  b.y.pps_taken_word = b.s.req_word = (500u << 16) | 110u;
+  b.busDroopMv = 312;
+  b.s.req_mv = b.lastReqMv = 9840; b.s.req_ma = 5500; // below the 6 A cap
+  b.y.pps_taken_word = b.s.req_word = (492u << 16) | 110u;
   b.s.pps_sent_ms = b.now - 100;
   b.s.pps_confirmed_ms = b.y.pps_ack_ms = b.now - 90;
   b.y.pps_bus_ms = b.now - 80;
@@ -1312,7 +1312,7 @@ static void cvMissingBuck() {
   }
   b.d.adc.ibus_ma = 3000;
   b.s.req_ma = 5150; // battery reserve fits, but 3000 + 2000 + 200 exceeds PPS
-  b.y.pps_taken_word = b.s.req_word = (500u << 16) | 103u;
+  b.y.pps_taken_word = b.s.req_word = (492u << 16) | 103u;
   b.tick(1);
   CHECK(b.p.out.action == PIANO_CP_ACT_STOP && b.p.exit_reason == PIANO_CPS_EXIT_SAFETY);
 }
@@ -1322,7 +1322,7 @@ static void cvFinalAckOnly() {
   b.s.buck_step = 1; b.y.buck_icl_set_ma = 500; b.y.buck_fcc_set_ma = 1000;
   b.y.buck_readback = 1;
   b.tick(1);
-  CHECK(b.p.out.pps_mv == 9980 && !finishVotes(b));
+  CHECK(b.p.out.pps_mv == 9820 && !finishVotes(b));
   b.tick(250);
   CHECK(!b.s.buck_step && !b.p.out.buck_icl_ma && b.p.out.buck_fcc_ma == 500);
   CHECK(finishVotes(b) == 2 && b.y.buck_readback && b.y.pps_bus_ms < b.now);
@@ -1345,7 +1345,7 @@ static void stagedCv() {
     b.tick(500);
     CHECK(b.s.state == PIANO_CPS_CC && b.s.buck_step == gear);
     CHECK(b.p.out.buck_icl_ma == icl[gear] && b.p.out.buck_fcc_ma == fcc[gear]);
-    CHECK((b.p.out.req_valid & PIANO_CP_REQ_PPS) && b.p.out.pps_mv == 10000u - 20u * (4 - gear));
+    CHECK((b.p.out.req_valid & PIANO_CP_REQ_PPS) && b.p.out.pps_mv == 9840u - 20u * (4 - gear));
     CHECK(b.p.out.pps_ma == 5500 && b.p.out.action == PIANO_CP_ACT_NONE);
     const auto word = b.p.pps_word;
     b.y.vbat_max_mv = 4429; // intent survives a dip below entry
@@ -1386,7 +1386,7 @@ static void stagedCv() {
   }
   b.y.buck_ibus_ma = 0;
   b.tick(50);
-  CHECK(b.s.state == PIANO_CPS_CV && (b.p.events & PIANO_CPS_EV_CV) && b.s.req_mv == 9940);
+  CHECK(b.s.state == PIANO_CPS_CV && (b.p.events & PIANO_CPS_EV_CV) && b.s.req_mv == 9780);
   CHECK(!b.s.cv_deadline_ms && !b.s.buck_step && !b.p.out.buck_icl_ma && b.p.out.buck_fcc_ma == 500);
 
   for (int mode : {0, 1}) {
@@ -1401,11 +1401,11 @@ static void stagedCv() {
   early.s.next_ms = early.now + 500;
   early.tick(1);
   CHECK(early.s.cv_deadline_ms && early.s.buck_step == 3 && !(early.p.out.req_valid & PIANO_CP_REQ_PPS));
-  early.y.vbat_max_mv = 4200; early.y.vbat_min_mv = 4190; // normal CC would seek gear four
+  early.y.vbat_max_mv = 4200; early.y.vbat_min_mv = 4190; // even one step down would exceed the new ceiling
   early.d.adc.ibus_ma = 3000;
   early.y.ibat_a_ma = early.y.ibat_b_ma = 2800;
   early.tick(500);
-  CHECK(early.s.buck_step == 3 && early.p.out.pps_mv == 9980 && early.p.out.pps_ma == 5500);
+  CHECK(early.s.buck_step == 3 && early.s.exit_reason == PIANO_CPS_EXIT_SAFETY);
 
   Bench pending = entry;
   pending.tick(1);
@@ -1454,7 +1454,7 @@ static void stagedCv() {
   t = pending; t.y.buck_ibus_valid = 0; t.d.adc.ibus_ma = 4550; stop(t, PIANO_CPS_EXIT_SAFETY);
   t = pending; t.y.buck_ibus_ma = 1600; stop(t, PIANO_CPS_EXIT_SAFETY);
   t = pending; t.d.post_start_verified = 0; stop(t, PIANO_CPS_EXIT_SAFETY);
-  t = entry; t.y.apdo_min_mv = 10000; stop(t, PIANO_CPS_EXIT_SAFETY);
+  t = entry; t.y.apdo_min_mv = 9840; stop(t, PIANO_CPS_EXIT_SAFETY);
   t = entry; t.d.adc.vout_mv = 4630; stop(t, PIANO_CPS_EXIT_SAFETY);
   t = entry; t.y.mca_blocked = 1; stop(t, PIANO_CPS_EXIT_SAFETY);
   t = entry; t.y.buck_icl_set_ma = 500; stop(t, PIANO_CPS_EXIT_SAFETY);
@@ -1672,8 +1672,117 @@ static void singlePumpPriority() {
    CHECK(b.s.state != PIANO_CPS_CC && b.s.exit_reason == PIANO_CPS_EXIT_CONTRACT);}
 }
 
+// Solve the 7 mA/mV pump slope in series with the shared cable.
+static void cablePoll(Bench &b, int resistance, int buck, int vbat) {
+  b.y.vbat_max_mv = vbat;
+  b.y.vbat_min_mv = vbat - 10;
+  const int ma = 7000 * ((int)b.s.req_mv - 2 * vbat - b.pumpOffsetMv - buck * resistance / 1000)
+                 / (1000 + 7 * resistance);
+  b.busDroopMv = (ma + buck) * resistance / 1000;
+  b.d.adc.vbus_mv = b.y.vbus_mv = (int)b.s.req_mv - b.busDroopMv;
+  b.d.adc.ibus_ma = ma;
+  b.y.ibat_a_ma = b.y.ibat_b_ma = ma * 95 / 100 + buck;
+  b.tick(500);
+  finishVotes(b);
+  CHECK(b.s.state == PIANO_CPS_CC && !b.raisesAboveCeiling);
+}
+
+static void cableRegulation() {
+  Bench low = parallelCc(0);
+  for (int i = 0; i < 100; ++i) cablePoll(low, 50, 0, 3900);
+  CHECK(low.s.req_mv == 8980 && low.d.adc.ibus_ma == 4666 && low.s.ibus_target_ma == 4800);
+  // Nominal ERRORHI with 2 mV VOUT relaxation and 8 mV source overshoot.
+  CHECK(2 * 3898 + 1200 - ((int)low.s.req_mv + 8) == 8);
+
+  // Once a loaded sample forces rollback, the smaller drop must not reopen boost.
+  for (int resistance : {50, 53, 54, 55, 248}) {
+    Bench b = parallelCc(1500, 3900, true);
+    bool rolledBack = false;
+    for (int i = 0; i < 100; ++i) {
+      const auto prior = b.s.req_mv;
+      cablePoll(b, resistance, 1500, 3900);
+      if (rolledBack) CHECK(b.s.req_mv <= prior);
+      if (b.s.req_mv < prior) rolledBack = true;
+      if (i >= 30) CHECK(b.s.req_mv == prior);
+    }
+    if (resistance == 50) {
+      CHECK(!rolledBack && b.s.req_mv == 8960 && b.d.adc.ibus_ma == 4174);
+      CHECK(b.s.ibus_target_ma == 4300 && 2 * 3898 + 1200 - ((int)b.s.req_mv + 8) == 28);
+    } else if (resistance == 248) {
+      CHECK(b.s.req_mv == 8760 && b.d.adc.ibus_ma == 788);
+    } else {
+      CHECK(rolledBack && b.s.req_mv == 8800 && !b.s.cable_ibat_ma);
+    }
+  }
+  Bench b = parallelCc(0);
+  for (int i = 0; i < 100; ++i) cablePoll(b, 248, 0, 3900);
+  CHECK(b.d.adc.ibus_ma == 1842);
+  for (int i = 0; i < 80; ++i) {
+    const int vbat = i % 2 == 0 ? 3900 : i % 4 == 1 ? 3910 : 3920;
+    cablePoll(b, 248, 0, vbat);
+    CHECK(b.d.adc.ibus_ma == (vbat == 3900 ? 1842 : vbat == 3910 ? 1790 : 1739));
+    CHECK(b.s.ibus_target_ma == 1842 && b.s.busocp_ma == 3750);
+    // PPS lease renewals must repeat the settled voltage.
+    CHECK(b.s.req_mv == 8800 && (!(b.p.out.req_valid & PIANO_CP_REQ_PPS) || b.p.out.pps_mv == 8800));
+    CHECK(2 * b.y.vbat_min_mv + 1200 - ((int)b.s.req_mv + 8) >= 172);
+  }
+}
+
+// REQ-013: CUKTECH 10 Mini, 1139 mV / 4587 mA = 248 mOhm.
+static void unloadRebound() {
+  Bench b = parallelCc(0, 4277);
+  b.autoAck = true;
+  b.y.vbat_min_mv = 4275;
+  b.d.adc.valid |= 1u << PIANO_CP_ADC_VOUT;
+  b.d.adc.vout_mv = 4406;
+  Bench ramp = b;
+  ramp.s.req_mv = ramp.lastReqMv = ramp.y.contract_mv = 9000;
+  ramp.y.pps_taken_word = ramp.s.req_word = (450u << 16) | 100u;
+  b.s.req_mv = b.lastReqMv = b.y.contract_mv = 10360;
+  b.y.pps_taken_word = b.s.req_word = (518u << 16) | 100u;
+  b.d.adc.vbus_mv = b.y.vbus_mv = 9221;
+  b.d.adc.ibus_ma = 4587;
+  b.y.ibat_a_ma = b.y.ibat_b_ma = 4357;
+  b.tick(500);
+  CHECK(b.p.out.pps_mv == 9540 && b.s.req_mv == 9540);
+  CHECK(b.s.ibus_target_ma == 4600 && b.s.ibat_target_ma == 9200);
+  // Solve the bench's 7 mA/mV pump slope in series with the cable.
+  auto loaded = [](Bench &b) {
+    const int ma = 7000 * ((int)b.s.req_mv - 2 * 4277 - b.pumpOffsetMv) / (1000 + 7 * 248);
+    b.busDroopMv = ma * 248 / 1000;
+    b.d.adc.vbus_mv = b.y.vbus_mv = (int)b.s.req_mv - b.busDroopMv;
+    b.d.adc.ibus_ma = ma;
+    b.y.ibat_a_ma = b.y.ibat_b_ma = ma * 95 / 100;
+    b.tick(500);
+    CHECK(b.s.state == PIANO_CPS_CC && b.s.req_mv <= 9540 && b.p.out.pps_mv <= 9540);
+  };
+  for (int i = 0; i < 24; ++i) {
+    loaded(ramp);
+    const unsigned prior = b.s.ibus_target_ma;
+    loaded(b);
+    CHECK(b.s.req_mv == 9540);
+    CHECK(b.s.ibus_target_ma <= prior && prior - b.s.ibus_target_ma <= 200);
+    CHECK(b.s.ibat_target_ma == 2 * b.s.ibus_target_ma);
+  }
+  CHECK(b.s.ibus_target_ma == (unsigned)b.d.adc.ibus_ma);
+  CHECK(ramp.s.req_mv == 9540 && ramp.s.ibus_target_ma == b.s.ibus_target_ma);
+  Bench lower = b;
+  lower.d.adc.vout_mv = 4200;
+  lower.tick(500);
+  CHECK(lower.p.out.pps_mv == 9400 && lower.s.req_ma <= b.s.req_ma);
+  for (int ma : {900, 5, 0}) {
+    b.d.adc.ibus_ma = b.y.ibat_a_ma = b.y.ibat_b_ma = ma;
+    b.d.adc.vout_mv = 4275;
+    b.d.adc.vbus_mv = b.y.vbus_mv = (int)b.s.req_mv + 8 - ma * 248 / 1000;
+    b.tick(500);
+    CHECK(b.s.state == PIANO_CPS_CC && b.s.req_mv <= 9540);
+    CHECK(2 * b.d.adc.vout_mv + 1200 - b.d.adc.vbus_mv >= 202);
+  }
+}
+
 static void regulationHeadroom() {
-  const Bench cc = parallelCc(0);
+  Bench cc = parallelCc(0);
+  cc.y.vbat_max_mv += 60; cc.y.vbat_min_mv += 60;  // leave room for five PPS steps
   (void)parallelCc(1500);
   (void)parallelCc(2000);
   auto sample = [](Bench &b, int busGap, int batteryGap, int margin) {
@@ -1807,7 +1916,7 @@ static void downshiftBusocpGuard() {
     CHECK(b.s.buck_step == 3u);
     CHECK(b.s.faults_this_attach == 0u);
   }
-  // 2. Parity mode with ibat within new 4.4 A target: keep old buck_step/BUSOCP and step PPS down 100 mV first.
+  // 2. Parity mode with ibat within new 4.4 A target: keep old buck_step/BUSOCP and step PPS down to the new ceiling first.
   {
     Bench b = makeTrace(true, false, true);
     b.tick(700);
@@ -1817,7 +1926,7 @@ static void downshiftBusocpGuard() {
     CHECK(b.s.buck_step == 3u);
     CHECK(b.p.out.buck_icl_ma == 2000u);
     CHECK((b.p.out.req_valid & PIANO_CP_REQ_PPS) != 0);
-    CHECK(b.p.out.pps_mv == 10120u);
+    CHECK(b.p.out.pps_mv == 9900u);
   }
   // 3. Conservative fallback when buck_ibus_valid is 0: uses buck_icl_set_ma (2000 mA).
   {
@@ -1874,6 +1983,8 @@ static void downshiftBusocpGuard() {
 }
 
 int main() {
+  cableRegulation();
+  unloadRebound();
   wakePps();
   regulationHeadroom();
   downshiftBusocpGuard();

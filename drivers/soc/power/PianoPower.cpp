@@ -1073,8 +1073,8 @@ static void publishPumpDiag() {
     if (!cpBootOn || !runtime.service) return;
     OSDictionary *d = OSDictionary::withCapacity(48);
     if (!d) return;
-    auto put = [&](const char *k, unsigned v) {
-        if (OSNumber *n = OSNumber::withNumber(v, 32)) { d->setObject(k, n); n->release(); }
+    auto put = [&](const char *k, auto v) {
+        if (OSNumber *n = OSNumber::withNumber(v, sizeof(v) > 4 ? 64 : 32)) { d->setObject(k, n); n->release(); }
     };
     auto text = [&](const char *k, const char *v) {
         if (OSString *s = OSString::withCString(v)) { d->setObject(k, s); s->release(); }

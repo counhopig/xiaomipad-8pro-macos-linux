@@ -148,8 +148,10 @@ typedef struct {
     int32_t qc_pulses_want;
     uint8_t qc_stalls, buck_step;
     uint8_t parallel_managed, cv_pullback_sent;
+    uint8_t high_drop; /* confirmed PPS loss disables boost until the next session */
     uint64_t cv_deadline_ms;         /* nonzero while unloading the parallel buck in CC */
     uint32_t ibat_target_ma, ibus_target_ma, derate_ma;
+    uint32_t cable_ibat_ma; /* zero until confirmed high-drop saturation, reset at session entry */
     PianoChargeCpState curve;
     uint32_t sessions;
     uint64_t contract_ok_ms;         /* the last call with a validated PPS contract (PPS sessions) */
