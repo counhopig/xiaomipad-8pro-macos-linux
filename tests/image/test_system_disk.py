@@ -1465,6 +1465,34 @@ class Arm64VolumeToolsTests(unittest.TestCase):
                 assemble.assert_called_once()
                 self.assertEqual(existing.read_bytes(), sentinel)
 
+    def test_arm64_populate_system_forwards_mapped_root(self):
+        class StopAssemble(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools, _ = self._make_tools(root)
+            logical = system_disk.store_pages(64 << 30) * system_disk.PAGE
+            os_ok = root / 'os.img'
+            os_ok.write_bytes(b'os-data')
+            fresh = root / 'fresh.img'
+
+            for call_kw in ({}, {'mapped_root': True}):
+                with self.subTest(call_kw=call_kw), \
+                     patch.object(system_disk, 'assemble', side_effect=StopAssemble) as assemble:
+                    with self.assertRaises(StopAssemble):
+                        build_volumes._populate_system(
+                            tools, fresh, logical, lambda name: os_ok if name == 'OS' else None,
+                            {}, False, tmp=root, **call_kw,
+                        )
+                    assemble.assert_called_once()
+                    if 'mapped_root' in call_kw:
+                        self.assertIn('mapped_root', assemble.call_args.kwargs)
+                        self.assertIs(assemble.call_args.kwargs['mapped_root'], True)
+                    else:
+                        self.assertNotIn('mapped_root', assemble.call_args.kwargs)
+                    self.assertFalse(fresh.exists())
+
     def test_arm64_volume_tools_rejects_output_and_kit_aliases_before_staging(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2185,6 +2213,76 @@ class Arm64InventoryTests(unittest.TestCase):
             self.assertEqual(list(fail_work.glob('scan-*.img')), [])
             self.assertFalse((fail_work / 'inventory.json').exists())
             self.assertFalse((fail_work / 'root-inventory.json').exists())
+
+
+class Arm64OwnerTests(unittest.TestCase):
+    def test_mkapfs_prefix_default_mapped_and_module_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mkapfs = root / 'mkapfs'
+            mkapfs.write_bytes(b'mkapfs')
+            default_tools, mapped_tools = system_disk.volume_tools(mkapfs), system_disk.volume_tools(mkapfs)
+            self.assertIsNot(default_tools, mapped_tools)
+            self.assertEqual((default_tools.MKAPFS_PREFIX, mapped_tools.MKAPFS_PREFIX), (('unshare', '-r'), ('unshare', '-r')))
+            mapped_tools.MKAPFS_PREFIX = ()
+            self.assertEqual(default_tools.MKAPFS_PREFIX, ('unshare', '-r'))
+            for label, tools, prefix in (('default', default_tools, ['unshare', '-r']), ('mapped', mapped_tools, [])):
+                with self.subTest(mode=label):
+                    seen = []
+                    def capture(cmd, **kw):
+                        seen.append((list(cmd), kw))
+                        raise StopIteration
+                    with patch.object(tools.subprocess, 'run', side_effect=capture):
+                        isc, vol = root / f'isc-{label}.img', root / f'vol-{label}.img'
+                        with self.assertRaises(StopIteration):
+                            system_disk.isc_container(tools, mkapfs, isc, build_volumes.UUID)
+                        with self.assertRaises(StopIteration):
+                            tools.empty_volume(vol, 'Data', False, build_volumes.UUID['Data'])
+                    self.assertEqual(seen[0][0], [*prefix, str(mkapfs), '-L', 'xART', '-u', build_volumes.UUID['xART'], str(isc)])
+                    self.assertEqual(seen[1][0], [*prefix, str(mkapfs), '-L', 'Data', '-u', build_volumes.UUID['Data'], str(vol)])
+                    self.assertTrue(all(kw.get('check') is True and kw.get('stdout') is tools.subprocess.DEVNULL for _, kw in seen))
+
+    def test_assemble_mapped_root_prefix_and_uid_refusal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mkapfs = root / 'mkapfs'
+            mkapfs.write_bytes(b'mkapfs')
+            logical = system_disk.store_pages(64 * 1024 * system_disk.MIB) * system_disk.PAGE
+
+            for uid, gid in ((1000, 0), (0, 1000), (1000, 1000)):
+                with self.subTest(uid=uid, gid=gid):
+                    disk = root / f'refuse-{uid}-{gid}.img'
+                    with patch.object(os, 'geteuid', return_value=uid), patch.object(os, 'getegid', return_value=gid), \
+                         self.assertRaisesRegex(ValueError, 'euid/egid 0'):
+                        system_disk.assemble(None, disk, logical, build_volumes.UUID, mkapfs,
+                                             container=system_disk.MIB, mapped_root=True)
+                    self.assertFalse(disk.exists())
+
+            seen_tools = {}
+            for mapped, expected_prefix in ((False, ('unshare', '-r')), (True, ())):
+                with self.subTest(mapped_root=mapped):
+                    disk = root / f'disk-{mapped}.img'
+                    captured = []
+
+                    def capture_isc(tools, mk, path, uuids):
+                        captured.append((tools, mk))
+                        raise StopIteration
+
+                    with patch.object(os, 'geteuid', return_value=0), patch.object(os, 'getegid', return_value=0), \
+                         patch.object(system_disk, 'isc_container', side_effect=capture_isc):
+                        with self.assertRaises(StopIteration):
+                            system_disk.assemble(None, disk, logical, build_volumes.UUID, mkapfs,
+                                                 container=system_disk.MIB, mapped_root=mapped)
+                    tools, mk = captured[0]
+                    seen_tools[mapped] = tools
+                    self.assertEqual((mk, tools.MKAPFS_PREFIX), (mkapfs, expected_prefix))
+                    with patch.object(tools.subprocess, 'run', side_effect=StopIteration) as invoked:
+                        with self.assertRaises(StopIteration):
+                            tools.empty_volume(root / f'vol-{mapped}.img', 'Data', False, build_volumes.UUID['Data'])
+                    self.assertEqual(invoked.call_args.args[0], [*expected_prefix, str(mkapfs), '-L', 'Data', '-u',
+                                                                 build_volumes.UUID['Data'], str(root / f'vol-{mapped}.img')])
+            self.assertIsNot(seen_tools[False], seen_tools[True])
+            self.assertEqual(seen_tools[False].MKAPFS_PREFIX, ('unshare', '-r'))
 
 
 if __name__ == '__main__':

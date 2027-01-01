@@ -38,6 +38,7 @@ grow = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(grow)
 PAGE, Image, Checkpoint, bit = grow.PAGE, grow.Image, grow.Checkpoint, grow.bit
 MKAPFS = ROOT / 'sources/apfsprogs/mkapfs/mkapfs'
+MKAPFS_PREFIX = ('unshare', '-r')
 
 OBJECT_TYPE_NXSB, OBJECT_TYPE_CIB, OBJECT_TYPE_OMAP, OBJECT_TYPE_CHECKPOINT_MAP, OBJECT_TYPE_FS = 0x1, 0x7, 0xb, 0xc, 0xd
 OBJ_PHYSICAL = 0x40000000
@@ -682,8 +683,9 @@ def empty_volume(path, name, sensitive, volume_uuid):
     """An empty volume made by mkapfs in a scratch container at PATH: the Volume, read with its file-system tree."""
     with open(path, 'wb') as handle:
         handle.truncate(64 << 20)
-    # mkapfs gives the root directory its own euid and egid: run as root of a user namespace, so it is root:wheel as on a Mac
-    subprocess.run(['unshare', '-r', str(MKAPFS), *(['-s'] if sensitive else []), '-L', name, '-u', volume_uuid, str(path)], check=True,
+    # Unpatched upstream mkapfs uses euid/egid; our pinned apfsprogs-root-owner.patch hardcodes root:wheel.
+    # Keep the legacy `unshare -r` prefix by default; the isolated ARM64 CLI is already mapped and nested unshare is denied.
+    subprocess.run([*MKAPFS_PREFIX, str(MKAPFS), *(['-s'] if sensitive else []), '-L', name, '-u', volume_uuid, str(path)], check=True,
                    stdout=subprocess.DEVNULL)
     source = Blocks(Image(path))
     (_, _, block, apsb), = Transaction(source).volumes()

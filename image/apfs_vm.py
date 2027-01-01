@@ -271,7 +271,8 @@ class Arm64VolumeTools(Arm64Tools):
     read-only disk reuse is allowed), optional 512-byte-aligned byte-range windows
     checked against disk size (guest checks window sizes only), and the verified kit
     /usr/bin/apfsck as the only extra guest binary (with two read-only non-overlapping
-    windows on the same disk). Production iSC builds require running under `unshare -r`.
+    windows on the same disk). The default flow uses `unshare -r`; the explicit offline CLI
+    on a verified 0:0 userns with pinned patched mkapfs avoids a nested userns.
     """
 
     def __init__(self, work, kit):

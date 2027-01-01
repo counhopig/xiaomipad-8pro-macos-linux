@@ -1596,9 +1596,13 @@ class Arm64BundleTests(Temporary):
             encoding='utf-8')
         self.ab['_check_port_helpers'](SimpleNamespace(UUID={'Preboot': preboot_uuid}))
 
+        omitted = object()
+        pop_seen = []
+
         def run_case(*, mismatch=None, missing=None, board_raw=None, board_missing=False,
                      port_uuid=preboot_uuid, nonempty_settings=False, pop_exc=None,
-                     check_exc=None, inst_exc=None, bad_dc=False, bad_id=False):
+                     check_exc=None, inst_exc=None, bad_dc=False, bad_id=False, mapped_root=omitted):
+            pop_seen.clear()
             self._write_apple_inputs()
             self._write_seeding_files(mismatch=mismatch, missing=missing)
             self._write_board(preboot_uuid, raw=board_raw, missing=board_missing)
@@ -1635,7 +1639,8 @@ class Arm64BundleTests(Temporary):
                 profile.write_text(body, encoding='utf-8')
                 return profile
 
-            def populate_system(tools, disk, size, image_fn, recipe, in_system, tmp=None, grown=None):
+            def populate_system(tools, disk, size, image_fn, recipe, in_system, tmp=None, grown=None, *, mapped_root=omitted):
+                pop_seen.append(mapped_root)
                 if nonempty_settings:
                     self.fail('progressed past nonempty recipe settings check')
                 if pop_exc is not None:
@@ -1697,7 +1702,10 @@ class Arm64BundleTests(Temporary):
                                _load_port_modules=lambda: (apfs_vm, trust_gate, system_disk, build_volumes),
                                _verify_installer=verify_inst, _stage_apple=stage_apple, _check_disk=check_disk,
                                _prepare_disk=lambda *a, **k: (_ for _ in ()).throw(AssertionError('legacy _prepare_disk'))):
-                self.ab['assemble_from_apple'](**args)
+                if mapped_root is omitted:
+                    self.ab['assemble_from_apple'](**args)
+                else:
+                    self.ab['assemble_from_apple'](**args, mapped_root=mapped_root)
 
         cases = (
             ('mismatch-seed', dict(mismatch='seed_settings.py'), ValueError, 'port helper mismatch: image/seed_settings.py'),
@@ -1714,6 +1722,7 @@ class Arm64BundleTests(Temporary):
             ('port-missing-uuid', dict(port_uuid=None), ValueError, 'port Preboot UUID mismatch'),
             ('nonempty-settings', dict(nonempty_settings=True), ValueError, 'empty recipe must not set account or settings'),
             ('populate-failure', dict(pop_exc=RuntimeError('populate boom')), RuntimeError, 'populate boom'),
+            ('populate-failure-mapped-root', dict(mapped_root=True, pop_exc=RuntimeError('populate boom')), RuntimeError, 'populate boom'),
             ('checker-failure', dict(check_exc=ValueError('check boom')), ValueError, 'check boom'),
             ('installer-identity-failure', dict(inst_exc=ValueError('installer identity mismatch')), ValueError, 'installer identity mismatch'),
             ('release-identity-failure', dict(bad_id=True), ValueError, 'invalid release identity'),
@@ -1723,8 +1732,311 @@ class Arm64BundleTests(Temporary):
             with self.subTest(case=name):
                 with self.assertRaisesRegex(exc, pat):
                     run_case(**kw)
+                if 'pop_exc' in kw:
+                    self.assertEqual(len(pop_seen), 1, name)
+                    self.assertIs(pop_seen[0], kw.get('mapped_root', omitted), name)
                 self.assertFalse((self.work / 'bundle').exists())
                 self.assertEqual(list(self.work.iterdir()), [])
+
+
+class Arm64CliTests(Temporary):
+    REAL_LINUX = sys.platform == 'linux'
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.root.resolve()
+        self.output, self.inputs = self.root / 'out', self.root / 'inputs'
+        self.dist, self.release, self.ext_fw = self.root / 'dist', self.root / 'release', self.root / 'ext-fw'
+        for p in (self.dist, self.release / '.git', self.ext_fw,
+                  self.inputs / 'kit', self.inputs / 'apple/26C62', self.inputs / 'piano-firmware'):
+            p.mkdir(parents=True, exist_ok=True)
+        (self.inputs / 'installer.img').write_bytes(b'installer')
+        (self.inputs / 'installer-manifest.json').write_bytes(b'{}')
+        self.sums_pin, self.manifest_pin = SHA(b'arm64-cli-sums-pin'), SHA(b'arm64-cli-manifest-pin')
+        self.sectors, self.android_gib = 124649472, 16
+        self.build = runpy.run_path(str(ROOT / 'tools/build'))
+        self.cli = runpy.run_path(str(SUPPORT / 'arm64_cli.py'))
+
+    def _argv(self, extra=(), **kw):
+        argv = ['tools/build', 'bundle', '--layout', kw.get('layout', 'android-macos'),
+                '--inputs', str(kw.get('inputs', self.inputs)), '--output', str(kw.get('output', self.output))]
+        for flag, key, default in (('--prebuilt', 'prebuilt', self.dist), ('--arm64-release', 'release', self.release),
+                                   ('--sums-sha256', 'sums', self.sums_pin), ('--manifest-sha256', 'manifest', self.manifest_pin),
+                                   ('--disk-sectors', 'sectors', self.sectors), ('--android-gib', 'android_gib', self.android_gib)):
+            if (val := kw.get(key, default)) is not None:
+                argv.extend((flag, str(val)))
+        return argv + list(extra)
+
+    def _host_env(self, *, plat='linux', arch='aarch64', uid=1234, gid=5678, free_gib=200):
+        import contextlib, platform
+        from types import SimpleNamespace
+        real_access, real_is_file = os.access, Path.is_file
+        stack = contextlib.ExitStack()
+        dirty = {'PATH': '/usr/bin:/bin', 'LD_PRELOAD': '/evil.so', 'LD_LIBRARY_PATH': '/evil',
+                 'GIT_DIR': '/evil', 'PYTHONPATH': '/evil', 'PIANO_BUILD_CACHE': '/evil'}
+        vfs = SimpleNamespace(f_bsize=4096, f_frsize=4096, f_blocks=free_gib << 19,
+                              f_bfree=free_gib << 18, f_bavail=free_gib << 18)
+        for ctx in (
+            patch.object(sys, 'platform', plat), patch.object(platform, 'machine', return_value=arch),
+            patch.object(os, 'geteuid', return_value=uid), patch.object(os, 'getuid', return_value=uid),
+            patch.object(os, 'getegid', return_value=gid), patch.object(os, 'getgid', return_value=gid),
+            patch.object(os, 'statvfs', return_value=vfs),
+            patch.object(os, 'access', side_effect=lambda p, m: True if str(p) == '/usr/bin/bwrap' else real_access(p, m)),
+            patch.object(Path, 'is_file', autospec=True,
+                         side_effect=lambda p: True if str(p) in ('/usr/bin/bwrap', '/etc/ld.so.cache') else real_is_file(p)),
+            patch.dict(os.environ, dirty, clear=True),
+            patch.object(sys, 'stderr', io.StringIO()), patch.object(sys, 'stdout', io.StringIO()),
+        ):
+            stack.enter_context(ctx)
+        return stack
+
+    @staticmethod
+    def _parse_bwrap(cmd):
+        ro, rw, sym, opts, i = {}, {}, {}, [], 1
+        while i < len(cmd) and cmd[i] != '/usr/bin/python3':
+            tok = cmd[i]
+            if tok in ('--ro-bind', '--ro-bind-try', '--bind', '--symlink'):
+                ({'--ro-bind': ro, '--ro-bind-try': ro, '--bind': rw, '--symlink': sym}[tok])[cmd[i + 2]] = cmd[i + 1]
+                i += 3
+            elif tok in ('--uid', '--gid', '--cap-drop', '--chdir', '--dev', '--proc', '--tmpfs', '--dir'):
+                opts.append((tok, cmd[i + 1])); i += 2
+            elif tok == '--setenv':
+                opts.append((tok, cmd[i + 1], cmd[i + 2])); i += 3
+            else:
+                opts.append(tok); i += 1
+        return ro, rw, sym, opts, cmd[i:]
+
+    @unittest.skipUnless(REAL_LINUX, 'requires Linux renameat2')
+    def test_bwrap_invocation_mounts_env_and_atomic_publish(self):
+        for label, extra, expected_fw in (('default-fw', (), self.inputs / 'piano-firmware'),
+                                          ('external-fw', ('--firmware-root', str(self.ext_fw)), self.ext_fw)):
+            with self.subTest(case=label):
+                out, seen = self.root / f'out-{label}', []
+                out.mkdir()
+                def fake_bwrap(cmd, **kw):
+                    seen.append((list(cmd), kw))
+                    scratch = Path(self._parse_bwrap(cmd)[1]['/work'])
+                    self.assertEqual((scratch.parent, scratch.stat().st_mode & 0o777), (out.resolve(), 0o700))
+                    (scratch / 'bundle').mkdir()
+                    (scratch / 'bundle/install.json').write_text('{"ok":true}', encoding='utf-8')
+                    return subprocess.CompletedProcess(cmd, 0)
+                with self._host_env(), patch.object(sys, 'argv', self._argv(extra, output=out)), \
+                        patch.object(subprocess, 'run', side_effect=fake_bwrap):
+                    self.build['main']()
+                self.assertEqual(len(seen), 1)
+                cmd, kw = seen[0]
+                self.assertEqual((cmd[0], kw.get('check'), kw.get('stdin')), ('/usr/bin/bwrap', True, subprocess.DEVNULL))
+                self.assertIsInstance(kw.get('env'), dict)
+                self.assertTrue(set(kw['env']).isdisjoint({'LD_PRELOAD', 'LD_LIBRARY_PATH', 'GIT_DIR', 'PYTHONPATH', 'PIANO_BUILD_CACHE'}))
+                ro, rw, sym, opts, guest = self._parse_bwrap(cmd)
+                for req in ('--unshare-all', '--unshare-user', '--new-session', '--die-with-parent', '--clearenv',
+                            ('--uid', '0'), ('--gid', '0'), ('--cap-drop', 'ALL'), ('--chdir', '/port'),
+                            ('--dev', '/dev'), ('--proc', '/proc'), ('--tmpfs', '/tmp')):
+                    self.assertIn(req, opts)
+                self.assertEqual((list(rw), cmd.count('--bind')), (['/work'], 1))
+                self.assertEqual((ro.get('/usr'), ro.get('/etc/ld.so.cache')), ('/usr', '/etc/ld.so.cache'))
+                self.assertEqual((sym.get('/bin'), sym.get('/lib'), sym.get('/build')), ('usr/bin', 'usr/lib', '/work/build'))
+                for dst, src in (('/port', ROOT), ('/project', self.release), ('/input/dist', self.dist),
+                                 ('/input/piano-firmware', expected_fw), ('/input/kit', self.inputs / 'kit'),
+                                 ('/input/apple/26C62', self.inputs / 'apple/26C62'),
+                                 ('/input/installer.img', self.inputs / 'installer.img'),
+                                 ('/input/installer-manifest.json', self.inputs / 'installer-manifest.json')):
+                    self.assertEqual(ro.get(dst), str(src.resolve()), dst)
+                self.assertTrue('/input' not in ro and '/input' not in rw and str(self.inputs.resolve()) not in ro.values())
+                self.assertEqual(guest, [
+                    '/usr/bin/python3', '-I', '-B', '/port/tools/build-support/arm64_cli.py', '--worker',
+                    '--sums-sha256', self.sums_pin, '--manifest-sha256', self.manifest_pin,
+                    '--disk-sectors', str(self.sectors), '--android-gib', str(self.android_gib),
+                    '--caller-uid', '1234', '--caller-gid', '5678',
+                ])
+                self.assertEqual((out / 'bundle-android-macos/install.json').read_text(encoding='utf-8'), '{"ok":true}')
+                self.assertEqual([p.name for p in out.iterdir()], ['bundle-android-macos'])
+
+    def test_failure_cleanup_and_late_preexisting_destination(self):
+        fail_out, fail_calls = self.root / 'out-fail', []
+        fail_out.mkdir()
+        def fail_bwrap(cmd, **kw):
+            fail_calls.append(cmd)
+            (Path(self._parse_bwrap(cmd)[1]['/work']) / 'bundle').mkdir()
+            raise subprocess.CalledProcessError(1, cmd)
+        with self._host_env(), patch.object(sys, 'argv', self._argv(output=fail_out)), \
+                patch.object(subprocess, 'run', side_effect=fail_bwrap), \
+                self.assertRaises((SystemExit, subprocess.CalledProcessError)):
+            self.build['main']()
+        self.assertEqual(len(fail_calls), 1)
+        self.assertEqual(list(fail_out.iterdir()), [])
+        if not self.REAL_LINUX:
+            return
+        for label, write_sentinel in (('empty', False), ('nonempty', True)):
+            with self.subTest(race=label):
+                race_out, created_ino = self.root / f'out-race-{label}', []
+                race_out.mkdir()
+                def race_bwrap(cmd, **kw):
+                    scratch = Path(self._parse_bwrap(cmd)[1]['/work'])
+                    (scratch / 'bundle').mkdir()
+                    (scratch / 'bundle/new').write_bytes(b'new')
+                    dest = race_out / 'bundle-android-macos'
+                    dest.mkdir()
+                    if write_sentinel:
+                        (dest / 'sentinel').write_bytes(b'keep')
+                    created_ino.append(dest.stat().st_ino)
+                    return subprocess.CompletedProcess(cmd, 0)
+                with self._host_env(), patch.object(sys, 'argv', self._argv(output=race_out)), \
+                        patch.object(subprocess, 'run', side_effect=race_bwrap), self.assertRaises((SystemExit, OSError)):
+                    self.build['main']()
+                dest = race_out / 'bundle-android-macos'
+                self.assertEqual(dest.stat().st_ino, created_ino[0])
+                self.assertEqual([p.name for p in race_out.iterdir()], ['bundle-android-macos'])
+                if write_sentinel:
+                    self.assertEqual((dest / 'sentinel').read_bytes(), b'keep')
+                    self.assertFalse((dest / 'new').exists())
+                else:
+                    self.assertEqual(list(dest.iterdir()), [])
+
+    def test_verify_sandbox_and_worker_gating(self):
+        import contextlib, platform
+        real_read = Path.read_text
+        caps = ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')
+
+        def make_status(nnp='1', **overrides):
+            fields = {'NoNewPrivs': nnp, **{c: '0000000000000000' for c in caps}, **overrides}
+            return '\n'.join(f'{k}:\t{v}' for k, v in fields.items() if v is not None) + '\n'
+
+        def sandbox_env(*, plat='linux', arch='aarch64', ids=(0, 0, 0, 0),
+                        uid_map='0 1234 1\n', gid_map='0 5678 1\n', status=None):
+            proc = {'/proc/self/uid_map': uid_map, '/proc/self/gid_map': gid_map,
+                    '/proc/self/status': make_status() if status is None else status}
+            def fake_read(p, *a, **kw):
+                if str(p) in proc:
+                    if proc[str(p)] is None:
+                        raise FileNotFoundError(str(p))
+                    return proc[str(p)]
+                return real_read(p, *a, **kw)
+            stack = contextlib.ExitStack()
+            for ctx in (
+                patch.object(sys, 'platform', plat), patch.object(platform, 'machine', return_value=arch),
+                patch.object(os, 'getuid', return_value=ids[0]), patch.object(os, 'getgid', return_value=ids[1]),
+                patch.object(os, 'geteuid', return_value=ids[2]), patch.object(os, 'getegid', return_value=ids[3]),
+                patch.object(Path, 'read_text', autospec=True, side_effect=fake_read),
+            ):
+                stack.enter_context(ctx)
+            return stack
+
+        with sandbox_env():
+            self.cli['_verify_sandbox'](1234, 5678)
+
+        bad_cases = [
+            ('non-linux', dict(plat='darwin')), ('non-arm64', dict(arch='x86_64')),
+            ('uid-nonzero', dict(ids=(1, 0, 0, 0))), ('gid-nonzero', dict(ids=(0, 1, 0, 0))),
+            ('euid-nonzero', dict(ids=(0, 0, 1, 0))), ('egid-nonzero', dict(ids=(0, 0, 0, 1))),
+            ('uid-map-empty', dict(uid_map='')), ('gid-map-empty', dict(gid_map='')),
+            ('uid-map-multi', dict(uid_map='0 1234 1\n1 1235 1\n')),
+            ('gid-map-multi', dict(gid_map='0 5678 1\n1 5679 1\n')),
+            ('uid-map-wrong-host', dict(uid_map='0 9999 1\n')), ('gid-map-wrong-host', dict(gid_map='0 9999 1\n')),
+            ('uid-map-wrong-count', dict(uid_map='0 1234 2\n')), ('gid-map-wrong-inside', dict(gid_map='1 5678 1\n')),
+            ('nnp-absent', dict(status=make_status(nnp=None))), ('nnp-zero', dict(status=make_status(nnp='0'))),
+            *[(f'nonzero-{c}', dict(status=make_status(**{c: '0000000000000001'}))) for c in caps],
+            *[(f'missing-{c}', dict(status=make_status(**{c: None}))) for c in caps],
+        ]
+        for label, kw in bad_cases:
+            with self.subTest(sandbox_reject=label), sandbox_env(**kw), self.assertRaises(ValueError):
+                self.cli['_verify_sandbox'](1234, 5678)
+        for bad_uid, bad_gid in ((0, 5678), (1234, 0), (-1, 5678)):
+            with self.subTest(caller=(bad_uid, bad_gid)), sandbox_env(), self.assertRaises(ValueError):
+                self.cli['_verify_sandbox'](bad_uid, bad_gid)
+
+        worker_argv = [
+            '--worker', '--sums-sha256', self.sums_pin, '--manifest-sha256', self.manifest_pin,
+            '--disk-sectors', str(self.sectors), '--android-gib', str(self.android_gib),
+            '--caller-uid', '1234', '--caller-gid', '5678',
+        ]
+        worker_g = self.cli['_worker_main'].__globals__
+        with sandbox_env(status=make_status(CapEff='0000000000000001')), \
+                patch.object(runpy, 'run_path', side_effect=AssertionError('must not assemble')), \
+                self.assertRaises(ValueError):
+            self.cli['_worker_main'](worker_argv)
+        with sandbox_env(), patch.dict(worker_g, _sandbox_preflight=unittest.mock.Mock(side_effect=RuntimeError('preflight'))), \
+                patch.object(runpy, 'run_path', side_effect=AssertionError('must not assemble')), \
+                self.assertRaisesRegex(RuntimeError, 'preflight'):
+            self.cli['_worker_main'](worker_argv)
+
+        assemble_mock = unittest.mock.Mock()
+        with sandbox_env(), patch.dict(worker_g, _sandbox_preflight=lambda: None), \
+                patch.object(runpy, 'run_path', return_value={'assemble_from_apple': assemble_mock}) as load_mock:
+            self.cli['_worker_main'](worker_argv)
+        load_mock.assert_called_once_with('/port/tools/build-support/arm64_bundle.py')
+        assemble_mock.assert_called_once_with(
+            sums_sha256=self.sums_pin, manifest_sha256=self.manifest_pin,
+            disk_sectors=self.sectors, android_gib=self.android_gib, mapped_root=True,
+        )
+
+    def test_refusals_before_bwrap_and_legacy_x86_default_disk_gib(self):
+        def refuse(argv, **host_kw):
+            with self._host_env(**host_kw), patch.object(sys, 'argv', argv), \
+                    patch.object(subprocess, 'run', side_effect=AssertionError('bwrap must not run')):
+                with self.assertRaises((SystemExit, ValueError, OSError)) as ctx:
+                    self.build['main']()
+                if isinstance(ctx.exception, SystemExit):
+                    self.assertNotEqual(ctx.exception.code, 0)
+
+        nonempty = self.root / 'nonempty'
+        nonempty.mkdir(); (nonempty / 'user.txt').write_bytes(b'keep')
+        refuse(self._argv(output=nonempty))
+        self.assertEqual((nonempty / 'user.txt').read_bytes(), b'keep')
+
+        for label, bad_out, extra in (('eq-inputs', self.inputs, ()), ('in-inputs', self.inputs / 'sub', ()),
+                                      ('contains-inputs', self.root, ()), ('in-port', ROOT / '.tmp-arm64-test', ()),
+                                      ('eq-release', self.release, ()), ('eq-dist', self.dist, ()),
+                                      ('eq-ext-fw', self.ext_fw, ('--firmware-root', str(self.ext_fw)))):
+            with self.subTest(overlap=label):
+                if label == 'in-inputs':
+                    bad_out.mkdir()
+                try:
+                    refuse(self._argv(extra, output=bad_out))
+                finally:
+                    if label == 'in-inputs':
+                        bad_out.rmdir()
+
+        sym, bad_in = self.root / 'sym-dir', self.root / 'bad-inputs'
+        sym.symlink_to(self.dist)
+        for bad_argv in (self._argv(prebuilt=sym), self._argv(release=sym), self._argv(('--firmware-root', str(sym)))):
+            refuse(bad_argv)
+        for name in ('kit', 'apple/26C62', 'piano-firmware', 'installer.img'):
+            (bad_in / name).mkdir(parents=True)
+        (bad_in / 'installer-manifest.json').write_bytes(b'{}')
+        refuse(self._argv(inputs=bad_in))
+        (bad_in / 'installer.img').rmdir(); (bad_in / 'installer.img').symlink_to(self.inputs / 'installer.img')
+        refuse(self._argv(inputs=bad_in))
+
+        recipe, sums_file, esp_dir = self.root / 'r.toml', self.root / 's.txt', self.root / 'esp'
+        recipe.write_text(''); sums_file.write_text(''); esp_dir.mkdir()
+        for label, argv, host_kw in (
+            ('only-release', self._argv(sums=None, manifest=None, prebuilt=None), {}),
+            ('empty-sums', self._argv(sums=''), {}), ('missing-manifest', self._argv(manifest=None), {}),
+            ('missing-sectors', self._argv(sectors=None), {}), ('missing-android-gib', self._argv(android_gib=None), {}),
+            ('wrong-layout', self._argv(layout='macos'), {}), ('disk-gib-512', self._argv(('--disk-gib', '512')), {}),
+            ('disk-size-mib-0', self._argv(('--disk-size-mib', '0')), {}), ('dry-run', self._argv(('--dry-run',)), {}),
+            ('recipe', self._argv(('--recipe', str(recipe))), {}), ('prebuilt-sums', self._argv(('--prebuilt-sums', str(sums_file))), {}),
+            ('linux-gib', self._argv(('--linux-gib', '32')), {}), ('development', self._argv(('--development',)), {}),
+            ('from-source', self._argv(('--from-source',)), {}), ('esp-files', self._argv(('--esp-files', str(esp_dir))), {}),
+            ('cryptex-in-system', self._argv(('--cryptex-in-system',)), {}), ('bad-sums', self._argv(sums='g' * 64), {}),
+            ('bad-manifest', self._argv(manifest='a' * 63), {}), ('zero-sectors', self._argv(sectors=0), {}),
+            ('neg-android-gib', self._argv(android_gib=-1), {}),
+            ('url-prebuilt', self._argv(prebuilt='https://example.invalid/rel#sha256=' + '0' * 64), {}),
+            ('non-piano', self._argv(('--board', 'other')), {}), ('darwin-host', self._argv(), dict(plat='darwin', arch='aarch64')),
+            ('x86-host', self._argv(), dict(plat='linux', arch='x86_64')), ('root-caller', self._argv(), dict(uid=0, gid=0)),
+        ):
+            with self.subTest(refuse=label):
+                refuse(argv, **host_kw)
+
+        dispatch = unittest.mock.Mock()
+        legacy = ['tools/build', 'bundle', '--prebuilt', str(self.dist),
+                  '--inputs', str(self.inputs), '--output', str(self.output), '--layout', 'macos']
+        with self._host_env(plat='linux', arch='x86_64'), patch.object(sys, 'argv', legacy), \
+                patch.dict(self.build['main'].__globals__, _dispatch=dispatch):
+            self.build['main']()
+        dispatch.assert_called_once()
+        self.assertEqual(dispatch.call_args.args[0].disk_gib, 512)
 
 
 if __name__ == '__main__':

@@ -130,7 +130,7 @@ def isc_container(tools, mkapfs, path, uuids):
     """The iBoot system container. mkapfs makes the first volume; its role is set in place."""
     with open(path, 'xb') as handle:
         handle.truncate(ISC_BYTES)
-    tools.subprocess.run(['unshare', '-r', str(mkapfs), '-L', 'xART', '-u', uuids['xART'], str(path)], check=True,
+    tools.subprocess.run([*tools.MKAPFS_PREFIX, str(mkapfs), '-L', 'xART', '-u', uuids['xART'], str(path)], check=True,
                          stdout=tools.subprocess.DEVNULL)
     image = tools.Image(path)
     (_, _, block, apsb), = tools.Container(image).volumes()
@@ -151,7 +151,7 @@ def complete_isc(tools, txn, uuids):
     return bool(missing)
 
 
-def assemble(os_image, disk, logical, uuids, mkapfs, container=None, scratch=None):
+def assemble(os_image, disk, logical, uuids, mkapfs, container=None, scratch=None, *, mapped_root=False):
     """Write the system disk DISK (LOGICAL bytes) from Apple's OS container OS_IMAGE: the partition table, the iBoot system
     container and the main container with its added volumes. UUIDS names the volumes' UUIDs. Returns the volume layout.
 
@@ -160,6 +160,10 @@ def assemble(os_image, disk, logical, uuids, mkapfs, container=None, scratch=Non
     finish() grows it to its partition. SCRATCH: a directory for the iBoot system container while it is made."""
     isc, main = geometry(logical)
     tools = volume_tools(mkapfs)
+    if mapped_root:
+        if os.geteuid() != 0 or os.getegid() != 0:
+            raise ValueError('mapped_root requires euid/egid 0')
+        tools.MKAPFS_PREFIX = ()
     if not Path(disk).exists():
         with open(disk, 'xb') as handle:
             handle.truncate(logical)

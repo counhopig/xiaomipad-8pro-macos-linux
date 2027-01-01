@@ -213,7 +213,7 @@ def check(tools, disk, layout, work=None):
         raise RuntimeError(f'apfsck found errors in the system disk (log {work / "apfsck.log"})')
 
 
-def _populate_system(tools, disk, size, image, recipe, in_system, tmp=None, grown=None):
+def _populate_system(tools, disk, size, image, recipe, in_system, tmp=None, grown=None, *, mapped_root=False):
     tmp = tmp or disk.parent
     if isinstance(tools, Arm64VolumeTools):
         if grown is not None:
@@ -227,8 +227,11 @@ def _populate_system(tools, disk, size, image, recipe, in_system, tmp=None, grow
         if not (0 < Path(os_image).stat().st_size < main_size):
             raise ValueError(f'Arm64VolumeTools OS image must be non-empty and smaller than main partition ({main_size} bytes): {os_image}')
     else:
+        if mapped_root:
+            raise ValueError('mapped_root requires Arm64VolumeTools')
         os_image = image('OS')
-    layout = system_disk.assemble(os_image, disk, size, UUID, tools.mkapfs(), grown, tmp)
+    assemble_kw = {'mapped_root': True} if mapped_root else {}
+    layout = system_disk.assemble(os_image, disk, size, UUID, tools.mkapfs(), grown, tmp, **assemble_kw)
     container = (disk, layout['main']['offset'], grown or layout['main']['size'])
     cryptexes(tools, container, image('Cryptex1,SystemOS'), image('Cryptex1,AppOS'), in_system)
     stage_data(tools, container, os_image if isinstance(tools, Arm64VolumeTools) else image('OS'), tmp, recipe)

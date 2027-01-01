@@ -224,8 +224,9 @@ def _crosscheck_bundle(bundle, identity, disk_bytes, store_bytes, disk_sectors, 
         _need(e['bytes'] == m['size'] and e['sha256'] == m['sha256'], f"digest/size mismatch: {e['name']}")
 
 
-def _assemble(*, mode, sums_sha256, manifest_sha256, disk_sha256, disk_sectors, android_gib):
+def _assemble(*, mode, sums_sha256, manifest_sha256, disk_sha256, disk_sectors, android_gib, mapped_root=False):
     _need(mode in ('prebuilt', 'apple'), f'invalid assembly mode: {mode!r}')
+    _need(not mapped_root or mode == 'apple', 'mapped_root requires apple mode')
     if mode == 'apple':
         _check_contract(sums_sha256, manifest_sha256, None, disk_sectors, android_gib, require_disk_sha256=False)
     else:
@@ -268,7 +269,8 @@ def _assemble(*, mode, sums_sha256, manifest_sha256, disk_sha256, disk_sectors, 
             recipe_data['base'] = profile.parent
             work_disk, disk_tmp = scan_dir / 'disk.img', stage / 'disk' / 'tmp'
             disk_tmp.mkdir(parents=True)
-            build_volumes._populate_system(vol_tools, work_disk, disk_bytes, images.__getitem__, recipe_data, False, tmp=disk_tmp)
+            pop_kw = {'mapped_root': True} if mapped_root else {}
+            build_volumes._populate_system(vol_tools, work_disk, disk_bytes, images.__getitem__, recipe_data, False, tmp=disk_tmp, **pop_kw)
             disk_layout = _check_disk(system_disk, build_volumes, trust_gate, vol_tools, disk_bytes, work_disk)
         else:
             work_disk, disk_layout = _prepare_disk(system_disk, build_volumes, trust_gate, vol_tools, disk_bytes, disk_sha256, scan_dir)
@@ -320,7 +322,7 @@ def assemble(*, sums_sha256, manifest_sha256, disk_sha256, disk_sectors, android
                      disk_sha256=disk_sha256, disk_sectors=disk_sectors, android_gib=android_gib)
 
 
-def assemble_from_apple(*, sums_sha256, manifest_sha256, disk_sectors, android_gib):
+def assemble_from_apple(*, sums_sha256, manifest_sha256, disk_sectors, android_gib, mapped_root=False):
     """Assemble a verified private piano android-macos bundle from pinned raw Apple inputs into /work/bundle."""
     return _assemble(mode='apple', sums_sha256=sums_sha256, manifest_sha256=manifest_sha256,
-                     disk_sha256=None, disk_sectors=disk_sectors, android_gib=android_gib)
+                     disk_sha256=None, disk_sectors=disk_sectors, android_gib=android_gib, mapped_root=mapped_root)

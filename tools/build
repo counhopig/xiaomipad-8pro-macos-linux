@@ -2138,6 +2138,16 @@ def main():
     parser.add_argument('--dist', type=Path, help='empty directory for the four public release archives')
     parser.add_argument('--prebuilt-sums', type=Path, help='Trusted release checksums for the installer target')
     parser.add_argument('--prebuilt', metavar='DIR|URL', help='bundle using a verified piano release')
+    parser.add_argument('--arm64-release', metavar='DIR',
+                        help='experimental offline native arm64 bundle: clean release git checkout (requires '
+                             'bundle --prebuilt DIR --layout android-macos --disk-sectors N --android-gib N, '
+                             'independent trusted --sums-sha256/--manifest-sha256, and --inputs with kit/, '
+                             'apple/26C62/, installer.img, installer-manifest.json and piano-firmware/ or '
+                             '--firmware-root)')
+    parser.add_argument('--sums-sha256', metavar='HEX',
+                        help='experimental offline arm64 bundle: independent trusted SHA-256 of PREBUILT-SHA256SUMS')
+    parser.add_argument('--manifest-sha256', metavar='HEX',
+                        help='experimental offline arm64 bundle: independent trusted SHA-256 of installer-manifest.json')
     parser.add_argument('--from-source', action='store_true', help='bundle using a local source build (default)')
     parser.add_argument('--firmware-root', type=lambda p: Path(os.path.abspath(p)),
                         help='private piano-firmware directory for drivers, desktop and ESP assembly')
@@ -2162,7 +2172,7 @@ def main():
     parser.add_argument('--disk-size-mib', type=int, help='the system disk\'s size in MiB (default: 102400)')
     parser.add_argument('--layout', choices=layouts,
                         help='size the system disk to fill the macos partition of this install layout (desktop, volumes); bundle for it')
-    parser.add_argument('--disk-gib', type=int, choices=presets, default=512,
+    parser.add_argument('--disk-gib', type=int, choices=presets, default=None,
                         help='target UFS SKU in GB for layout Data sizing (256 or 512, default: 512)')
     parser.add_argument('--disk-sectors', type=int,
                         help='exact 4096-byte disk sectors from target GPT (overrides --disk-gib)')
@@ -2226,6 +2236,18 @@ def main():
         parser.error('--cryptex-in-system requires desktop, volumes or bundle')
     if args.target != 'bundle' and (args.esp_files or args.dry_run):
         parser.error('--esp-files and --dry-run require bundle')
+    if args.arm64_release is not None or args.sums_sha256 is not None or args.manifest_sha256 is not None:
+        cli = runpy.run_path(str(REPO / 'tools/build-support/arm64_cli.py'))
+        try:
+            final = cli['run_from_build_args'](args, REPO)
+        except ValueError as error:
+            parser.error(str(error))
+        except RuntimeError as error:
+            sys.exit(f'arm64 bundle failed: {error}')
+        print(f'Bundle: {final}')
+        return
+    if args.disk_gib is None:
+        args.disk_gib = 512
     sectors = args.disk_sectors or layout_mod['DISK_PRESETS'][args.disk_gib]
     data_size = (disk_capacity(args.layout, disk_sectors=sectors, android_gib=args.android_gib,
                                linux_gib=args.linux_gib) if args.layout else args.disk_size_mib or 102400)
