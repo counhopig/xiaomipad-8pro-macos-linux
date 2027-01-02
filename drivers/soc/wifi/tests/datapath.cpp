@@ -380,11 +380,73 @@ void nativeEapolRouting()
   assert(!r.open);   // 0x888e never leaves en0 on non-Enterprise links
 }
 
+void priorityDrain()
+{
+  static_assert(kNetControlQueueSlots == 16u, "control queue keeps 15 usable slots");
+  static NetFrame dataSlots[kNetQueueSlots];
+  NetFrame ctrlSlots[kNetControlQueueSlots]{};
+  NetQueue dataQ{}, ctrlQ{};
+  dataQ.slot = dataSlots;
+  dataQ.slots = kNetQueueSlots;
+  ctrlQ.slot = ctrlSlots;
+  ctrlQ.slots = kNetControlQueueSlots;
+
+  // Fill data queue to stall; control queue stays independent and wakes on first frame.
+  for (unsigned i = 0; i < netDataCapacity(dataQ); ++i)
+    assert(netOffer(dataQ, true, NetTraffic::data, true, 64, [&](NetFrame &f) {
+      f.bytes[0] = uint8_t(i);
+      return true;
+    }) == NetOffer::queued);
+  assert(netOffer(dataQ, true, NetTraffic::data, true, 64, [](NetFrame &) { return true; }) == NetOffer::retry);
+  assert(dataQ.stalled);
+  uint8_t m2[64] = {0xa1};
+  uint8_t m4[64] = {0xa2};
+  assert(netQueuePut(ctrlQ, m2, sizeof m2, true) && netQueueWake(ctrlQ));
+  assert(netQueuePut(ctrlQ, m4, sizeof m4, true) && !netQueueWake(ctrlQ));
+
+  // Shared budget drains control strictly ahead of data.
+  std::vector<uint8_t> order;
+  auto stepCtrl = [&] {
+    const NetFrame *f = netQueuePeek(ctrlQ);
+    if (!f) return TxStep::empty;
+    order.push_back(f->bytes[0]);
+    netQueuePop(ctrlQ, true, [](__mbuf *) { assert(false); });
+    return TxStep::advanced;
+  };
+  auto stepData = [&] {
+    const NetFrame *f = netQueuePeek(dataQ);
+    if (!f) return TxStep::empty;
+    order.push_back(f->bytes[0]);
+    netQueuePop(dataQ, true, [](__mbuf *) { assert(false); });
+    return TxStep::advanced;
+  };
+  assert(netDrainPriority(3, stepCtrl, stepData) == TxSlice::budget);
+  assert(order.size() == 3 && order[0] == 0xa1 && order[1] == 0xa2 && order[2] == 0);
+  assert(netQueueCount(ctrlQ) == 0 && netQueueCount(dataQ) == netDataCapacity(dataQ) - 1);
+
+  // Blocked control head pauses data so handshake frames are never bypassed.
+  assert(netQueuePut(ctrlQ, m2, sizeof m2, true));
+  unsigned dataCalls = 0;
+  assert(netDrainPriority(
+             4, [] { return TxStep::blocked; },
+             [&] {
+               ++dataCalls;
+               return TxStep::advanced;
+             }) == TxSlice::blocked);
+  assert(dataCalls == 0);
+
+  // Draining control resumes cleanly even while data is blocked.
+  order.clear();
+  assert(netDrainPriority(4, stepCtrl, [] { return TxStep::blocked; }) == TxSlice::blocked);
+  assert(order.size() == 1 && order[0] == 0xa1 && netQueueCount(ctrlQ) == 0);
+}
+
 }
 
 int main()
 {
   pressure();
+  priorityDrain();
   rxBatching();
   wakeAndClose();
   nativeEapolRouting();

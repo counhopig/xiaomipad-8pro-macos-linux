@@ -993,7 +993,10 @@ int main()
     ++sent;
   }
   dpFlushTx(dp, io);
-  CHECK(sent == kDpTxBuffers && dp.st.txNoBuffer == 1);
+  CHECK(sent == kDpTxDataLimit && dp.st.txNoBuffer == 1 && dp.st.txControlNoBuffer == 0);
+  CHECK(dp.txBusy == kDpTxDataLimit && dp.txControlBusy == 0);
+  CHECK(dpTxFree(dp) == kDpTxControlReserve && dpTxDataFree(dp) == 0);
+  CHECK(dpTxPinnedNeedsRestart(dp));
   // dpStageTx never performs MMIO on buffer exhaustion; caller reaps with dpReapTx before staging again.
   {
     *dp.tcl.theirs = dp.tcl.ours * dp.tcl.words;
@@ -1006,10 +1009,75 @@ int main()
     const size_t writesBefore = chip.writes.size();
     CHECK(!stage(dp, out.data(), uint32_t(out.size())) && chip.writes.size() == writesBefore);
     CHECK(dpReapTx(dp, io) == 1 && !dp.tx[42].busy);
+    CHECK(dp.txBusy == kDpTxDataLimit - 1 && dpTxDataFree(dp) == 1);
     CHECK(sendOne(out.data(), uint32_t(out.size())));
-    CHECK(dp.tx[42].busy && dp.freeTx == kDpTxBuffers);
+    CHECK(dp.tx[42].busy && !dp.tx[42].control && dp.txBusy == kDpTxDataLimit && dpTxDataFree(dp) == 0);
+    CHECK(dpTxFree(dp) == kDpTxControlReserve && dp.freeTx != kDpTxBuffers);
   }
-  // stale/duplicate completions cannot corrupt the free list; full reverse-order wrap returns all kDpTxBuffers cookies
+  // End-to-end non-starvation: 510 stalled data frames and all 1007 data cookies pinned do not block EAPOL M2.
+  {
+    static NetFrame dataSlots[kNetQueueSlots];
+    NetFrame ctrlSlots[kNetControlQueueSlots]{};
+    NetQueue dataQ{}, ctrlQ{};
+    dataQ.slot = dataSlots;
+    dataQ.slots = kNetQueueSlots;
+    ctrlQ.slot = ctrlSlots;
+    ctrlQ.slots = kNetControlQueueSlots;
+    for (unsigned i = 0; i < netDataCapacity(dataQ); ++i)
+      CHECK(netOffer(dataQ, true, NetTraffic::data, true, uint32_t(out.size()), [&](NetFrame &f) {
+        std::memcpy(f.bytes, out.data(), out.size());
+        return true;
+      }) == NetOffer::queued);
+    CHECK(netOffer(dataQ, true, NetTraffic::data, true, uint32_t(out.size()), [&](NetFrame &f) {
+      std::memcpy(f.bytes, out.data(), out.size());
+      return true;
+    }) == NetOffer::retry && dataQ.stalled);
+    std::vector<uint8_t> m2 = ethFrame(0x888e, 121, 0x02);
+    CHECK(netQueuePut(ctrlQ, m2.data(), uint32_t(m2.size()), true));
+    CHECK(netQueueWake(ctrlQ));
+    *dp.tcl.theirs = dp.tcl.ours * dp.tcl.words;
+    const uint32_t eapolBefore = dp.st.txEapol;
+    bool ctrlStaged = false;
+    auto stepQ = [&](NetQueue &q, bool forceCtrl) -> TxStep {
+      const NetFrame *f = netQueuePeek(q);
+      if (!f) return TxStep::empty;
+      const TxStage r = dpStageTx(
+          dp, f->length, f->csumFlags,
+          [&](uint8_t *dst) {
+            std::memcpy(dst, f->bytes, f->length);
+            return true;
+          },
+          forceCtrl || f->isControl());
+      if (r == TxStage::blocked) return TxStep::blocked;
+      if (r == TxStage::sent && forceCtrl) ctrlStaged = true;
+      netQueuePop(q, r == TxStage::sent, [](__mbuf *) {});
+      return TxStep::advanced;
+    };
+    const TxSlice slice = netDrainPriority(
+        kDpTxBuffers, [&] { return stepQ(ctrlQ, true); }, [&] { return stepQ(dataQ, false); });
+    CHECK(slice == TxSlice::blocked && ctrlStaged && netQueueCount(ctrlQ) == 0);
+    CHECK(netQueueCount(dataQ) == netDataCapacity(dataQ));
+    CHECK(dp.st.txEapol == eapolBefore + 1 && dp.txControlBusy == 1 && dp.txBusy == kDpTxDataLimit + 1);
+  }
+  // Remaining control reserve cookies stay available to control traffic; exhaustion increments txControlNoBuffer.
+  {
+    uint32_t ctrlSent = 0;
+    while (dpStageTx(
+               dp, uint32_t(out.size()), 0,
+               [&](uint8_t *dst) {
+                 std::memcpy(dst, out.data(), out.size());
+                 return true;
+               },
+               true) == TxStage::sent) {
+      *dp.tcl.theirs = dp.tcl.ours * dp.tcl.words;
+      ++ctrlSent;
+    }
+    dpFlushTx(dp, io);
+    CHECK(ctrlSent == kDpTxControlReserve - 1 && dp.txControlBusy == kDpTxControlReserve);
+    CHECK(dp.txBusy == kDpTxBuffers && dpTxFree(dp) == 0 && dp.freeTx == kDpTxBuffers);
+    CHECK(dp.st.txControlNoBuffer == 1 && dp.st.txNoBuffer == 4);
+  }
+  // stale/duplicate completions cannot corrupt free list or txBusy/txControlBusy; reverse-order wrap returns all cookies
   {
     const uint32_t badBefore = dp.st.txBadCookie;
     uint32_t head = dp.txComp.ours;
@@ -1023,27 +1091,182 @@ int main()
     pushComp(dp.tx[1].bus + 4096, 1);
     *dp.txComp.theirs = head * dp.txComp.words;
     CHECK(dpPoll(dp, io, deliver) == 1 && dp.st.txBadCookie == badBefore + 1 && dp.tx[1].busy);
+    CHECK(dp.txBusy == kDpTxBuffers && dp.txControlBusy == kDpTxControlReserve);
     for (uint32_t i = kDpTxBuffers; i != 0; --i) pushComp(dp.tx[i - 1].bus, i - 1);
     *dp.txComp.theirs = head * dp.txComp.words;
     CHECK(dpPoll(dp, io, deliver) == kDpTxBuffers);
-    for (const DpTxBuf &b : dp.tx) CHECK(!b.busy);
+    for (const DpTxBuf &b : dp.tx) CHECK(!b.busy && !b.control);
+    CHECK(dp.txBusy == 0 && dp.txControlBusy == 0 && dpTxFree(dp) == kDpTxBuffers && dpTxDataFree(dp) == kDpTxDataLimit);
+    CHECK(!dpTxPinnedNeedsRestart(dp));
     pushComp(dp.tx[1].bus, 1);
     *dp.txComp.theirs = head * dp.txComp.words;
     CHECK(dpPoll(dp, io, deliver) == 1 && dp.st.txBadCookie == badBefore + 2 && !dp.tx[1].busy);
+    CHECK(dp.txBusy == 0 && dp.txControlBusy == 0);
   }
-  // the TCL ring full before the buffers run out (full ring must not pop a free cookie)
+  // dpTxPinnedNeedsRestart also trips when half the control reserve stays pinned, and stays false when not programmed.
+  {
+    *dp.tcl.theirs = dp.tcl.ours * dp.tcl.words;
+    uint32_t head = dp.txComp.ours;
+    std::vector<uint32_t> ctrlCookies;
+    for (uint32_t i = 0; i < kDpTxControlReserve / 2u; ++i) {
+      const uint32_t cookie = dp.freeTx;
+      CHECK(dpStageTx(
+                dp, uint32_t(out.size()), 0,
+                [&](uint8_t *dst) {
+                  std::memcpy(dst, out.data(), out.size());
+                  return true;
+                },
+                true) == TxStage::sent);
+      ctrlCookies.push_back(cookie);
+      if (i + 1 == kDpTxControlReserve / 2u - 1u) CHECK(!dpTxPinnedNeedsRestart(dp));
+    }
+    CHECK(dp.txControlBusy == kDpTxControlReserve / 2u && dpTxPinnedNeedsRestart(dp));
+    dp.programmed = false;
+    CHECK(!dpTxPinnedNeedsRestart(dp));
+    dp.programmed = true;
+    dpFlushTx(dp, io);
+    for (uint32_t cookie : ctrlCookies) {
+      uint8_t *e = dp.txComp.va + head * dp.txComp.words * 4;
+      put32(e, uint32_t(dp.tx[cookie].bus));
+      put32(e + 4, (uint32_t(dp.tx[cookie].bus >> 32) & 0xffu) | 5u << 8 | cookie << 12);
+      put32(e + 8, kDpRelSrcTqm);
+      head = (head + 1) % dp.txComp.entries;
+    }
+    *dp.txComp.theirs = head * dp.txComp.words;
+    CHECK(dpReapTx(dp, io) == ctrlCookies.size() && dp.txBusy == 0 && dp.txControlBusy == 0);
+  }
+  // Teardown drain abort on stop/radio-off with pinned TX cookies must never trigger a false pinned restart.
+  {
+    std::vector<uint32_t> pinnedCookies;
+    pinnedCookies.reserve(kDpTxDataLimit);
+    for (uint32_t i = 0; i < kDpTxDataLimit; ++i) {
+      *dp.tcl.theirs = dp.tcl.ours * dp.tcl.words;
+      const uint32_t cookie = dp.freeTx;
+      CHECK(stage(dp, out.data(), uint32_t(out.size())));
+      pinnedCookies.push_back(cookie);
+    }
+    dpFlushTx(dp, io);
+    CHECK(dp.txBusy == kDpTxDataLimit && dp.txControlBusy == 0 && dpTxPinnedNeedsRestart(dp));
+
+    // Stop already active before drain begins: zero tokens/sleeps, returns aborted (not pinned).
+    uint64_t now = 1000;
+    uint32_t tokens = 0, sleeps = 0;
+    bool stop = true, dead = false;
+    auto runDrain = [&](auto onSleep, auto onNow) {
+      return dpTeardownDrain(
+          dp, io, kDpTeardownDrainMs, onNow, [&] { return dead; }, [&] { return stop; },
+          [&] { return ++tokens; },
+          [&](uint32_t seen) {
+            CHECK(seen == tokens);
+            ++sleeps;
+            onSleep();
+          });
+    };
+    CHECK(runDrain([] {}, [&] { return now; }) == TxDrainResult::aborted);
+    CHECK(tokens == 0 && sleeps == 0 && dp.txBusy == kDpTxDataLimit);
+
+    // Stop/radio-off arrives early during sleep: exits well before kDpTeardownDrainMs and does not report pinned.
+    stop = false;
+    now = 1000;
+    tokens = sleeps = 0;
+    CHECK(runDrain([&] {
+            now += 10;
+            if (sleeps == 2) stop = true;
+          },
+          [&] { return now; }) == TxDrainResult::aborted);
+    CHECK(sleeps == 2 && now == 1020 && dp.txBusy == kDpTxDataLimit);
+
+    // Radio-off flips true right as the drain hits its deadline (break path without sleeping again).
+    stop = false;
+    now = 1000;
+    tokens = sleeps = 0;
+    uint32_t nowCalls = 0;
+    CHECK(runDrain([&] { now += 10; }, [&] {
+            if (++nowCalls == 2) {
+              stop = true;
+              now = 1000 + kDpTeardownDrainMs;
+            }
+            return now;
+          }) == TxDrainResult::aborted);
+    CHECK(sleeps == 0 && dp.txBusy == kDpTxDataLimit);
+
+    // Chip death during drain returns dead rather than pinned.
+    stop = false;
+    dead = false;
+    now = 1000;
+    tokens = sleeps = 0;
+    CHECK(runDrain([&] {
+            now += 10;
+            dead = true;
+          },
+          [&] { return now; }) == TxDrainResult::dead);
+    CHECK(sleeps == 1 && dp.txBusy == kDpTxDataLimit);
+
+    // Without abort or chip death, staying pinned past kDpTeardownDrainMs still requests a restart.
+    dead = false;
+    now = 1000;
+    tokens = sleeps = 0;
+    CHECK(runDrain([&] { now += 100; }, [&] { return now; }) == TxDrainResult::pinned);
+    CHECK(sleeps == 5 && now == 1000 + kDpTeardownDrainMs && dp.txBusy == kDpTxDataLimit);
+
+    // Completing all pinned cookies before the deadline returns drained and leaves dp empty.
+    now = 1000;
+    tokens = sleeps = 0;
+    CHECK(runDrain([&] {
+            uint32_t head = dp.txComp.ours;
+            for (uint32_t cookie : pinnedCookies) {
+              uint8_t *e = dp.txComp.va + head * dp.txComp.words * 4;
+              put32(e, uint32_t(dp.tx[cookie].bus));
+              put32(e + 4, (uint32_t(dp.tx[cookie].bus >> 32) & 0xffu) | 5u << 8 | cookie << 12);
+              put32(e + 8, kDpRelSrcTqm);
+              head = (head + 1) % dp.txComp.entries;
+            }
+            *dp.txComp.theirs = head * dp.txComp.words;
+            now += 10;
+          },
+          [&] { return now; }) == TxDrainResult::drained);
+    CHECK(sleeps == 1 && dp.txBusy == 0 && dp.txControlBusy == 0 && !dpTxPinnedNeedsRestart(dp));
+  }
+  // the TCL ring full before the buffers run out (data reserves kDpTclControlReserve slots; full ring never pops a cookie)
   {
     *dp.tcl.theirs = dp.tcl.ours * dp.tcl.words;   // everything so far read
     uint32_t more = 0;
     while (stage(dp, out.data(), uint32_t(out.size()))) ++more;
     dpFlushTx(dp, io);
-    CHECK(more == kDpTclEntries - 1 && dp.st.txRingFull == 1);
+    CHECK(more == kDpTclEntries - 1 - kDpTclControlReserve && dp.st.txRingFull == 1);
+    CHECK(dpTxTclFree(dp) == kDpTclControlReserve);
     const uint32_t headBefore = dp.freeTx;
     CHECK(headBefore < kDpTxBuffers && !dp.tx[headBefore].busy);
     CHECK(!stage(dp, out.data(), uint32_t(out.size())));
     CHECK(dp.st.txRingFull == 2 && dp.freeTx == headBefore && !dp.tx[headBefore].busy);
-    *dp.tcl.theirs = ((dp.tcl.ours + 2) % dp.tcl.entries) * dp.tcl.words;
-    CHECK(sendOne(out.data(), uint32_t(out.size())) && dp.tx[headBefore].busy);
+    // Control frames still stage into the reserved TCL slots while data is blocked on txRingFull.
+    uint32_t ctrlMore = 0;
+    while (dpStageTx(
+               dp, uint32_t(out.size()), 0,
+               [&](uint8_t *dst) {
+                 std::memcpy(dst, out.data(), out.size());
+                 return true;
+               },
+               true) == TxStage::sent)
+      ++ctrlMore;
+    CHECK(ctrlMore == kDpTclControlReserve && dp.st.txRingFull == 3);
+    const uint32_t ctrlHeadBefore = dp.freeTx;
+    CHECK(ctrlHeadBefore < kDpTxBuffers && !dp.tx[ctrlHeadBefore].busy);
+    CHECK(dpStageTx(
+              dp, uint32_t(out.size()), 0,
+              [&](uint8_t *dst) {
+                std::memcpy(dst, out.data(), out.size());
+                return true;
+              },
+              true) == TxStage::blocked);
+    CHECK(dp.st.txRingFull == 4 && dp.freeTx == ctrlHeadBefore && !dp.tx[ctrlHeadBefore].busy);
+    // Releasing only 2 slots frees space for control, not data; releasing kDpTclControlReserve + 1 unblocks data.
+    *dp.tcl.theirs = ((dp.tcl.ours + 3) % dp.tcl.entries) * dp.tcl.words;
+    CHECK(dpTxTclFree(dp) == 2);
+    CHECK(!stage(dp, out.data(), uint32_t(out.size())) && dp.st.txRingFull == 5);
+    *dp.tcl.theirs = ((dp.tcl.ours + kDpTclControlReserve + 2) % dp.tcl.entries) * dp.tcl.words;
+    CHECK(dpTxTclFree(dp) == kDpTclControlReserve + 1);
+    CHECK(sendOne(out.data(), uint32_t(out.size())) && dp.tx[ctrlHeadBefore].busy);
   }
   dpTxStop(dp);
   CHECK(!sendOne(out.data(), uint32_t(out.size())));

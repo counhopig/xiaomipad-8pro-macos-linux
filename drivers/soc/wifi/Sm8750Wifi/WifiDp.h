@@ -41,6 +41,15 @@ constexpr uint32_t kDpTclEntries = 512, kDpTxCompEntries = kWmiCfgNumMsduDesc, k
                    kDpRelEntries = 16384, kDpIdleEntries = 32768;
 static_assert(SM8750_WIFI_NET_QUEUE_SLOTS == kDpTclEntries, "software TX queue tracks TCL ring depth");
 constexpr uint32_t kDpTxBuffers = kDpTxCompEntries - 1, kDpTxBufferBytes = 2048;
+// Reserve TX DMA cookies and TCL descriptors exclusively for control traffic (EAPOL-Key, native EAP) so stalled data
+// traffic or pinned cross-join data cookies cannot starve a handshake or group rekey.
+constexpr uint32_t kDpTxControlReserve = 16, kDpTxDataLimit = kDpTxBuffers - kDpTxControlReserve;
+constexpr uint32_t kDpTclControlReserve = 4;
+// Linux ath12k/mac.c ath12k_mac_flush() waits on tx_empty_waitq until num_tx_pending == 0; bound Piano's
+// teardown drain to 500 ms so switching away from a stalled peer recovers promptly without blocking rejoin.
+constexpr uint32_t kDpTeardownDrainMs = 500;
+static_assert(kDpTxControlReserve > 0 && kDpTxControlReserve < kDpTxBuffers, "control TX buffer reserve");
+static_assert(kDpTclControlReserve > 0 && kDpTclControlReserve + 1 < kDpTclEntries, "control TCL slot reserve");
 // Linux ath12k/dp.h:204 DP_WBM_RELEASE_RING_SIZE = 64.
 constexpr uint32_t kDpLinkReturnEntries = 64;
 // Linux ath12k/pci.c netif_napi_add (NAPI_POLL_WEIGHT=64) and wifi7/dp_rx.c:785.
@@ -77,6 +86,7 @@ struct DpTxBuf {
   uint32_t length = 0;
   uint16_t nextFree = 0;
   bool busy = false;
+  bool control = false;
 };
 
 // An A-MSDU's rx_mpdu_start, from its first MSDU: the receive DMA does not write it into the later MSDUs' buffers (Linux
@@ -160,8 +170,8 @@ struct DpStats {
   uint32_t groupRead = 0, groupMissed = 0, groupMissedKey = 0;   // the access point's group frames; the last missed one's key index
   uint32_t lastEapolLength = 0, lastDecap = 0, lastErrors = 0, lastPushReason = 0, lastErrorCode = 0;
   // transmit
-  uint32_t txFrames = 0, txBytes = 0, txNoBuffer = 0, txRingFull = 0, txTooLong = 0, txNotReady = 0, txCompletions = 0,
-           txAcked = 0, txNotAcked = 0, txFwReleased = 0, txOtherRelease = 0, txBadCookie = 0, txEapol = 0;
+  uint32_t txFrames = 0, txBytes = 0, txNoBuffer = 0, txControlNoBuffer = 0, txRingFull = 0, txTooLong = 0, txNotReady = 0,
+           txCompletions = 0, txAcked = 0, txNotAcked = 0, txFwReleased = 0, txOtherRelease = 0, txBadCookie = 0, txEapol = 0;
   uint32_t lastTxReason = 0, lastTxSource = 0;
 };
 
@@ -173,6 +183,8 @@ struct Dp {
   DpTxBuf tx[kDpTxBuffers];
   static_assert(kDpTxBuffers <= UINT16_MAX);
   uint32_t freeTx = 0;             // index of first free TX cookie, kDpTxBuffers ends the list
+  uint32_t txBusy = 0;             // exact count of busy DMA TX cookies (independent of txBadCookie)
+  uint32_t txControlBusy = 0;      // subset of txBusy occupied by control frames
   HttRx *rx = nullptr;             // the refill ring the receive buffers go back into
   bool planned = false, programmed = false, txReady = false, rxInContinuation = false, rxAmsduActive = false;
   DpMpduMeta rxAmsduMpdu;
@@ -583,6 +595,31 @@ inline uint32_t httBuildRxSelection(uint8_t *at, uint32_t capacity, uint32_t rad
   return bytes;
 }
 
+// Free TX buffer counts and post-teardown leak guard. Data stops with kDpTxControlReserve cookies left so control frames
+// keep their reserved headroom even when data cookies stay pinned across a stalled peer teardown.
+inline uint32_t dpTxFree(const Dp &dp) { return dp.txBusy < kDpTxBuffers ? kDpTxBuffers - dp.txBusy : 0u; }
+
+inline uint32_t dpTxDataFree(const Dp &dp)
+{
+  const uint32_t total = dpTxFree(dp);
+  return total > kDpTxControlReserve ? total - kDpTxControlReserve : 0u;
+}
+
+inline uint32_t dpTxTclFree(const Dp &dp)
+{
+  const CeRing &r = dp.tcl;
+  if (!r.entries || !r.words) return 0u;
+  const uint32_t theirs = dpdetail::slotOf(r, dpdetail::load(r.theirs));
+  const uint32_t used = (r.ours + r.entries - theirs) % r.entries;
+  return r.entries > used + 1u ? r.entries - used - 1u : 0u;
+}
+
+inline bool dpTxPinnedNeedsRestart(const Dp &dp)
+{
+  return dp.programmed &&
+         (dp.txBusy >= kDpTxDataLimit || dpTxFree(dp) < kDpTxControlReserve || dp.txControlBusy >= kDpTxControlReserve / 2u);
+}
+
 // Reap WBM2SW0 transmit completions and push freed cookies onto dp.freeTx,
 // matching ath12k/dp_tx.c ath12k_dp_tx_release_txbuf().
 inline uint32_t dpReapTx(Dp &dp, const ChipIo &io)
@@ -608,7 +645,10 @@ inline uint32_t dpReapTx(Dp &dp, const ChipIo &io)
       ++dp.st.txOtherRelease;
     }
     if (cookie < kDpTxBuffers && dp.tx[cookie].busy && addrOf(e) == dp.tx[cookie].bus) {
+      if (dp.tx[cookie].control && dp.txControlBusy) --dp.txControlBusy;
+      if (dp.txBusy) --dp.txBusy;
       dp.tx[cookie].busy = false;
+      dp.tx[cookie].control = false;
       dp.tx[cookie].nextFree = uint16_t(dp.freeTx);
       dp.freeTx = cookie;
     } else ++dp.st.txBadCookie;
@@ -618,6 +658,28 @@ inline uint32_t dpReapTx(Dp &dp, const ChipIo &io)
   }
   if (moved) publishTail(dp, io, r);
   return seen;
+}
+
+enum class TxDrainResult : uint8_t { drained, pinned, dead, aborted };
+
+// Drain pending TX completions for up to timeoutMs after teardown. Aborting for stop/radio-off (or chip death) never
+// escalates to a pinned-cookie restart.
+template <class Now, class Dead, class Aborted, class Token, class Sleep>
+inline TxDrainResult dpTeardownDrain(Dp &dp, const ChipIo &io, uint32_t timeoutMs, Now now, Dead dead, Aborted aborted,
+                                     Token token, Sleep sleep)
+{
+  if (dp.txBusy && !aborted()) {
+    const uint64_t deadline = now() + timeoutMs;
+    while (dp.txBusy && !aborted()) {
+      if (dead()) return TxDrainResult::dead;
+      const uint32_t seen = token();
+      dpReapTx(dp, io);
+      if (!dp.txBusy || now() >= deadline) break;
+      sleep(seen);
+    }
+  }
+  if (aborted()) return TxDrainResult::aborted;
+  return dpTxPinnedNeedsRestart(dp) ? TxDrainResult::pinned : TxDrainResult::drained;
 }
 
 // Translate SM8750_WIFI_CSUM_* transmit offload requests into TCL descriptor info2 enable bits.
@@ -655,10 +717,11 @@ inline uint32_t dpRxCksumValid(uint32_t info11, uint32_t info13)
 }
 
 // Stage one 802.3 frame into a TX buffer and the TCL ring in memory without MMIO.
-// Caller must reap completions beforehand if dp.freeTx == kDpTxBuffers and call dpFlushTx() after a non-empty batch.
+// Caller must reap completions beforehand if dpTxDataFree(dp) == 0 or dp.freeTx == kDpTxBuffers, and call dpFlushTx() after
+// a non-empty batch. Control frames (EAPOL-Key, native EAP) may consume the reserved buffer and TCL headroom.
 enum class TxStage { blocked, invalid, sent };
 template <class Fill>
-inline TxStage dpStageTx(Dp &dp, uint32_t length, uint32_t csumFlags, Fill fill)
+inline TxStage dpStageTx(Dp &dp, uint32_t length, uint32_t csumFlags, Fill fill, bool control = false)
 {
   using namespace dpdetail;
   if (!dp.txReady) {
@@ -670,13 +733,15 @@ inline TxStage dpStageTx(Dp &dp, uint32_t length, uint32_t csumFlags, Fill fill)
     return TxStage::invalid;
   }
   const uint32_t buffer = dp.freeTx;
-  if (buffer == kDpTxBuffers) {
+  if (buffer == kDpTxBuffers || (!control && dpTxDataFree(dp) == 0)) {
+    if (control) ++dp.st.txControlNoBuffer;
     ++dp.st.txNoBuffer;
     return TxStage::blocked;
   }
   CeRing &r = dp.tcl;
-  const uint32_t theirs = slotOf(r, load(r.theirs));
-  if ((r.ours + 1) % r.entries == theirs) {
+  const uint32_t tclFree = dpTxTclFree(dp);
+  const uint32_t tclReserve = (!control && r.entries > kDpTclControlReserve + 1u) ? kDpTclControlReserve : 0u;
+  if (tclFree <= tclReserve) {
     ++dp.st.txRingFull;
     return TxStage::blocked;
   }
@@ -685,6 +750,9 @@ inline TxStage dpStageTx(Dp &dp, uint32_t length, uint32_t csumFlags, Fill fill)
   dp.freeTx = b.nextFree;
   b.length = length;
   b.busy = true;
+  b.control = control;
+  ++dp.txBusy;
+  if (control) ++dp.txControlBusy;
   uint8_t *e = r.va + r.ours * r.words * 4;
   put32(e + 0, uint32_t(b.bus & 0xffffffffu));
   put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer) & 0xfffffu) << 12);

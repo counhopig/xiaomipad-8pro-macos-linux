@@ -752,6 +752,11 @@ struct Model {
     case kWmiCmdVdevDown:
       down = true;
       return;
+    case kWmiCmdPeerFlushTids: {
+      const uint8_t *c = wmiFind(tlvs, left, kWmiTagPeerFlushTidsCmd, &size);
+      CHECK(c && size == kWmiPeerFlushTidsWords * 4 && wmiGet(c, 3) == 0xffffffffu);
+      return;
+    }
     case kWmiCmdPeerDelete: {
       peerDeleted = true;
       std::vector<uint8_t> r = fixed(kWmiTagPeerDeleteRespEvent, {0, 0, 0});
@@ -1767,6 +1772,56 @@ static void testLiveScans()
   }
 }
 
+static void testPeerFlushOption()
+{
+  {   // Default flushTids=false emits no WMI_PEER_FLUSH_TIDS.
+    Model m;
+    addToList(m.list, beacon(kAp24, kName, sizeof kName, false, false, kDot11CapEss | kDot11CapShortSlot), 2437, -45);
+    StaOptions o = fastOptions();
+    o.holdMs = 800;
+    m.begin(o, true, Sm8750WifiSecOpen);
+    CHECK(m.run() == kStaDone && !m.sta.peerFlushSent);
+    for (uint32_t c : m.commands) CHECK(c != kWmiCmdPeerFlushTids);
+  }
+  {   // Opt-in flushTids=true emits WMI_PEER_FLUSH_TIDS after VDEV_DOWN and immediately before PEER_DELETE.
+    Model m;
+    addToList(m.list, beacon(kAp24, kName, sizeof kName, false, false, kDot11CapEss | kDot11CapShortSlot), 2437, -45);
+    StaOptions o = fastOptions();
+    o.holdMs = 800;
+    o.flushTids = true;
+    m.begin(o, true, Sm8750WifiSecOpen);
+    CHECK(m.run() == kStaDone && m.sta.peerFlushSent);
+    size_t downAt = 0, flushAt = 0, deleteAt = 0, flushes = 0;
+    for (size_t i = 0; i < m.commands.size(); ++i) {
+      if (m.commands[i] == kWmiCmdVdevDown) downAt = i;
+      if (m.commands[i] == kWmiCmdPeerFlushTids) {
+        flushAt = i;
+        ++flushes;
+      }
+      if (m.commands[i] == kWmiCmdPeerDelete) deleteAt = i;
+    }
+    CHECK(flushes == 1 && downAt && flushAt > downAt && deleteAt == flushAt + 1);
+  }
+  {   // Across candidates, peerFlushSent resets and each candidate teardown flushes before deleting its peer.
+    Model m;
+    m.networks();
+    m.answerAuth = false;
+    StaOptions o = fastOptions();
+    o.flushTids = true;
+    m.begin(o);
+    CHECK(m.run() == kStaStopped && m.sta.error == kStaErrNoAnswer);
+    unsigned flushes = 0, deletes = 0;
+    for (size_t i = 0; i < m.commands.size(); ++i) {
+      if (m.commands[i] == kWmiCmdPeerFlushTids) {
+        ++flushes;
+        CHECK(i + 1 < m.commands.size() && m.commands[i + 1] == kWmiCmdPeerDelete);
+      }
+      if (m.commands[i] == kWmiCmdPeerDelete) ++deletes;
+    }
+    CHECK(flushes == 2 && deletes == 2);
+  }
+}
+
 int main()
 {
   testUserStopCycles();
@@ -1780,6 +1835,7 @@ int main()
   testScanAfterRejoin();
   testJoinWpa2();
   testJoinOpen();
+  testPeerFlushOption();
   testPeerAssocConfirmation();
   testFailures();
   testNameScan();

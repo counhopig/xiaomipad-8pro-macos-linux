@@ -152,7 +152,7 @@ struct Args {
   uint32_t l8, l8status, l8blocks, l8tracems;
   uint32_t sleepOff, rejoin, dropTest, clientWaitMs;
   uint32_t restart, restartCap, crashTest, fastRestart, haltWatch, ps, psIdleMs, phy, apple80211;
-  uint32_t rxba, reoPool, kickoutEnds;
+  uint32_t rxba, reoPool, kickoutEnds, peerFlush;
   char country[3];   // sm8750-wifi-country=XX: the radio's country; empty keeps the firmware's own domain
 };
 Args gArgs;
@@ -359,6 +359,8 @@ void readArgs()
   gArgs.reoPool = bootArg("sm8750-wifi-reopool", 1) ? 1 : 0;
   // sm8750-wifi-kickout-ends=1 (2026-11-20, WIFI-DEAF-REJOIN.md): the firmware's kickout ends the association, as before
   gArgs.kickoutEnds = bootArg("sm8750-wifi-kickout-ends", 0) ? 1 : 0;
+  // sm8750-wifi-peerflush=1: send WMI_PEER_FLUSH_TIDS before WMI_PEER_DELETE on STA teardown (off by default for A/B).
+  gArgs.peerFlush = bootArg("sm8750-wifi-peerflush", 0) ? 1 : 0;
   gArgs.apple80211 = bootArg("sm8750-wifi-apple80211", 0);
   if (gArgs.sleepOff == 2 && !(gArgs.level >= 8 && gArgs.restart)) gArgs.sleepOff = 1;   // no restart: nothing brings it back
   // sm8750-wifi-country=XX: two capital letters, the build's system region. Anything else is not a country: the firmware's
@@ -3765,8 +3767,9 @@ int sysctlJoin(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 // Filled in at run time rather than by SYSCTL_OID's static initializer: its parent and handler are signed pointers on arm64e
 // (the same pattern as Sm8750Policy's).
 struct sysctl_oid gOidJoin;
-struct sysctl_oid gOidCurrentJoin, gOidDatapath;
+struct sysctl_oid gOidCurrentJoin, gOidDatapath, gOidTxStats;
 int sysctlDatapath(struct sysctl_oid *, void *, int, struct sysctl_req *);
+int sysctlTxStats(struct sysctl_oid *, void *, int, struct sysctl_req *);
 int sysctlCurrentJoin(struct sysctl_oid *, void *, int, struct sysctl_req *);
 
 extern volatile uint32_t gPsWanted;   // (level 8's, below)
@@ -4209,6 +4212,15 @@ void registerPsSysctl()
   gOidDatapath.oid_fmt = "A";
   gOidDatapath.oid_version = SYSCTL_OID_VERSION;
   sysctl_register_oid(&gOidDatapath);
+  gOidTxStats.oid_parent = &sysctl__machdep_children;
+  gOidTxStats.oid_number = OID_AUTO;
+  gOidTxStats.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gOidTxStats.oid_name = "sm8750_wifi_txstats";
+  gOidTxStats.oid_handler = sysctlTxStats;
+  gOidTxStats.oid_fmt = "A";
+  gOidTxStats.oid_descr = "Sm8750Wifi level-8 TX, buffer ownership, ring pointers and firmware vdev counters";
+  gOidTxStats.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gOidTxStats);
   gOidPs.oid_parent = &sysctl__machdep_children;
   gOidPs.oid_number = OID_AUTO;
   gOidPs.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
@@ -4737,11 +4749,24 @@ IOLock *gTxLock;         // the frame queue
 IOLock *gPortLock;       // the 802.1X port: its client's unit, its requests, the keys
 sm8750_wifi_net_client gNetClient;
 sm8750_wifi_queue_handler gQueueHandler;
-uint32_t gTxBudget, gNoBuffer, gRingFull, gTxStalls, gTxResumes;
+uint32_t gTxBudget, gNoBuffer, gRingFull, gTxStalls, gTxResumes, gDpRestarts;
 bool gNetAttached, gNetToldAny;
 int gNetToldState = SM8750_WIFI_LINK_DOWN;
-NetQueue gTxQueue;       // frames of en0 and EAPOL frames of the port, for the ladder's thread to send
+NetQueue gTxQueue;       // data frames of en0, for the ladder's thread to send
+NetQueue gCtrlTxQueue;   // control frames (EAPOL-Key, native EAP), drained strictly ahead of gTxQueue
+struct TxDiagSnapshot {
+  uint32_t txFrames = 0, txBytes = 0, txEapol = 0, txComp = 0, txAcked = 0, txNotAcked = 0, txFwRel = 0, txOtherRel = 0,
+           txBadCookie = 0, txBusy = 0, txCtrlBusy = 0, txFree = 0, txDataFree = 0, txNoBuf = 0, txCtrlNoBuf = 0,
+           txRingFull = 0, txNotReady = 0, lastTxSrc = 0, lastTxReason = 0;
+  uint32_t tclHw = 0, tclSw = 0, wbm0Hw = 0, wbm0Sw = 0;
+  uint32_t fwAns = 0, fwAsked = 0, fwRec = 0, fwTx = 0, fwRetry = 0, fwFail = 0, fwNoAck = 0, fwRtsFail = 0, fwRtsOk = 0,
+           fwRate = 0;
+  int32_t fwBsnr = 0, fwDsnr = 0, fwBrssi = 0;
+};
+TxDiagSnapshot gTxDiag;
 uint32_t gNetSendDown, gNetSendFull, gNetSendSize, gNetSendOk;   // sm8750_wifi_net_send's answers (atomics)
+
+NetQueue &controlTxQueue() { return gCtrlTxQueue.slots >= 2 ? gCtrlTxQueue : gTxQueue; }
 
 uint32_t netQueueAction(sm8750_wifi_queue_action action)
 {
@@ -4769,6 +4794,33 @@ int sysctlDatapath(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
+int sysctlTxStats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  if (!gTxLock) return ENODEV;
+  IOLockLock(gTxLock);
+  const TxDiagSnapshot s = gTxDiag;
+  const uint32_t ctrlDepth = netQueueCount(gCtrlTxQueue), ctrlHigh = gCtrlTxQueue.highWater,
+                 ctrlSent = gCtrlTxQueue.sent, ctrlDrop = gCtrlTxQueue.dropped, ctrlFull = gCtrlTxQueue.full;
+  IOLockUnlock(gTxLock);
+  char line[1024];
+  snprintf(line, sizeof line,
+           "tx_frames=%u tx_bytes=%u tx_eapol=%u tx_comp=%u tx_acked=%u tx_not_acked=%u tx_fw_rel=%u "
+           "tx_other_rel=%u tx_bad_cookie=%u tx_busy=%u tx_ctrl_busy=%u tx_free=%u tx_data_free=%u "
+           "tx_no_buf=%u tx_ctrl_no_buf=%u tx_ring_full=%u tx_not_ready=%u last_tx_src=%u last_tx_reason=%u "
+           "ctrl_depth=%u ctrl_high=%u ctrl_sent=%u ctrl_drop=%u ctrl_full=%u "
+           "tcl_hw=%u tcl_sw=%u wbm0_hw=%u wbm0_sw=%u dp_restarts=%u "
+           "fw_ans=%u fw_asked=%u fw_rec=%u fw_tx=%u fw_retry=%u fw_fail=%u fw_noack=%u "
+           "fw_rts_fail=%u fw_rts_ok=%u fw_rate=%u fw_bsnr=%d fw_dsnr=%d fw_brssi=%d",
+           s.txFrames, s.txBytes, s.txEapol, s.txComp, s.txAcked, s.txNotAcked, s.txFwRel,
+           s.txOtherRel, s.txBadCookie, s.txBusy, s.txCtrlBusy, s.txFree, s.txDataFree,
+           s.txNoBuf, s.txCtrlNoBuf, s.txRingFull, s.txNotReady, s.lastTxSrc, s.lastTxReason,
+           ctrlDepth, ctrlHigh, ctrlSent, ctrlDrop, ctrlFull,
+           s.tclHw, s.tclSw, s.wbm0Hw, s.wbm0Sw, __atomic_load_n(&gDpRestarts, __ATOMIC_RELAXED),
+           s.fwAns, s.fwAsked, s.fwRec, s.fwTx, s.fwRetry, s.fwFail, s.fwNoAck,
+           s.fwRtsFail, s.fwRtsOk, s.fwRate, s.fwBsnr, s.fwDsnr, s.fwBrssi);
+  return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+
 // Detach packets before slots can be reused. Free outside gTxLock: an external cluster can have a free callback.
 struct TxRetired {
   mbuf_t head = nullptr;
@@ -4787,7 +4839,8 @@ bool clearTxQueue()
 {
   TxRetired retired;
   IOLockLock(gTxLock);
-  const bool resume = gTxQueue.stalled;
+  const bool resume = gCtrlTxQueue.stalled || gTxQueue.stalled;
+  netQueueClear(gCtrlTxQueue, [&](mbuf_t packet) { retired.add(packet); });
   netQueueClear(gTxQueue, [&](mbuf_t packet) { retired.add(packet); });
   IOLockUnlock(gTxLock);
   retired.release();
@@ -4795,9 +4848,9 @@ bool clearTxQueue()
 }
 
 // Called under gTxLock, after a successful enqueue.
-void wakeTx()
+void wakeTx(const NetQueue &q)
 {
-  if (netQueueWake(gTxQueue)) workKick();
+  if (netQueueWake(q)) workKick();
 }
 
 // The two large lists live in allocations of their own, made once at the start and kept for the kext's life: the scan list's
@@ -4827,9 +4880,14 @@ void allocateLists()
   if (!gTxQueue.slot)
     gTxQueue.slot = allocateHalving<NetFrame>(kNetQueueSlots, 2, gTxQueue.slots,
                                              [](size_t bytes) { return IOMallocZero(bytes); });
-  note("start: the scan list keeps up to %u network(s) (of %u), the transmit queue %u frame(s) (of %u)%s", gLink.scan.capacity,
-       kScanEntriesMax, gTxQueue.slots, kNetQueueSlots,
-       gLink.scan.capacity < kScanEntriesMax || gTxQueue.slots < kNetQueueSlots ? ": an allocation was refused" : "");
+  if (!gCtrlTxQueue.slot)
+    gCtrlTxQueue.slot = allocateHalving<NetFrame>(kNetControlQueueSlots, 2, gCtrlTxQueue.slots,
+                                                  [](size_t bytes) { return IOMallocZero(bytes); });
+  note("start: the scan list keeps up to %u network(s) (of %u), the transmit queue %u data + %u control frame(s) (of %u+%u)%s",
+       gLink.scan.capacity, kScanEntriesMax, gTxQueue.slots, gCtrlTxQueue.slots, kNetQueueSlots, kNetControlQueueSlots,
+       gLink.scan.capacity < kScanEntriesMax || gTxQueue.slots < kNetQueueSlots || gCtrlTxQueue.slots < kNetControlQueueSlots
+           ? ": an allocation was refused"
+           : "");
 }
 // The association as the other threads may read it (under gNetLock): what EAPOL_TX's frame needs,
 // what a request must name, and the atomic BSSID/SSID/auth identity for sm8750_wifi_assoc_snapshot().
@@ -5197,8 +5255,9 @@ errno_t portSend(kern_ctl_ref, u_int32_t unit, void *, mbuf_t m, int)
       static uint8_t frame[14 + SM8750_WIFI_8021X_EAPOL_MAX];   // under gPortLock, as the message buffer
       const uint32_t length = netEapolFrame(frame, sizeof frame, link.own, link.bssid, r.pdu, r.pduLength);
       IOLockLock(gTxLock);
-      const bool queued = length && netQueuePut(gTxQueue, frame, length, true);
-      if (queued) wakeTx();
+      NetQueue &ctrlQ = controlTxQueue();
+      const bool queued = length && netQueuePut(ctrlQ, frame, length, true);
+      if (queued) wakeTx(ctrlQ);
       IOLockUnlock(gTxLock);
       status = queued ? 0 : ENOBUFS;
     }
@@ -5369,8 +5428,9 @@ static int offerFrame(void *ctx, const uint8_t *header, uint32_t headerBytes, ui
                                                      headerBytes, length, gNetLink.own, gNetLink.bssid)
                                     : NetInterfaceTx{};
   IOLockUnlock(gNetLock);
-  const NetOffer result = netOffer(gTxQueue, tx.open, tx.traffic, retry, length, copy, csumFlags);
-  if (result == NetOffer::queued) wakeTx();
+  NetQueue &target = tx.traffic != NetTraffic::data ? controlTxQueue() : gTxQueue;
+  const NetOffer result = netOffer(target, tx.open, tx.traffic, retry, length, copy, csumFlags);
+  if (result == NetOffer::queued) wakeTx(target);
   if (result == NetOffer::retry) ++gTxStalls;
   IOLockUnlock(gTxLock);
   switch (result) {
@@ -6265,12 +6325,63 @@ __attribute__((noinline)) void psTurn()
 
 // The counters, in lines short enough for the console (boot 10e: the console and the kernel log cut a line at about 250
 // bytes, and the release, exception and refill counts of the old two-line form never came out).
+void updateTxDiag()
+{
+  if (!gTxLock) return;
+  const DpStats &st = gDp.st;
+  const VdevCounters &v = gVdevCounters;
+  auto ringHw = [](const CeRing &r) -> uint32_t {
+    return (r.theirs && r.entries && r.words) ? dpdetail::slotOf(r, dpdetail::load(r.theirs)) : 0u;
+  };
+  TxDiagSnapshot s;
+  s.txFrames = st.txFrames;
+  s.txBytes = st.txBytes;
+  s.txEapol = st.txEapol;
+  s.txComp = st.txCompletions;
+  s.txAcked = st.txAcked;
+  s.txNotAcked = st.txNotAcked;
+  s.txFwRel = st.txFwReleased;
+  s.txOtherRel = st.txOtherRelease;
+  s.txBadCookie = st.txBadCookie;
+  s.txBusy = gDp.txBusy;
+  s.txCtrlBusy = gDp.txControlBusy;
+  s.txFree = dpTxFree(gDp);
+  s.txDataFree = dpTxDataFree(gDp);
+  s.txNoBuf = st.txNoBuffer;
+  s.txCtrlNoBuf = st.txControlNoBuffer;
+  s.txRingFull = st.txRingFull;
+  s.txNotReady = st.txNotReady;
+  s.lastTxSrc = st.lastTxSource;
+  s.lastTxReason = st.lastTxReason;
+  s.tclHw = ringHw(gDp.tcl);
+  s.tclSw = gDp.tcl.ours;
+  s.wbm0Hw = ringHw(gDp.txComp);
+  s.wbm0Sw = gDp.txComp.ours;
+  s.fwAns = v.answers;
+  s.fwAsked = v.asked;
+  s.fwRec = v.recordBytes;
+  s.fwTx = v.txFrames;
+  s.fwRetry = v.retries;
+  s.fwFail = v.failures;
+  s.fwNoAck = v.notAcked;
+  s.fwRtsFail = v.rtsFail;
+  s.fwRtsOk = v.rtsOk;
+  s.fwRate = v.txRate;
+  s.fwBsnr = int32_t(v.beaconSnr);
+  s.fwDsnr = int32_t(v.dataSnr);
+  s.fwBrssi = v.beaconRssi;
+  IOLockLock(gTxLock);
+  gTxDiag = s;
+  IOLockUnlock(gTxLock);
+}
+
 void level8Status(uint64_t now, const char *why)
 {
   const DpStats &st = gDp.st;
-  uint32_t queued = 0, full = 0, sent = 0, dropped = 0;
+  uint32_t queued = 0, ctrlQueued = 0, full = 0, sent = 0, dropped = 0;
   IOLockLock(gTxLock);
   queued = netQueueCount(gTxQueue);
+  ctrlQueued = netQueueCount(gCtrlTxQueue);
   full = gTxQueue.full;
   sent = gTxQueue.sent;
   dropped = gTxQueue.dropped;
@@ -6293,12 +6404,14 @@ void level8Status(uint64_t now, const char *why)
        "buffers posted again %u, not ours %u",
        why, st.excEntries, st.excLinks, st.excLinksReturned, st.excLinkReturnFull, st.excLinkForeign, st.excBufRecycled,
        st.excBufOther);
-  note("level 8 %s: sent %u frames (%u bytes, %u EAPOL); completions %u (acked %u, not %u, last reason %u, firmware %u, "
+  note("level 8 %s: sent %u frames (%u bytes, %u EAPOL); completions %u (acked %u, not %u, last src %u reason %u, firmware %u, "
        "other %u, bad cookie %u)",
-       why, st.txFrames, st.txBytes, st.txEapol, st.txCompletions, st.txAcked, st.txNotAcked, st.lastTxReason, st.txFwReleased,
-       st.txOtherRelease, st.txBadCookie);
-  note("level 8 %s: held back: not ready %u, no buffer %u, ring full %u; queue %u waiting, %u sent, %u dropped, %u full",
-       why, st.txNotReady, st.txNoBuffer, st.txRingFull, queued, sent, dropped, full);
+       why, st.txFrames, st.txBytes, st.txEapol, st.txCompletions, st.txAcked, st.txNotAcked, st.lastTxSource, st.lastTxReason,
+       st.txFwReleased, st.txOtherRelease, st.txBadCookie);
+  note("level 8 %s: held back: not ready %u, no buffer %u (ctrl %u), ring full %u; busy %u (ctrl %u); queue %u+%u waiting, "
+       "%u sent, %u dropped, %u full",
+       why, st.txNotReady, st.txNoBuffer, st.txControlNoBuffer, st.txRingFull, gDp.txBusy, gDp.txControlBusy, queued,
+       ctrlQueued, sent, dropped, full);
   note("level 8 %s: en0's sends: %u queued, refused %u (link down), %u (queue full), %u (size)", why,
        __atomic_load_n(&gNetSendOk, __ATOMIC_RELAXED), __atomic_load_n(&gNetSendDown, __ATOMIC_RELAXED),
        __atomic_load_n(&gNetSendFull, __ATOMIC_RELAXED), __atomic_load_n(&gNetSendSize, __ATOMIC_RELAXED));
@@ -6932,45 +7045,55 @@ void level8Requests(uint64_t now)
   }
 }
 
-// The frames waiting to go out: EAPOL ones once associated, the rest once the port is open. Frames the hardware has no room for
-// stay queued: the completions that make room come with an interrupt.
+// The frames waiting to go out: control frames (EAPOL-Key, native EAP) drain strictly ahead of data frames and may consume
+// the reserved DMA buffer and TCL headroom. Frames the hardware has no room for stay queued until completions arrive.
 void level8Transmit()
 {
   // Reap completed TX cookies before taking gTxLock so PCIe MMIO never runs under gTxLock.
-  if (gDp.freeTx == kDpTxBuffers) dpReapTx(gDp, gChipIo);
+  if (dpTxDataFree(gDp) == 0 || gDp.freeTx == kDpTxBuffers) dpReapTx(gDp, gChipIo);
   // Stage frames into the TCL ring in memory under one gTxLock hold, then ring the doorbell once outside gTxLock.
   // One slice can fill up to kDpTxBuffers; re-enter the worker loop between slices so RX and WMI control get a turn.
   bool staged = false;
   TxRetired retired;
   auto retire = [&](mbuf_t packet) { retired.add(packet); };
-  IOLockLock(gTxLock);
-  const TxSlice slice = netDrain(kDpTxBuffers, [&] {
-    const NetFrame *f = netQueuePeek(gTxQueue);
+  auto stageFrom = [&](NetQueue &q, bool forceControl) -> TxStep {
+    const NetFrame *f = netQueuePeek(q);
     if (!f) return TxStep::empty;
+    const bool control = forceControl || f->isControl();
     if (f->traffic == NetTraffic::handshake && !gDp.txReady && gL8.live && (gArgs.l8 & kL8Tx)) return TxStep::blocked;
     const bool allowNativeEap = f->traffic == NetTraffic::nativeEap && gL8.live && staEnterpriseActive(gSta);
     const bool allowFrame = f->traffic == NetTraffic::handshake || allowNativeEap || gSta.authorized;
     if (!gDp.txReady || !allowFrame) {
-      netQueuePop(gTxQueue, false, retire);
+      netQueuePop(q, false, retire);
       return TxStep::advanced;
     }
     const uint32_t noBuffer = gDp.st.txNoBuffer, ringFull = gDp.st.txRingFull;
-    const TxStage result = dpStageTx(gDp, f->length, f->csumFlags, [&](uint8_t *dst) {
-      if (f->packet) return mbuf_copydata(f->packet, 0, f->length, dst) == 0;
-      __builtin_memcpy(dst, f->bytes, f->length);
-      return true;
-    });
+    const TxStage result = dpStageTx(
+        gDp, f->length, f->csumFlags,
+        [&](uint8_t *dst) {
+          if (f->packet) return mbuf_copydata(f->packet, 0, f->length, dst) == 0;
+          __builtin_memcpy(dst, f->bytes, f->length);
+          return true;
+        },
+        control);
     if (result != TxStage::blocked) {
       if (result == TxStage::sent) staged = true;
-      netQueuePop(gTxQueue, result == TxStage::sent, retire);
+      netQueuePop(q, result == TxStage::sent, retire);
       return TxStep::advanced;
     }
     gNoBuffer += gDp.st.txNoBuffer - noBuffer;
     gRingFull += gDp.st.txRingFull - ringFull;
     return TxStep::blocked;
-  });
-  if (slice == TxSlice::budget && netQueueCount(gTxQueue)) ++gTxBudget;
-  const bool resume = netQueueResume(gTxQueue);
+  };
+  IOLockLock(gTxLock);
+  const TxSlice slice = netDrainPriority(
+      kDpTxBuffers,
+      [&] { return stageFrom(gCtrlTxQueue, true); },
+      [&] { return stageFrom(gTxQueue, false); });
+  if (slice == TxSlice::budget && (netQueueCount(gCtrlTxQueue) || netQueueCount(gTxQueue))) ++gTxBudget;
+  const bool resumeCtrl = netQueueResume(gCtrlTxQueue);
+  const bool resumeData = netQueueResume(gTxQueue);
+  const bool resume = resumeCtrl || resumeData;
   if (resume) ++gTxResumes;
   IOLockUnlock(gTxLock);
   if (staged) dpFlushTx(gDp, gChipIo);
@@ -7041,11 +7164,11 @@ bool runtimeSleep(uint32_t seen, uint32_t ms, bool betweenJoins)
   const bool mhi = wanted(kMhiPm) && gLevel4Wake && gPciePm.msiVectors > 1;
   if ((!mhi && !wanted(kImps)) || gWork.now() != seen || runtimePending() || !gTxLock) return false;
   IOLockLock(gTxLock);
-  const bool queued = netQueueCount(gTxQueue) != 0;
+  const bool queued = netQueueCount(gCtrlTxQueue) != 0 || netQueueCount(gTxQueue) != 0;
   IOLockUnlock(gTxLock);
   const RuntimeIdle idle{
     awdlInUse(),
-    queued || !ceIdle(gCe) || gDp.st.txFrames != gDp.st.txCompletions || gIpcr.cmdPending || ipcrOutstanding(gIpcr.out),
+    queued || !ceIdle(gCe) || gDp.txBusy != 0 || gIpcr.cmdPending || ipcrOutstanding(gIpcr.out),
     (!betweenJoins && gSta.scanning) || gBgScan == kBgScanSent || nameScanActive(gNameScan),
     !betweenJoins && (gSta.step != kStaAssociated || !gSta.authorized || gSta.disconnect),
     runtimeStopping(), gChipDead, linkDown()};
@@ -7179,6 +7302,7 @@ void level8Turn(uint64_t now)
     gL8.nextCounters = now + kCountersMs;
     level8AskCounters();
   }
+  updateTxDiag();
 }
 
 void level8End(IOService *owner, uint64_t now)
@@ -7219,6 +7343,7 @@ void level8End(IOService *owner, uint64_t now)
   level8Pointers(now, "at its end");
   level8Status(now, "at its end");
   level8Releases("at its end", true);
+  updateTxDiag();
   note("level 8: EAPOL by message: four-way 1 %u, 2 %u, 3 %u, 4 %u; group 1 %u, 2 %u; other %u; not from the access point %u; "
        "the first frame %llu ms and the first EAPOL frame %llu ms after the association",
        gL8.eapolMsg[1], gL8.eapolMsg[2], gL8.eapolMsg[3], gL8.eapolMsg[4], gL8.eapolMsg[5], gL8.eapolMsg[6], gL8.eapolMsg[0],
@@ -7761,6 +7886,11 @@ __attribute__((noinline)) void ladderReset()
   if (gAwdlBridge) gAwdlBridge->resetRadioPass();
   renew(gRates);
   renew(gVdevCounters);
+  if (gTxLock) {
+    IOLockLock(gTxLock);
+    gTxDiag = TxDiagSnapshot{};
+    IOLockUnlock(gTxLock);
+  }
   gSyncAfterLevel5 = 0;   // levels 4 and 5 hold their lines again (sm8750-wifi-defer=3), as at the boot
 }
 
@@ -8069,6 +8199,7 @@ int level7(IOService *owner)
   profileBeforeJoin(joins == 1 ? "at the join's start" : "before the rejoin");
   o.phy = __atomic_load_n(&gPhyWanted, __ATOMIC_ACQUIRE);
   o.kickoutEnds = gArgs.kickoutEnds != 0;
+  o.flushTids = gArgs.peerFlush != 0;
   o.scanFirst = gRejoinScanCause != 0;
   if (o.scanFirst)
     note("level 7: Sm8750WifiRejoinScanV1 join %u: the last association ended by %s (not ours): one scan of our own before the "
@@ -8249,6 +8380,30 @@ int level7(IOService *owner)
          kBgScanQuickS, kBgScanQuickMs / 60000);
   }
   if (gArgs.level >= 8) level8Follow(nowMs());
+  bool txPinned = false;
+  if (gArgs.level >= 8 && gL8.on && gDp.programmed && !why && !stoppedOnRequest && !gUserControl.radioStop() &&
+      !__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) {
+    const auto drainAborted = [] {
+      return __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) || gUserControl.radioStop();
+    };
+    const TxDrainResult drain = dpTeardownDrain(
+        gDp, gChipIo, kDpTeardownDrainMs, [] { return nowMs(); }, [] { return missionDead(); }, drainAborted,
+        [] { return gWork.now(); },
+        [](uint32_t seen) {
+          workSleep(seen, 10, [] { return dpdetail::pending(gDp.txComp) || mhiEventPending(gContexts); });
+        });
+    updateTxDiag();
+    if (drain == TxDrainResult::dead) {
+      why = "the chip died";
+    } else if (drain == TxDrainResult::pinned && !drainAborted()) {
+      txPinned = true;
+      __atomic_add_fetch(&gDpRestarts, 1u, __ATOMIC_RELAXED);
+      note("level 8: %u transmit buffer(s) (%u control) stayed pinned after teardown (free %u, data free %u, bad cookie %u, "
+           "last src %u reason %u): restarting the radio to clear firmware state",
+           gDp.txBusy, gDp.txControlBusy, dpTxFree(gDp), dpTxDataFree(gDp), gDp.st.txBadCookie, gDp.st.lastTxSource,
+           gDp.st.lastTxReason);
+    }
+  }
   bool keyUncertain = false;
   if (gPortLock) {
     IOLockLock(gPortLock);
@@ -8264,14 +8419,18 @@ int level7(IOService *owner)
     note("Sm8750WifiPowerLifecycleV1 station stopped serial %u: down %u, peer %u, stop %u",
          WifiUserControl::serial(userStop), gSta.downSent ? 1u : 0u, gSta.peerDeleted ? 1u : 0u,
          gSta.vdevStopped ? 1u : 0u);
-    if (!stoppedOnRequest && !keyUncertain) {
+    if (!stoppedOnRequest && !keyUncertain && !txPinned) {
       if (!joinRequest().canStart(nowMs())) note("Sm8750WifiAppleJoinV1 station idle: waiting for another SET20");
       continue;
     }
   }
-  if (keyUncertain && !why && !stoppedOnRequest) {
-    note("level 7: a firmware key install stayed unanswered across teardown: restarting the radio to clear firmware state");
-    why = "an unanswered firmware key install requires a radio restart";
+  if ((keyUncertain || txPinned) && !why && !stoppedOnRequest) {
+    if (keyUncertain) {
+      note("level 7: a firmware key install stayed unanswered across teardown: restarting the radio to clear firmware state");
+      why = "an unanswered firmware key install requires a radio restart";
+    } else {
+      why = "transmit buffers stayed pinned after teardown";
+    }
     break;
   }
   // Keep AWDL WMI event delivery active across rejoinWait() and awdlShutdownBounded() without touching finished gSta.

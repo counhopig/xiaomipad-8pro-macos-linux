@@ -215,7 +215,7 @@ struct StaOptions {
   // 2026-11-20 (WIFI-DEAF-REJOIN.md): scanFirst: one scan of our own before the choice (a rejoin after an end that was not
   // ours: a supplicant scans after such a disconnect); kickoutEnds: the firmware's kickout ends the association (the old
   // behaviour; by default it is reported and the association kept, as ath12k's low-ack report is)
-  bool scanFirst = false, kickoutEnds = false;
+  bool scanFirst = false, kickoutEnds = false, flushTids = false;
 };
 
 struct StaDma {
@@ -335,8 +335,8 @@ struct Sta {
   uint64_t associatedAt = 0;
   uint32_t disconnect = kStaDiscNone, disconnectReason = 0, disconnectMs = 0;
   // the teardown
-  bool stopAsked = false, deauthSent = false, downSent = false, peerDeleteSent = false, peerDeleted = false, stopSent = false,
-       vdevStopped = false;
+  bool stopAsked = false, deauthSent = false, downSent = false, peerFlushSent = false, peerDeleteSent = false,
+       peerDeleted = false, stopSent = false, vdevStopped = false;
   uint32_t tdPhase = 0;
   uint64_t teardownWait = 0;
   // PMF (802.11w) per-association state
@@ -1102,7 +1102,7 @@ inline void resetJoin(Sta &s)
   s.associatedAt = 0;
   s.disconnect = kStaDiscNone;
   s.disconnectReason = s.disconnectMs = 0;
-  s.deauthSent = s.downSent = s.peerDeleteSent = s.peerDeleted = s.stopSent = s.vdevStopped = false;
+  s.deauthSent = s.downSent = s.peerFlushSent = s.peerDeleteSent = s.peerDeleted = s.stopSent = s.vdevStopped = false;
   s.tdPhase = 0;
   s.teardownWait = 0;
   staPmfReset(s);
@@ -1872,6 +1872,15 @@ inline int staRun(Sta &s, uint64_t nowMs)
       }
       break;
     case 2:
+      if (s.peerCreated && s.options.flushTids &&
+          post(s, [&](WmiWriter &w, uint8_t *b, uint32_t c) { return assocBuildPeerFlushTids(w, b, c, vdev, peer); })) {
+        s.peerFlushSent = true;
+        s.tdPhase = 3;
+        s.teardownWait = 0;
+        break;
+      }
+      [[fallthrough]];
+    case 3:
       s.tdPhase = 4;   // the peer's answer is waited for in phase 4
       if (s.peerCreated && post(s, [&](WmiWriter &w, uint8_t *b, uint32_t c) { return assocBuildPeerDelete(w, b, c, vdev, peer); })) {
         s.peerDeleteSent = true;

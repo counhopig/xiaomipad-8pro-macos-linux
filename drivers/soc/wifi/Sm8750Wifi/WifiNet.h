@@ -392,6 +392,7 @@ inline const char *netEapolMessageName(uint32_t message)
 // of owned mbufs or inline copies. EAPOL frames may go out before the port is open; the others only after. Sized to SM8750_WIFI_NET_QUEUE_SLOTS
 // (512, matching kDpTclEntries) so burst uploads do not stall IOBasicOutputQueue prematurely.
 constexpr uint32_t kNetQueueSlots = SM8750_WIFI_NET_QUEUE_SLOTS;
+constexpr uint32_t kNetControlQueueSlots = 16;   // 15 usable EAPOL/native-EAP slots ahead of queued data frames
 struct NetFrame {
   __mbuf *packet = nullptr;
   uint16_t length = 0;
@@ -510,6 +511,22 @@ template <class Step> inline TxSlice netDrain(unsigned budget, Step step)
     const TxStep result = step();
     if (result == TxStep::empty) return TxSlice::empty;
     if (result == TxStep::blocked) return TxSlice::blocked;
+  }
+  return TxSlice::budget;
+}
+
+// Drain control frames strictly ahead of data frames within one shared budget. A blocked control head pauses data too so
+// handshake frames are never bypassed under exhaustion, while a full or stalled data queue never delays control frames.
+template <class StepCtrl, class StepData>
+inline TxSlice netDrainPriority(unsigned budget, StepCtrl stepCtrl, StepData stepData)
+{
+  for (unsigned i = 0; i < budget; ++i) {
+    const TxStep ctrl = stepCtrl();
+    if (ctrl == TxStep::blocked) return TxSlice::blocked;
+    if (ctrl == TxStep::advanced) continue;
+    const TxStep data = stepData();
+    if (data == TxStep::empty) return TxSlice::empty;
+    if (data == TxStep::blocked) return TxSlice::blocked;
   }
   return TxSlice::budget;
 }
