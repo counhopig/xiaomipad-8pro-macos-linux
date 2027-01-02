@@ -91,8 +91,9 @@ static inline int piano_boot_request_fastboot(ClearRequest &&clearRequest,
                                               PublishPending &&publishPending,
                                               bool &fastbootPending)
 {
+    const int marked = markRestartStarted();
+    if (marked != 0) return marked;
     clearRequest();
-    (void)markRestartStarted();
     const int err = writeReason();
     if (err == 0) {
         fastbootPending = true;

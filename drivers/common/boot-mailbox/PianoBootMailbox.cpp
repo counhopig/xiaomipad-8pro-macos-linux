@@ -50,6 +50,9 @@
 #include "../privilege/CallerPrivilege.h"
 
 extern "C" {
+// The private KPI marks in the authorized caller's thread. A sysctl write
+// would recheck root and reject a non-root Aqua console user.
+int sm8750_prepare_fastboot(void);
 int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
 }
 
@@ -415,16 +418,7 @@ IOReturn PianoBootMailbox::setProperties(OSObject *properties)
             const struct stage0_sdam_io io = sdamIo();
             const int err = piano_boot_request_fastboot(
                 [&]() { (void)stage0_sdam_request_clear(&io); },
-                []() {
-                    // k27 0069: mark restart started before writing the reason so the boot
-                    // guard cannot overwrite it while the request is in flight.
-                    int one = 1;
-                    const int marked = kernel_sysctlbyname("machdep.sm8750_restart_started", nullptr, nullptr, &one, sizeof(one));
-                    if (marked != 0) {
-                        IOLog("PianoBootMailbox: no machdep.sm8750_restart_started (%d): the boot guard may still rewrite the restart reason\n", marked);
-                    }
-                    return marked;
-                },
+                sm8750_prepare_fastboot,
                 [&]() { return writeRestartReasonLocked(kRestartReasonBootloader); },
                 [&]() { publishPendingLocked(); },
                 fFastbootPending);

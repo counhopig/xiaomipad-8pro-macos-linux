@@ -2,6 +2,7 @@
 // Host unit tests for PianoBootMailbox installed-OS decoding, property
 // derivation (have-android, have-linux) and request-next gating.
 #include <assert.h>
+#include <errno.h>
 #include <initializer_list>
 #include <stdint.h>
 
@@ -174,23 +175,19 @@ int main(void)
             [&]() { log[n++] = kPublish; },
             pending);
         assert(err == 0 && pending);
-        assert(n == 4 && log[0] == kClear && log[1] == kMark && log[2] == kWrite && log[3] == kPublish);
+        assert(n == 4 && log[0] == kMark && log[1] == kClear && log[2] == kWrite && log[3] == kPublish);
     }
 
-    /* Even when mark fails (e.g. ENOENT on older kernels), write still proceeds and publishes on success. */
-    {
-        enum Event { kClear = 1, kMark = 2, kWrite = 3, kPublish = 4 };
-        Event log[4] = {};
-        unsigned n = 0;
+    /* A rejected or unavailable mark must leave the previous request intact. */
+    for (int failure : {EPERM, ENOENT}) {
         bool pending = false;
         const int err = piano_boot_request_fastboot(
-            [&]() { log[n++] = kClear; },
-            [&]() { log[n++] = kMark; return 2; },
-            [&]() { log[n++] = kWrite; return 0; },
-            [&]() { log[n++] = kPublish; },
+            []() { assert(false); },
+            [failure]() { return failure; },
+            []() { assert(false); return 0; },
+            []() { assert(false); },
             pending);
-        assert(err == 0 && pending);
-        assert(n == 4 && log[0] == kClear && log[1] == kMark && log[2] == kWrite && log[3] == kPublish);
+        assert(err == failure && !pending);
     }
 
     /* Failed reason write marks restart started first, but does not set pending or publish. */
@@ -206,7 +203,7 @@ int main(void)
             [&]() { log[n++] = kPublish; },
             pending);
         assert(err == -5 && !pending);
-        assert(n == 3 && log[0] == kClear && log[1] == kMark && log[2] == kWrite);
+        assert(n == 3 && log[0] == kMark && log[1] == kClear && log[2] == kWrite);
     }
 
     /* SDAM2 range overlap helper: half-open intervals, zero-length, and u8 overflow safety. */

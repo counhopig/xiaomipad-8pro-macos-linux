@@ -181,6 +181,6 @@ python3 tools/install resume --serial "$SERIAL" --bundle "$BUNDLE" \
 
 ### 多系统切换
 
-独立 `boot` 和 `desktop` 默认 300 秒复位。`--reset-after 0` 启用带 180 秒 WindowServer 保护的持续运行，bundle 内部使用此设置。仅经授权才在 macOS 用 `boot-switch next android --no-reboot` 请求一次启动。macOS 可查 `--ota-status`，Linux 有 `list` 和 `default`。Fastboot 用 PianoStatus，`boot-switch next` 不支持。
+独立 `boot` 和 `desktop` 默认 300 秒复位。`--reset-after 0` 启用带 180 秒 WindowServer 保护的持续运行，bundle 内部使用此设置。仅经授权才在 macOS 用 `boot-switch next android --no-reboot` 请求一次启动。macOS 可查 `--ota-status`，Linux 有 `list` 和 `default`。在 macOS 上可用 PianoStatus 或 `sudo boot-switch next fastboot` 重启进入 Fastboot。加上 `--no-reboot` 只设置下次启动目标。
 
 PianoStatus 经确认可请求一次启动。取消系统重启或重启报错后重开面板，若「下次启动」仍显示目标，点「取消」清除并复核。该操作不修改默认系统。UniXNU 默认进入 macOS。在倒计时内选 Android 会请求一次 Android 启动，活动槽位不变。Android 桌面可用后用 ADB 验证。

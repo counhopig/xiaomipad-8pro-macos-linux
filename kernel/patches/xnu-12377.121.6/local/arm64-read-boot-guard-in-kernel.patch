@@ -1,10 +1,12 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: counhopig <counhopig@163.com>
 Date: Thu, 31 Dec 2026 12:05:55 +0800
-Subject: [PATCH] arm64: allow kernel reads of the piano boot guard
+Subject: [PATCH] arm64: expose boot guard state and restart marking to PianoBootMailbox
 
 PianoBootMailbox samples this read-only string during serialization.
 Without CTLFLAG_KERN, sysctl_root returns EPERM before the handler runs.
+For writes kernel_sysctlbyname still checks the caller process. Give the
+authorized mailbox a private mark operation and reject a timed-out guard.
 
 diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
 --- a/bsd/dev/arm64/sysctl.c
@@ -15,3 +17,33 @@ diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
 +    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
      0, 0, sysctl_piano_boot_guard, "A",
      "piano-boot-guard: armed/healthy, the restart reason, the watchdog and its pings");
+diff --git a/config/Private.arm64.exports b/config/Private.arm64.exports
+--- a/config/Private.arm64.exports
++++ b/config/Private.arm64.exports
+@@ -173,3 +173,4 @@
+ _serial_irq_enable
+ _serial_irq_action
+ _serial_irq_filter
++_sm8750_prepare_fastboot
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1808,3 +1808,11 @@
+ int
++sm8750_prepare_fastboot(void)
++{
++	sm8750_restart_begin("PianoBootMailbox", 1);
++	/* STARTED excludes new guard writers. A previous one may still be draining. */
++	return sm8750_restart_guard_busy(&sm8750_restart_word) ? -1 : 0;
++}
++
++int
+ sm8750_restart_started(void)
+ {
+diff --git a/osfmk/arm64/sm8750_pm.h b/osfmk/arm64/sm8750_pm.h
+--- a/osfmk/arm64/sm8750_pm.h
++++ b/osfmk/arm64/sm8750_pm.h
+@@ -103,2 +103,3 @@
+ int sm8750_restart_started(void);
++int sm8750_prepare_fastboot(void);
+ void sm8750_reboot_begin(int halt, int panic);

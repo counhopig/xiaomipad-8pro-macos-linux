@@ -2,7 +2,7 @@
 /*
  * Boot switcher and boot-guard helper:
  *   Linux: list, default <macos|linux|android>, next <macos|linux|android|menu>, clear-attempts, dump, boot-stage
- *   macOS: next <macos|linux|android|menu>, clear-attempts
+ *   macOS: next <macos|linux|android|menu|fastboot>, clear-attempts
  *
  * Mailbox writes use `boot/stage0/handoff.h` (PMIC SDAM2 nvmem sysfs on Linux,
  * PianoBootMailbox IOKit service on macOS). On Linux, ESP operations verify `macos_esp`
@@ -26,6 +26,8 @@
 #endif
 
 #ifdef __APPLE__
+#include <signal.h>
+#include <sys/reboot.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include "../../drivers/common/boot-mailbox/BootEvidence.h"
 #include <IOKit/IOKitLib.h>
@@ -50,7 +52,7 @@ struct cli_opts {
 static void usage(FILE *out)
 {
 #ifdef __APPLE__
-    fprintf(out, "usage:\n  boot-switch next <macos|linux|android|menu> [--no-reboot]\n"
+    fprintf(out, "usage:\n  boot-switch next <macos|linux|android|menu|fastboot> [--no-reboot]\n"
                  "  boot-switch --ota-status\n  boot-switch clear-attempts\n");
 #else
     fprintf(out, "usage:\n  boot-switch list [--config FILE]\n"
@@ -584,7 +586,7 @@ static int ota_number(CFDictionaryRef d, CFStringRef key, int *out)
            CFNumberGetValue(n, kCFNumberIntType, out) && *out >= 0 && *out <= (int)STAGE0_ATTEMPT_CAP;
 }
 
-static int ota_bool(CFDictionaryRef d, CFStringRef key)
+static int mailbox_bool(CFDictionaryRef d, CFStringRef key)
 {
     CFTypeRef value = CFDictionaryGetValue(d, key);
     return value == kCFBooleanTrue ? 1 : value == kCFBooleanFalse ? 0 : -1;
@@ -642,11 +644,11 @@ static int print_ota_status(CFDictionaryRef d)
 {
     if (!d || CFGetTypeID(d) != CFDictionaryGetTypeID()) return 1;
     int attempts, macos, bundle, selector;
-    int healthy = ota_bool(d, CFSTR("guard_healthy"));
-    int trial = ota_bool(d, CFSTR("trial"));
-    int acked = ota_bool(d, CFSTR("trial_acked"));
-    int prev = ota_bool(d, CFSTR("prev_latched"));
-    int fastboot = ota_bool(d, CFSTR("fastboot"));
+    int healthy = mailbox_bool(d, CFSTR("guard_healthy"));
+    int trial = mailbox_bool(d, CFSTR("trial"));
+    int acked = mailbox_bool(d, CFSTR("trial_acked"));
+    int prev = mailbox_bool(d, CFSTR("prev_latched"));
+    int fastboot = mailbox_bool(d, CFSTR("fastboot"));
     if (healthy < 0 || trial < 0 || acked < 0 || prev < 0 || fastboot < 0 ||
         !ota_number(d, CFSTR("attempts"), &attempts) ||
         !ota_number(d, CFSTR("macos_attempts"), &macos) ||
@@ -683,27 +685,87 @@ static int macos_ota_status(void)
     return rc;
 }
 
-static int macos_kext_op(const char *key, CFTypeRef val)
+static int mailbox_write(io_service_t s, const char *key, CFTypeRef val)
 {
-    io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoBootMailbox"));
-    if (!s) {
-        fprintf(stderr, "boot-switch: PianoBootMailbox kernel service is not loaded\n");
-        return -1;
-    }
     CFStringRef k = CFStringCreateWithCString(kCFAllocatorDefault, key, kCFStringEncodingUTF8);
     CFMutableDictionaryRef d = CFDictionaryCreateMutable(
         kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (!k || !d) {
+        if (d) CFRelease(d);
+        if (k) CFRelease(k);
+        fprintf(stderr, "boot-switch: cannot allocate mailbox request\n");
+        return -1;
+    }
     CFDictionarySetValue(d, k, val);
     kern_return_t kr = IORegistryEntrySetCFProperties(s, d);
     CFRelease(d);
     CFRelease(k);
-    IOObjectRelease(s);
     if (kr != KERN_SUCCESS) {
         fprintf(stderr, "boot-switch: PianoBootMailbox refused '%s': 0x%x%s\n",
                 key, kr, kr == kIOReturnNotPrivileged ? " (run as root / sudo)" : "");
         return -1;
     }
     return 0;
+}
+
+enum pending_state { PENDING_UNKNOWN, PENDING_EMPTY, PENDING_FASTBOOT, PENDING_OTHER };
+
+static enum pending_state fastboot_state(io_service_t s)
+{
+    CFMutableDictionaryRef props = NULL;
+    enum pending_state state = PENDING_UNKNOWN;
+    if (IORegistryEntryCreateCFProperties(s, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS &&
+        props && mailbox_bool(props, CFSTR("have-android")) >= 0 &&
+        mailbox_bool(props, CFSTR("have-fastboot")) == 1) {
+        CFStringRef pending = CFDictionaryGetValue(props, CFSTR("pending-next"));
+        if (!pending) state = PENDING_EMPTY;
+        else if (CFGetTypeID(pending) == CFStringGetTypeID())
+            state = CFEqual(pending, CFSTR("fastboot")) ? PENDING_FASTBOOT : PENDING_OTHER;
+    }
+    if (props) CFRelease(props);
+    return state;
+}
+
+static int restart_fastboot(io_service_t s)
+{
+    enum pending_state before = fastboot_state(s);
+    if (before != PENDING_EMPTY && before != PENDING_FASTBOOT) {
+        fprintf(stderr, "boot-switch: cannot verify an empty or Fastboot mailbox\n");
+        return -1;
+    }
+    if (mailbox_write(s, "request-next", CFSTR("fastboot")) != 0) return -1;
+    if (reboot(RB_AUTOBOOT) == 0) return 0;
+    int saved_errno = errno;
+    // A disconnected diagnostic pipe must not interrupt cleanup.
+    (void)signal(SIGPIPE, SIG_IGN);
+    // No atomic compare-and-clear. Preserve prior and superseding requests.
+    if (before == PENDING_EMPTY && fastboot_state(s) == PENDING_FASTBOOT) {
+        if (mailbox_write(s, "request-next", CFSTR("none")) != 0)
+            fprintf(stderr, "boot-switch: Fastboot rollback failed\n");
+    } else {
+        fprintf(stderr, "boot-switch: leaving unverified or pre-existing request intact\n");
+    }
+    errno = saved_errno;
+    perror("boot-switch: reboot");
+    return -1;
+}
+
+static io_service_t open_mailbox(void)
+{
+    io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoBootMailbox"));
+    if (!s) {
+        fprintf(stderr, "boot-switch: PianoBootMailbox kernel service is not loaded\n");
+    }
+    return s;
+}
+
+static int macos_kext_op(const char *key, CFTypeRef val)
+{
+    io_service_t s = open_mailbox();
+    if (!s) return -1;
+    int rc = mailbox_write(s, key, val);
+    IOObjectRelease(s);
+    return rc;
 }
 
 static int trigger_os_reboot(void)
@@ -754,8 +816,23 @@ int main(int argc, char **argv)
     if (strcmp(opts.cmd, "next") == 0) {
         const char *canonical = NULL;
         unsigned target_id = STAGE0_ID_NONE;
+#ifdef __APPLE__
+        // Fastboot uses the restart reason, never a Stage 0 target ID.
+        if (strcasecmp(opts.target, "fastboot") == 0) {
+            if (opts.no_reboot) return macos_kext_op("request-next", CFSTR("fastboot")) != 0;
+            io_service_t s = open_mailbox();
+            if (!s) return 1;
+            int rc = restart_fastboot(s);
+            IOObjectRelease(s);
+            return rc != 0;
+        }
+#endif
         if (parse_target(opts.target, &canonical, &target_id) != 0) {
+#ifdef __APPLE__
+            fprintf(stderr, "boot-switch: unknown boot target '%s' (expected macos, linux, android, menu or fastboot)\n", opts.target);
+#else
             fprintf(stderr, "boot-switch: unknown boot target '%s' (expected macos, linux, android or menu)\n", opts.target);
+#endif
             return 2;
         }
 #ifdef __linux__
