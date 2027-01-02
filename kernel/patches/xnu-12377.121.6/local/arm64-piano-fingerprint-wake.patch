@@ -1,0 +1,234 @@
+From 7f28d571f7dadd028d11dced82a400ac3a4066ef Mon Sep 17 00:00:00 2001
+From: counhopig <counhopig@163.com>
+Date: Sat, 2 Jan 2027 12:36:25 +0800
+Subject: [PATCH] arm64: gate piano fingerprint PDC wake on open lid and raw
+ latch
+
+---
+ osfmk/arm64/sm8750_pdc.h       |  6 +++
+ osfmk/arm64/sm8750_pm.c        | 85 +++++++++++++++++++++++++++++++---
+ osfmk/arm64/sm8750_pm.h        |  1 +
+ osfmk/arm64/sm8750_pm_policy.h |  1 +
+ 4 files changed, 87 insertions(+), 6 deletions(-)
+
+diff --git a/osfmk/arm64/sm8750_pdc.h b/osfmk/arm64/sm8750_pdc.h
+index f37887b..7a2da08 100644
+--- a/osfmk/arm64/sm8750_pdc.h
++++ b/osfmk/arm64/sm8750_pdc.h
+@@ -40,6 +40,9 @@
+ #define SM8750_PDC_HALL_GPIO         80u           /* sm8750-xiaomi-piano.dts switch-lid gpio80 */
+ #define SM8750_PDC_HALL_PIN          122u          /* linux drivers/pinctrl/qcom/pinctrl-sm8750.c { 80, 122 } */
+ #define SM8750_PDC_HALL_INTID        665u          /* linux arch/arm64/boot/dts/qcom/sm8750.dtsi qcom,pdc-ranges <98 609 32>: 609 + (122 - 98) + 32 = 665 */
++#define SM8750_PDC_FP_GPIO           85u           /* piano Goodix IRQ */
++#define SM8750_PDC_FP_PIN            124u          /* pinctrl-sm8750.c { 85, 124 } */
++#define SM8750_PDC_FP_INTID          667u          /* 609 + (124 - 98) + 32 */
+ #define SM8750_PDC_KBD_GPIO          95u           /* sm8750-xiaomi-piano.dts WN8030 status gpio95 */
+ #define SM8750_PDC_KBD_PIN           128u          /* pinctrl-sm8750.c { 95, 128 }, INTID 671 */
+ 
+@@ -126,6 +129,9 @@ sm8750_tlmm_gpio_to_pdc_pin(uint32_t gpio)
+ 	if (gpio == SM8750_PDC_HALL_GPIO) {
+ 		return SM8750_PDC_HALL_PIN;
+ 	}
++	if (gpio == SM8750_PDC_FP_GPIO) {
++		return SM8750_PDC_FP_PIN;
++	}
+ 	if (gpio == SM8750_PDC_KBD_GPIO) {
+ 		return SM8750_PDC_KBD_PIN;
+ 	}
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index fd2c719..ef270b7 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -1593,6 +1593,9 @@ static volatile uint32_t *sm8750_pdc_spicfg;
+ static uint32_t sm8750_spmi_count;
+ static int sm8750_pon_apid = -1, sm8750_typec_apid = -1;
+ static int sm8750_rtc_read_apid = -1, sm8750_rtc_alarm_apid = -1;
++static uint32_t sm8750_gpio_fp; /* zero unless explicitly enabled */
++static volatile uint32_t *sm8750_fp;
++static bool sm8750_pdc_fp_armed;
+ static volatile uint32_t *piano_hall, *sm8750_kbd_status;   /* TLMM pin pages: +0 CTL, +4 IO, +8 INTR_CFG, +0xc INTR_STATUS */
+ static bool sm8750_sleep_hw_ready;
+ 
+@@ -1641,7 +1644,7 @@ static uint32_t sm8750_sleep_count, sm8750_sleep_aborts, sm8750_sleep_last_irq =
+ static int sm8750_sleep_last_reason;
+ static uint64_t sm8750_sleep_last_ms, sm8750_sleep_total_ms, sm8750_sleep_last_polls, sm8750_sleep_last_spurious,
+     sm8750_sleep_last_ipis, sm8750_sleep_last_ipcc;
+-static uint64_t sm8750_sleep_reasons[10];
++static uint64_t sm8750_sleep_reasons[SM8750_WAKE_FINGERPRINT + 1];
+ static uint64_t sm8750_slept_abs;                  /* for the calendar at wake */
+ static bool sm8750_slept_pending;
+ static bool sm8750_wdt_on;
+@@ -1655,10 +1658,10 @@ _Static_assert(SM8750_WAKE_POWER_KEY == SM8750_PM_WAKE_POWER_KEY && SM8750_WAKE_
+     SM8750_WAKE_KEYBOARD == SM8750_PM_WAKE_KEYBOARD, "sm8750_pm.h and sm8750_pm_policy.h name the wake reasons alike");
+ 
+ static const char *const sm8750_wake_names[] = {
+-	"none", "aborted", "power-key", "lid", "usb", "volume-down", "timer", "irq", "keyboard", "cancelled",
++	"none", "aborted", "power-key", "lid", "usb", "volume-down", "timer", "irq", "keyboard", "cancelled", "fingerprint",
+ };
+-_Static_assert(sizeof(sm8750_wake_names) / sizeof(sm8750_wake_names[0]) == SM8750_WAKE_CANCELLED + 1 &&
+-    SM8750_WAKE_CANCELLED < 10, "a name and a counter (sm8750_sleep_reasons) per wake reason");
++_Static_assert(sizeof(sm8750_wake_names) / sizeof(sm8750_wake_names[0]) ==
++    sizeof(sm8750_sleep_reasons) / sizeof(sm8750_sleep_reasons[0]), "a name and a counter (sm8750_sleep_reasons) per wake reason");
+ 
+ const char *
+ sm8750_s2idle_reason_name(int reason)
+@@ -1948,6 +1951,13 @@ sm8750_sleep_hw_setup(void)
+ 		    sm8750_pdc_spicfg != NULL;
+ 	}
+ 	if (sm8750_pdc_ok) {
++		if (sm8750_gpio_fp == SM8750_PDC_FP_GPIO && piano_hall != NULL) {
++			volatile uint32_t *fp = (volatile uint32_t *)ml_io_map(SM8750_TLMM + (uint64_t)sm8750_gpio_fp * 0x1000ULL, 0x1000);
++			bool shared;
++			if (fp != NULL && sm8750_pdc_line_take(SM8750_PDC_FP_INTID, true, &shared) && !shared) {
++				sm8750_fp = fp;
++			}
++		}
+ 		uint32_t hall_pin = sm8750_tlmm_gpio_to_pdc_pin(sm8750_gpio_hall);
+ 		if (hall_pin != 0u && sm8750_pdc_pin_to_intid(hall_pin) == SM8750_PDC_HALL_INTID && piano_hall != NULL) {
+ 			sm8750_pdc_hall_attached = sm8750_pdc_line_take(SM8750_PDC_HALL_INTID, true, &sm8750_pdc_hall_shared);
+@@ -2005,6 +2015,53 @@ sm8750_rtc_alarm_next(uint32_t now_s)
+ 
+ static void sm8750_rtc_alarm_disarm(void);
+ 
++/* PianoFingerprint owns INTR_STATUS, including an edge during sleep entry. */
++static void
++sm8750_disarm_fp(void)
++{
++	if (!sm8750_pdc_fp_armed) {
++		return;
++	}
++	sm8750_pdc_fp_armed = false;
++	(void)armcpu_spi_set_enabled(SM8750_PDC_FP_INTID, false);
++	const uint32_t off = SM8750_PDC_IRQ_CFG_BASE + 4u * SM8750_PDC_FP_PIN;
++	sm8750_pdc_wr32(off, sm8750_pdc_irq_cfg_disarm(sm8750_pdc_rd32(off), true));
++	sm8750_fp[2] = sm8750_tlmm_intr_cfg_disarm(sm8750_fp[2]);
++	__builtin_arm_dsb(DSB_SY);
++}
++
++static void
++sm8750_pm_wake_arm_fp(uint32_t src)
++{
++	if (!(src & SM8750_SRC_FINGERPRINT) || sm8750_gpio_fp != SM8750_PDC_FP_GPIO ||
++	    sm8750_fp == NULL || piano_hall == NULL || !(piano_hall[1] & 1u)) {
++		return;
++	}
++	const uint32_t cfg = sm8750_fp[2];
++	if (!(cfg & SM8750_TLMM_RAW_STATUS)) {
++		return;
++	}
++	sm8750_fp[2] = sm8750_tlmm_intr_cfg_arm(cfg, true);
++	__builtin_arm_dsb(DSB_SY);
++	const uint32_t off = SM8750_PDC_IRQ_CFG_BASE + 4u * SM8750_PDC_FP_PIN;
++	sm8750_pdc_wr32(off, sm8750_pdc_irq_cfg_arm(sm8750_pdc_rd32(off), SM8750_PDC_EDGE_RISING, true));
++	sm8750_pdc_set_spi_level(SM8750_PDC_FP_INTID, false);
++	sm8750_pdc_fp_armed = true;
++	if (armcpu_spi_set_enabled(SM8750_PDC_FP_INTID, true) != KERN_SUCCESS) {
++		sm8750_disarm_fp();
++	}
++}
++
++static int
++sm8750_handle_fp_irq(void)
++{
++	if (!sm8750_pdc_fp_armed) {
++		return 0;
++	}
++	sm8750_disarm_fp();
++	return (piano_hall[1] & 1u) ? SM8750_WAKE_FINGERPRINT : 0;
++}
++
+ static void
+ sm8750_pdc_arm_s2idle(const struct sm8750_pm_wake *b)
+ {
+@@ -2015,6 +2072,7 @@ sm8750_pdc_arm_s2idle(const struct sm8750_pm_wake *b)
+ 	if (!sm8750_pdc_ok) {
+ 		return;
+ 	}
++	sm8750_pm_wake_arm_fp(b->src);
+ 	if ((b->src & SM8750_SRC_LID) != 0u && sm8750_pdc_hall_attached && piano_hall != NULL) {
+ 		sm8750_pdc_hall_rising = true; /* sm8750_pm_wake_arm keeps SM8750_SRC_LID only when closed (0). */
+ 		uint32_t cfg = piano_hall[SM8750_TLMM_INTR_CFG_OFF >> 2];
+@@ -2099,6 +2157,7 @@ sm8750_rtc_alarm_disarm(void)
+ static void
+ sm8750_pdc_disarm_s2idle(void)
+ {
++	sm8750_disarm_fp();
+ 	if (sm8750_pdc_hall_attached) {
+ 		if (!sm8750_pdc_hall_shared) {
+ 			(void)armcpu_spi_set_enabled(SM8750_PDC_HALL_INTID, false);
+@@ -2526,7 +2585,8 @@ static uint32_t
+ sm8750_take_pending(bool *ipi)
+ {
+ 	uint32_t id = (uint32_t)(__builtin_arm_rsr64(ICC_HPPIR1_EL1) & 0xffffff);
+-	const bool pdc_spi = (id == SM8750_PDC_HALL_INTID && sm8750_pdc_hall_armed) ||
++	const bool pdc_spi = (id == SM8750_PDC_FP_INTID && sm8750_pdc_fp_armed) ||
++	    (id == SM8750_PDC_HALL_INTID && sm8750_pdc_hall_armed) ||
+ 	    (id == SM8750_PDC_SPMI_INTID && (sm8750_pdc_pon_armed || sm8750_pdc_rtc_armed)) ||
+ 	    (id == SM8750_IPCC_INTID && sm8750_ipcc != NULL);
+ 	if (id >= 1020 || (id != SM8750_INTID_VTIMER && !sm8750_intid_ipi(id) && !pdc_spi)) {
+@@ -2716,7 +2776,7 @@ sm8750_sdam2_write_forensics(uint32_t elapsed_s, uint32_t poll_count, uint32_t w
+ 	};
+ 	/* drivers/nvmem/qcom-spmi-sdam.c: persist packed v1 forensics in SDAM2 0x68..0x6f across reset. The wake reason takes the
+ 	 * low half of its byte: the high half is how the last session ended (piano_reset_cause.h), which this does not touch. */
+-	_Static_assert(SM8750_WAKE_CANCELLED <= (uint8_t)~PIANO_RESET_MASK, "a wake reason fits the low half of its byte");
++	_Static_assert(SM8750_WAKE_FINGERPRINT <= (uint8_t)~PIANO_RESET_MASK, "a wake reason fits the low half of its byte");
+ 	for (unsigned i = 0; i < sizeof(buf); i++) {
+ 		const uint8_t reg = (uint8_t)(SM8750_SLEEP_SDAM_OFFSET + i);
+ 		(void)(i == 6 ? sm8750_sdam_update8(SM8750_SDAM2_PPID, reg, (uint8_t)~PIANO_RESET_MASK, buf[i]) :
+@@ -2790,6 +2850,11 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle
+ 			sm8750_sleep_last_spurious++;
+ 		} else if (sm8750_intid_ipi(id)) {
+ 			sm8750_sleep_last_ipis++;
++		} else if (id == SM8750_PDC_FP_INTID && sm8750_pdc_fp_armed) {
++			reason = sm8750_handle_fp_irq();
++			if (reason != 0) {
++				break;
++			}
+ 		} else if (id == SM8750_PDC_HALL_INTID && sm8750_pdc_hall_armed) {
+ 			int wr = sm8750_handle_hall_irq();
+ 			if (wr != 0) {
+@@ -3308,6 +3373,9 @@ sm8750_sleep_format(char *buf, size_t len)
+ 	    sm8750_sleep_wake, sm8750_sleep_max_s, sm8750_sleep_count, sm8750_sleep_aborts, sm8750_sleep_last_ms,
+ 	    sm8750_s2idle_reason_name(sm8750_sleep_last_reason), sm8750_sleep_total_ms);
+ 	for (int r = 2; r < (int)(sizeof(sm8750_wake_names) / sizeof(sm8750_wake_names[0])) && n < len; r++) {
++		if (r == SM8750_WAKE_FINGERPRINT && !sm8750_gpio_fp) {
++			continue;
++		}
+ 		n += (size_t)snprintf(buf + n, len - n, " %s %llu", sm8750_wake_names[r], sm8750_sleep_reasons[r]);
+ 	}
+ 	if (n < len) {   /* k27 0064: the drivers' cancels; the island live or as read at boot */
+@@ -3381,6 +3449,11 @@ sm8750_sleep_init(void)
+ 	PE_parse_boot_argn("sm8750-sleep-state", &sm8750_sleep_state, sizeof(sm8750_sleep_state));
+ 	PE_parse_boot_argn("sm8750-sleep-poll", &sm8750_sleep_poll_ms, sizeof(sm8750_sleep_poll_ms));
+ 	PE_parse_boot_argn("sm8750-sleep-wake", &sm8750_sleep_wake, sizeof(sm8750_sleep_wake));
++	uint32_t fp = 0;
++	if ((sm8750_sleep_wake & SM8750_SRC_FINGERPRINT) &&
++	    PE_parse_boot_argn("sm8750-sleep-fp-gpio", &fp, sizeof(fp)) && fp == SM8750_PDC_FP_GPIO) {
++		sm8750_gpio_fp = fp;
++	}
+ 	PE_parse_boot_argn("sm8750-sleep-max", &sm8750_sleep_max_s, sizeof(sm8750_sleep_max_s));
+ 	PE_parse_boot_argn("sm8750-sleep-wdt", &sm8750_sleep_wdt, sizeof(sm8750_sleep_wdt));
+ 	PE_parse_boot_argn("sm8750-sleep-test", &sm8750_sleep_test_s, sizeof(sm8750_sleep_test_s));
+diff --git a/osfmk/arm64/sm8750_pm.h b/osfmk/arm64/sm8750_pm.h
+index 0082a3e..bf27d23 100644
+--- a/osfmk/arm64/sm8750_pm.h
++++ b/osfmk/arm64/sm8750_pm.h
+@@ -139,5 +139,6 @@ __END_DECLS
+ #define SM8750_WAKE_IRQ          7   /* an interrupt other than the poll timer was pending */
+ #define SM8750_WAKE_KEYBOARD     8   /* the keyboard's status line (gpio95, latched by PianoKeyboard) */
+ #define SM8750_WAKE_CANCELLED    9   /* k27 0064: driver veto or stale lid sleep; nothing was suspended */
++#define SM8750_WAKE_FINGERPRINT  10  /* piano Goodix GPIO85 */
+ 
+ #endif /* _ARM64_SM8750_PM_H_ */
+diff --git a/osfmk/arm64/sm8750_pm_policy.h b/osfmk/arm64/sm8750_pm_policy.h
+index 72f6039..fa4871a 100644
+--- a/osfmk/arm64/sm8750_pm_policy.h
++++ b/osfmk/arm64/sm8750_pm_policy.h
+@@ -113,6 +113,7 @@ sm8750_pm_llcc_island_ok(uint32_t reserved_ways, uint32_t bonus_ways)
+ #define SM8750_SRC_USB           0x04
+ #define SM8750_SRC_VOLUME_DOWN   0x08
+ #define SM8750_SRC_KEYBOARD      0x10
++#define SM8750_SRC_FINGERPRINT   0x20
+ 
+ #define SM8750_PON_KPDPWR        0x80    /* PMK8550 PON INT_RT_STS: the power key */
+ #define SM8750_PON_RESIN         0x40    /* volume-down */

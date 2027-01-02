@@ -178,3 +178,4 @@ local/iokit-queue-sm8750-sleep-entry-wake.patch
 local/arm64-serial-first-boot.patch
 local/vm-contiguous-pages-for-a-memory-entry.patch
 local/arm64-read-boot-guard-in-kernel.patch
+local/arm64-piano-fingerprint-wake.patch

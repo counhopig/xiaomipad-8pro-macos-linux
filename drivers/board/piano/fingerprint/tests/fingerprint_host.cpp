@@ -401,5 +401,6 @@ int main() {
     testGpio();
     testSleepDuringWait(false);
     testSleepDuringWait(true);
+    testFingerprintWake();
     puts("PianoFingerprint host tests: PASS (wire, callbacks, storage paths, FS/GPFS/Time, GPIO, ABI)");
 }

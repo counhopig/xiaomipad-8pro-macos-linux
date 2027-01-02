@@ -47,6 +47,7 @@ private:
     int32_t powerError_ = 0;
     bool powered_ = false, sensorReady_ = false, railVoted_ = false, pmJoined_ = false;
     bool systemOn_ = true, powerTransition_ = false, stopping_ = false;
+    bool sleepWake_ = false, sleepArmed_ = false;
 
     static void powerWorker(thread_call_param_t context, thread_call_param_t state);
     void applyPower(bool on);

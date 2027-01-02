@@ -7,6 +7,81 @@
 #include <stdio.h>
 
 #include "sm8750_pdc.h"
+#include "sm8750_pm_policy.h"
+
+static volatile uint32_t hall[4], fp[4];
+static volatile uint32_t *piano_hall = hall, *sm8750_fp = fp;
+static uint32_t sm8750_gpio_fp, pdc;
+static bool sm8750_pdc_fp_armed, enabled, fail_enable;
+#define KERN_SUCCESS 0
+#define __builtin_arm_dsb(x) ((void)0)
+
+static uint32_t
+sm8750_pdc_rd32(uint32_t off)
+{
+	assert(off == SM8750_PDC_IRQ_CFG_BASE + 4 * 124);
+	return pdc;
+}
+
+static void
+sm8750_pdc_wr32(uint32_t off, uint32_t val)
+{
+	assert(off == SM8750_PDC_IRQ_CFG_BASE + 4 * 124);
+	pdc = val;
+}
+
+static void
+sm8750_pdc_set_spi_level(uint32_t id, bool level)
+{
+	assert(id == 667 && !level);
+}
+
+static int
+armcpu_spi_set_enabled(uint32_t id, bool on)
+{
+	assert(id == 667);
+	if (on && fail_enable) return -1;
+	enabled = on;
+	return KERN_SUCCESS;
+}
+
+#include "fp_wake.inc"
+
+static void
+test_fp_wake(void)
+{
+	assert(sm8750_tlmm_gpio_to_pdc_pin(85) == 124 && sm8750_pdc_pin_to_intid(124) == 667);
+	assert(SM8750_SRC_FINGERPRINT == 0x20 && SM8750_WAKE_FINGERPRINT == 10);
+	hall[1] = 1;
+	fp[2] = SM8750_TLMM_WAKEUP_PRESENT | SM8750_TLMM_RAW_STATUS;
+	sm8750_pm_wake_arm_fp(0x20);
+	assert(!enabled && !pdc);
+	sm8750_gpio_fp = 85;
+	sm8750_pm_wake_arm_fp(0x13);
+	assert(!enabled && !pdc);
+	hall[1] = 0;
+	sm8750_pm_wake_arm_fp(0x33);
+	assert(!enabled && !pdc);
+	hall[1] = 1;
+	fp[2] &= ~SM8750_TLMM_RAW_STATUS;
+	sm8750_pm_wake_arm_fp(0x33);
+	assert(!enabled && !pdc);
+	fp[2] |= SM8750_TLMM_RAW_STATUS;
+	fail_enable = true;
+	sm8750_pm_wake_arm_fp(0x33);
+	assert(!enabled && !sm8750_pdc_fp_armed && !(pdc & SM8750_PDC_IRQ_ENABLE));
+	assert(!(fp[2] & SM8750_TLMM_WAKEUP_ENABLE));
+	fail_enable = false;
+	sm8750_pm_wake_arm_fp(0x33);
+	assert(enabled && (pdc & SM8750_PDC_IRQ_ENABLE) && (fp[2] & SM8750_TLMM_WAKEUP_ENABLE));
+	assert((pdc & SM8750_PDC_TYPE_MASK) == SM8750_PDC_EDGE_RISING);
+	fp[3] = 1;
+	assert(sm8750_handle_fp_irq() == 10 && !enabled && !(pdc & SM8750_PDC_IRQ_ENABLE));
+	assert(sm8750_handle_fp_irq() == 0 && fp[3] == 1);
+	sm8750_pm_wake_arm_fp(0x33);
+	hall[1] = 0;
+	assert(sm8750_handle_fp_irq() == 0 && !enabled && fp[3] == 1);
+}
 
 static void
 test_pdc_ranges_and_spicfg(void)
@@ -175,6 +250,7 @@ int
 main(void)
 {
 	test_pdc_ranges_and_spicfg();
+	test_fp_wake();
 	test_tlmm_wakeup_present_gating();
 	test_rtc_wraparound_and_spmi_dispatch();
 	test_tlmm_clear_polarity_and_shared_restore();
