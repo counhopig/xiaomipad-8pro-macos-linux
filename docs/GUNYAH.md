@@ -38,7 +38,7 @@ bash "$guest/alpine-vm.sh" --minirootfs alpine.tar.gz --sha256 "$ALPINE_SHA256" 
 
 - `--cpus` 可选 1、2 或 4（默认 1）。`--mem-mb` 接受 512 至 2048 之间的偶数 MiB（默认 512）。若出现 `Create NoMemory`，请等宿主内存压力下降或调低 `--mem-mb`。
 - `gh-linux` 自动写入设备树的 `/chosen/rng-seed`（32 字节随机数）和 `/chosen/piano,utc-seconds`（宿主机 Unix 时间）。早期用户空间用有效时间校时，默认将 `/dev/vda` 挂为可写 ext4，再用 `switch_root` 让 Alpine 的 `/sbin/init` 接管 PID 1。只读的 `--disk` 无法启动此镜像。
-- 向 `alpine-vm.sh` 传入 `--strict-blk-serial` 后，必须找到可写的 `piano-gh-linux` 根盘，探测顺序不限。若构建时设定 `PIANO_SEED_RO=1`，还必须找到只读的 `piano-gh-seed` 项目盘。initramfs 内的 `/piano,strict-blk-serial` 标记独立于 chosen 属性决定所需磁盘。缺盘等待十秒后超时，遇到未知或重复序列号、读写模式错误、标记无效或挂载源不符时停止启动。省略此选项保留原有探测行为。
+- 向 `alpine-vm.sh` 传入 `--strict-blk-serial` 后，必须找到可写的 `piano-gh-linux` 根盘，探测顺序不限。若构建时设定 `PIANO_SEED_RO=1`，还必须找到只读的 `piano-gh-seed` 项目盘。initramfs 内的 `/piano,strict-blk-serial` 标记独立于 chosen 属性决定所需磁盘。缺盘等待十秒后超时，遇到未知或重复序列号、读写模式错误、标记无效或挂载源不符时停止启动。同时省略此选项和 `--data-disk` 保留原有探测行为。
 - 仅使用项目盘时，在 Alpine 构建命令前加 `PIANO_SEED_RO=1`。配套使用生成的 initramfs 和根盘镜像，按下例准备 `project.ext4`。
 - 在 `--disk-rw alpine.ext4` 后追加一次 `--seed-ro project.ext4`。使用独立的普通文件（512 B 至 1 TiB，大小为 512 B 的整数倍，不能是符号链接或根盘别名）。当 `/chosen/piano,seed-ro` 为字符串 `1` 时，早期用户空间按序列号（`piano-gh-linux` 和 `piano-gh-seed`）识别可写根盘和只读项目盘，核对两者的读写模式，再用 `ro,noload,nodev,nosuid,noexec` 将项目盘挂载到 `/mnt/project`。
 - 追加一次 `--share-ro <host_dir>`，通过只读 `9P2000.L` 共享受控的宿主目录。配合支持 `PIANO_SHARE_RO=1` 的客户机镜像，当 `/chosen/piano,share-ro` 为字符串 `1` 时，将标签 `host` 挂载到 `/mnt/share`。槽位 4（MMIO `0x0a004000`、SPI 20、RM 门铃 14）可与 `--seed-ro` 同时使用。宿主启动时解析指定路径。目录树中不要放置敏感文件或挂载别名，运行期间避免并发写入。客户机遍历时拒绝符号链接。
@@ -58,6 +58,27 @@ DOCKER_HOST=ssh://docker-ssh@127.0.0.1:2222 docker version
 ~~~
 
 要通过 macOS 回环接口访问 HTTP 服务，在 `--` 前再加一条 `--forward 8080:8080`。选用在 80 端口提供服务的可信 arm64 镜像，以客体管理员身份运行 `docker run -p 10.0.2.15:8080:80 IMAGE`，将服务发布到客体的 DHCP 地址。在 macOS 上访问 `127.0.0.1:8080`。
+
+## 持久化数据盘
+
+在上面的 `alpine-vm.sh` 构建命令中加上 `--data-disk`，自动启用严格序列号探测。搭配 `--docker` 时，PID 1 先将数据盘挂载到 `/var/lib/docker`，再交给 Alpine，由 OpenRC 启动 Docker。未启用 Docker 时挂载到 `/mnt/data`。根盘和 initramfs 必须配套使用，旧版 initramfs 可能把数据盘误当成根盘。
+
+在 Linux 空目录中一次性创建**新**镜像。
+
+~~~sh
+mke2fs -t ext4 data.ext4 8G
+~~~
+
+将未挂载的镜像复制到 macOS 的虚拟机文件目录。使用独立的可写普通文件（512 B 至 1 TiB，大小为 512 B 的整数倍，不能是符号链接，也不能与内核、initramfs、根盘或项目盘指向同一文件）。
+
+~~~sh
+./gh-nat --forward 2222:22 -- ./gh-linux Image initramfs-switchroot.gz \
+  --cpus 2 --mem-mb 2048 --console --disk-rw alpine.ext4 --data-disk data.ext4
+~~~
+
+除根盘和构建时要求的项目盘外，initramfs 必须找到唯一的 `piano-gh-data`，且 `ro=0`。启动时绝不格式化数据盘。缺盘、序列号重复、模式错误、ext4 挂载失败、挂载源或标志不符都会停止启动。正常关机后，重建配套根盘和 initramfs 时复用原数据文件，即可保留 Docker 镜像、容器和本地卷。请保留备份，每次只供一台虚拟机使用。
+
+包含槽 5（MMIO `0x0a005000`、SPI 21、TX 门铃 15）的六设备配置仍待在 `f51fb109` 上进行 SM8750 资源管理器实机验证。
 
 ## Stage 16 只读共享与项目盘
 

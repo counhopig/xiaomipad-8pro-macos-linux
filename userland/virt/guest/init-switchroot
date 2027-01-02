@@ -87,6 +87,9 @@ mount_project() {
 # BEGIN STRICT
 # Keep the archive's disk contract independent of the probe order.
 discover_strict() {
+# BEGIN DATA
+    data=
+# END DATA
     root=
     seed=
     for sys in /sys/block/vd*; do
@@ -106,16 +109,47 @@ discover_strict() {
                 [ -z "$seed" ] || fail "duplicate seed"
                 [ "${mode%@}" = 1 ] || fail "seed mode $dev"
                 seed=$dev ;;
+# BEGIN DATA
+            piano-gh-data)
+                [ -z "$data" ] || fail "duplicate data"
+                [ "${mode%@}" = 0 ] || fail "data mode $dev"
+                data=$dev ;;
+# END DATA
             *) fail "unknown serial $dev" ;;
         esac
     done
+# BEGIN DATA
+    [ -n "$data" ] || return 1
+# END DATA
     [ -n "$root" ] && { [ "$layout" = 'root@' ] || [ -n "$seed" ]; }
 }
 
 strict=/piano,strict-blk-serial
+# BEGIN DATA
+[ -f "$strict" ] || fail "strict serial marker"
+mount_data() {
+    target=/newroot/@DATA_TARGET@
+    [ "$(readlink -f "$target")" = "$target" ] && [ -d "$target" ] || fail "data path"
+    entries=$(ls -A "$target" && echo .) || fail ls
+    [ "$entries" = . ] || fail "data not empty"
+    mount -t ext4 -o rw "$data" "$target" || fail "mount data"
+    while read -r source dest type flags rest; do
+        [ "$dest" = "$target" ] || continue
+        [ "$source" = "$data" ] && [ "$type" = ext4 ] || fail "data source"
+        case ",$flags," in *,rw,*) return 0 ;; *) fail "data flags" ;; esac
+    done </proc/mounts
+    fail "data missing"
+}
+# END DATA
 if [ -e "$strict" ] || [ -L "$strict" ]; then
     [ -f "$strict" ] && [ ! -L "$strict" ] || fail "strict serial marker"
     layout=$(tr '\000@\n' 'XX@' <"$strict") || fail "strict serial marker"
+# BEGIN DATA
+    case "$layout" in
+        'root+data@'|'root+seed+data@') layout=${layout%+data@}@ ;;
+        *) fail "strict serial marker" ;;
+    esac
+# END DATA
     case "$layout" in 'root@'|'root+seed@') ;; *) fail "strict serial marker" ;; esac
     # Same ten-second probe budget as legacy discovery.
     left=10
@@ -127,6 +161,9 @@ if [ -e "$strict" ] || [ -L "$strict" ]; then
     mount -t ext4 -o rw "$root" /newroot || fail "mount ext4"
     grep -q "^$root /newroot ext4 rw," /proc/mounts || fail "writable root"
     if [ -n "$seed" ]; then mount_project; fi
+# BEGIN DATA
+    mount_data
+# END DATA
 else
 # END STRICT
 # Allow ten seconds for virtio block discovery.
