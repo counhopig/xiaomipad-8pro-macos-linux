@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#define _DARWIN_C_SOURCE 1 // mkdtemp in <unistd.h> on macOS
 #define _POSIX_C_SOURCE 200809L
 #include "DiagnosticsSanitizer.h"
 #include <assert.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static void privacy(void)
 {
