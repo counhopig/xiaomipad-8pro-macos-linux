@@ -18,7 +18,21 @@ constexpr int kernel_task = 0, kIOReturnSuccess = 0, kIOMemoryMapperNone = 0;
 constexpr unsigned kIODirectionInOut = 1, kIOMemoryPhysicallyContiguous = 2;
 constexpr uint64_t gPhysBase = 0x900000000, gPhysSize = 0x10000000;
 unsigned budget = 4, allocated, completed, released, attempts, lowAttempts;
-bool allowLow, failPrepare, shortSegment;
+bool allowLow, failPrepare, shortSegment, unalignedLow, expectDirtyReject;
+uint64_t scriptedLowPa = 0xe3800000ULL;
+std::vector<AddrSpan> outsideSpans = {
+    {0x89d80000ULL, 0x9b000000ULL}, {0x9ee00000ULL, 0xa3400000ULL},
+    {0xa8000000ULL, 0xb8000000ULL}, {0xbd980000ULL, 0xd4e23000ULL},
+    {0xd5100000ULL, 0xd7f00000ULL}, {0xe3720000ULL, 0xf3800000ULL},
+};
+uint64_t invalidOutsidePage = 0;
+bool hostOutsideRange(unsigned index, uint64_t *from, uint64_t *to) {
+    if (index >= outsideSpans.size()) return false;
+    *from = outsideSpans[index].base;
+    *to = outsideSpans[index].end;
+    return true;
+}
+bool hostOutsideValid(uint64_t page) { return page != invalidOutsidePage; }
 struct IOBufferMemoryDescriptor {
     std::vector<uint8_t> bytes;
     uint64_t pa;
@@ -35,7 +49,7 @@ struct IOBufferMemoryDescriptor {
         --budget;
         ++allocated;
         return new IOBufferMemoryDescriptor{std::vector<uint8_t>(n, 0xa5),
-            low ? 0xe3800000ULL : gPhysBase + ((allocated - 1) % 12 + 1) * 0x1000000};
+            low ? scriptedLowPa + (unalignedLow ? 0x100ULL : 0ULL) : gPhysBase + ((allocated - 1) % 12 + 1) * 0x1000000};
     }
     int prepare() {
         assert(!prepared);
@@ -49,7 +63,12 @@ struct IOBufferMemoryDescriptor {
     }
     void *getBytesNoCopy() { return bytes.data(); }
     bool clean() const { return std::all_of(bytes.begin(), bytes.end(), [](uint8_t b) { return !b; }); }
-    void complete() { assert(prepared && (shortSegment || clean())); prepared = false; ++completed; }
+    bool untouched() const { return std::all_of(bytes.begin(), bytes.end(), [](uint8_t b) { return b == 0xa5; }); }
+    void complete() {
+        assert(prepared && (shortSegment || (expectDirtyReject ? untouched() : clean())));
+        prepared = false;
+        ++completed;
+    }
     void release() { assert(!prepared); ++released; delete this; }
 };
 
@@ -317,6 +336,7 @@ void testDiagnostics() {
     assert(logs.size() == 1);
     assert(logs[0].find("payloadClass=high64") != std::string::npos);
     assert(logs[0].find("payloadCap=516096") != std::string::npos);
+    assert(logs[0].find("lowReason=null-alloc highReason=ok") != std::string::npos);
     assert(logs[0].find("901000000") == std::string::npos && logs[0].find("0x9") == std::string::npos);
     high.shutdown();
     high.releasePreallocatedTaBuffer();
@@ -330,6 +350,7 @@ void testDiagnostics() {
     assert(q.preallocateTaBuffer(ta));
     assert(q.payloadClass() == AddrClass::Low32 && q.payloadCapacity() == capacity);
     assert(logs.size() == 1 && logs[0].find("payloadClass=low32") != std::string::npos);
+    assert(logs[0].find("lowReason=ok highReason=none") != std::string::npos);
     assert(logs[0].find("e3800000") == std::string::npos);
 
     logs.clear();
@@ -371,6 +392,12 @@ void testDiagnostics() {
     q.runDiag_.gpfsCalls = 2;
     q.runDiag_.gpfsMissing = 1;
     q.runDiag_.lastGpfsOp = 0xc;
+    q.runDiag_.primordialMap = 3;
+    q.runDiag_.primordialSleep = 1;
+    q.runDiag_.retainCalls = 2;
+    q.runDiag_.releaseCalls = 5;
+    q.runDiag_.timeCalls = 4;
+    q.runDiag_.unknownCalls = 6;
     q.runDiag_.lastAnyError = 2;
     q.runDiag_.lastErrorClass = "data/vendor_de/0/fpdata/gf_other";
     q.runDiag_.lastMissingClass = "persist/data/fingerprint_version";
@@ -388,7 +415,7 @@ void testDiagnostics() {
     scriptRefusal = true;
     refusalCmdStatus = 0;
     refusalValue = -1;
-    // Call logRefusal directly with populated runDiag_ (Qtee::run in this harness preserves runDiag_).
+    // Qtee::send() invokes logRefusal() with the populated runDiag_ (harness run() preserves runDiag_).
     assert(q.send(req, resp, nullptr) == kIOReturnSuccess);
     assert(resp.commandStatus == 0 && resp.refusalStatus == -1 && resp.payloadBytes == 0);
     assert(resp.responseBytes == wire::kGoodixResponseBytes);
@@ -396,7 +423,9 @@ void testDiagnostics() {
     assert(logs.size() == 1);
     const auto &line = logs[0];
     assert(line.find("GoodixCall refusal cmd=1000 payload=640 reqOut=128 resp=64 status=0 refusal=-1") != std::string::npos);
-    assert(line.find("cb=4 fs=1 gpfs=2 gpfsMissing=1 lastGpfsOp=0xc storageErr=13 lastErr=2") != std::string::npos);
+    assert(line.find("cb=4 fs=1 gpfs=2 gpfsMissing=1 lastGpfsOp=0xc") != std::string::npos);
+    assert(line.find("map=3 sleep=1 retain=2 release=5 time=4 unknown=6") != std::string::npos);
+    assert(line.find("storageErr=13 lastErr=2") != std::string::npos);
     assert(line.find("errClass=data/vendor_de/0/fpdata/gf_other") != std::string::npos);
     assert(line.find("missingClass=persist/data/fingerprint_version") != std::string::npos);
     assert(line.find("payloadClass=low32 cap=516096 suppressed=7") != std::string::npos);
@@ -406,6 +435,9 @@ void testDiagnostics() {
     assert(line.find("e3800000") == std::string::npos && line.find("ZZZZ") == std::string::npos);
     assert(q.diag().lastRefusalCmd == 1000 && q.diag().lastRefusalStatus == -1);
     assert(q.diag().lastRefusalCb == 4 && q.diag().lastRefusalGpfs == 2 && q.diag().lastRefusalGpfsMissing == 1);
+    assert(q.diag().lastRefusalMap == 3 && q.diag().lastRefusalSleep == 1);
+    assert(q.diag().lastRefusalRetain == 2 && q.diag().lastRefusalRelease == 5);
+    assert(q.diag().lastRefusalTime == 4 && q.diag().lastRefusalUnknown == 6);
 
     // Rate-limit refusal logs while still updating latest refusal metadata.
     for (unsigned i = 0; i < 20; ++i) {
@@ -421,10 +453,123 @@ void testDiagnostics() {
     assert(q.payloadClass() == AddrClass::Unallocated && q.payloadCapacity() == 0);
 }
 
+void testLow32Allocation() {
+    using AddrClass = Qtee::AddrClass;
+    using Reason = Qtee::ReserveReason;
+    constexpr uint32_t ta = 0x20000;
+    constexpr auto capacity = wire::sharedBytes(wire::goodixSpan(PIANO_FP_PAYLOAD_MAX));
+    const auto savedSpans = outsideSpans;
+    allowLow = true;
+
+    // Every verified sub-4 GiB adopted span (including Kernel and DXE_Heap) allocates low32.
+    for (uint64_t pa : {0x89d80000ULL, 0x9ee00000ULL, 0xa8000000ULL, 0xbd980000ULL,
+                        0xd5100000ULL, 0xe3720000ULL, 0xe3800000ULL}) {
+        logs.clear();
+        scriptedLowPa = pa;
+        budget = 4;
+        Qtee q;
+        assert(q.preallocateTaBuffer(ta));
+        assert(q.payloadClass() == AddrClass::Low32 && q.payloadCapacity() == capacity);
+        assert(q.payloadLowReason() == Reason::Ok && q.payloadHighReason() == Reason::NotTried);
+        assert(logs.size() == 1 && logs[0].find("payloadClass=low32") != std::string::npos);
+        assert(logs[0].find("lowReason=ok highReason=none") != std::string::npos);
+        char hex[32];
+        snprintf(hex, sizeof(hex), "%llx", static_cast<unsigned long long>(pa));
+        assert(logs[0].find(hex) == std::string::npos);
+        q.shutdown();
+        q.releasePreallocatedTaBuffer();
+    }
+
+    // Valid adopted range outside arm_vm_outside_range fails closed to high64 with safe-not-adopted.
+    logs.clear();
+    scriptedLowPa = 0xa8000000ULL;
+    outsideSpans = {{0xe3800000ULL, 0xf3800000ULL}};
+    budget = 5;
+    expectDirtyReject = true;
+    Qtee notOutside;
+    assert(notOutside.preallocateTaBuffer(ta));
+    expectDirtyReject = false;
+    assert(notOutside.payloadClass() == AddrClass::High64);
+    assert(notOutside.payloadLowReason() == Reason::SafeNotAdopted);
+    assert(notOutside.payloadHighReason() == Reason::Ok);
+    assert(logs[0].find("lowReason=safe-not-adopted highReason=ok") != std::string::npos);
+    notOutside.shutdown();
+    notOutside.releasePreallocatedTaBuffer();
+
+    // Single invalid page inside the 0x7e000 run fails pmap_valid_page check -> safe-not-adopted.
+    outsideSpans = savedSpans;
+    invalidOutsidePage = 0xbd980000ULL + 0x10000ULL;
+    scriptedLowPa = 0xbd980000ULL;
+    budget = 5;
+    expectDirtyReject = true;
+    Qtee badPage;
+    assert(badPage.preallocateTaBuffer(ta));
+    expectDirtyReject = false;
+    assert(badPage.payloadClass() == AddrClass::High64);
+    assert(badPage.payloadLowReason() == Reason::SafeNotAdopted);
+    badPage.shutdown();
+    badPage.releasePreallocatedTaBuffer();
+    invalidOutsidePage = 0;
+
+    // Carveouts are rejected with safe-carveout even if mistakenly listed in arm_vm_outside_range.
+    outsideSpans = {{0x80000000ULL, 0x100000000ULL}};
+    for (uint64_t pa : {0xbd930000ULL, 0xd4e23000ULL, 0xd7f00000ULL, 0xd8000000ULL, 0xa7601000ULL}) {
+        scriptedLowPa = pa;
+        budget = 5;
+        expectDirtyReject = true;
+        Qtee carved;
+        assert(carved.preallocateTaBuffer(ta));
+        expectDirtyReject = false;
+        assert(carved.payloadClass() == AddrClass::High64);
+        assert(carved.payloadLowReason() == Reason::SafeCarveout);
+        assert(carved.payloadHighReason() == Reason::Ok);
+        carved.shutdown();
+        carved.releasePreallocatedTaBuffer();
+    }
+
+    // Above-4 GiB, unaligned, prepare-fail, and bad-extent diagnostics report exact reasons.
+    outsideSpans = savedSpans;
+    scriptedLowPa = 0x100000000ULL;
+    budget = 5;
+    expectDirtyReject = true;
+    Qtee above;
+    assert(above.preallocateTaBuffer(ta) && above.payloadLowReason() == Reason::SafeAboveLow32);
+    expectDirtyReject = false;
+    above.shutdown();
+    above.releasePreallocatedTaBuffer();
+
+    scriptedLowPa = 0xe3800000ULL;
+    unalignedLow = true;
+    budget = 5;
+    expectDirtyReject = true;
+    Qtee unaligned;
+    assert(unaligned.preallocateTaBuffer(ta) && unaligned.payloadLowReason() == Reason::Unaligned);
+    expectDirtyReject = false;
+    unaligned.shutdown();
+    unaligned.releasePreallocatedTaBuffer();
+    unalignedLow = false;
+
+    const unsigned completedBefore = completed;
+    failPrepare = true;
+    budget = 1;
+    Qtee prepFail;
+    assert(!prepFail.reserve(prepFail.stagedPayload_, capacity, true));
+    assert(prepFail.payloadLowReason() == Reason::PrepareFail);
+    failPrepare = false;
+
+    shortSegment = true;
+    budget = 1;
+    assert(!prepFail.reserve(prepFail.stagedPayload_, capacity, true));
+    assert(prepFail.payloadLowReason() == Reason::BadExtent);
+    shortSegment = false;
+    assert(released == allocated && completed == completedBefore + 1);
+}
+
 } // namespace pianofp
 
 int main() {
     pianofp::testSlots();
     pianofp::testDiagnostics();
+    pianofp::testLow32Allocation();
     puts("PianoFingerprint QTEE slot recycling: PASS");
 }

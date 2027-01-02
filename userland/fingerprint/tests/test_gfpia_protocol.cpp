@@ -96,7 +96,7 @@ struct Fixture {
             put(expected.data() + 0x7d010, 1111);
         }
         if (i == 9) {
-            expected[0x6c] = 1;
+            expected[0x6c] = GF_GROUP;
             std::strcpy(reinterpret_cast<char *>(expected.data() + 0x70), "/data/vendor_de/0/fpdata");
         }
         assert(!std::memcmp(p, expected.data(), expected.size()));

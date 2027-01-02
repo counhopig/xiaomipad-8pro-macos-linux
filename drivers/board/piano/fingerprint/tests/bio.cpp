@@ -124,5 +124,16 @@ int main() {
     assert(b.prepare(PianoFpRemoveTemplate, p, PIANO_FP_STORAGE_DEFAULT, remove) && revoked);
     put32(p + 0x6c, 1);
     assert(!b.prepare(PianoFpDbSave, p, PIANO_FP_STORAGE_DEFAULT, remove));
+    // Unified GF_GROUP = 0 contract on PianoFpDbLoad (cmd 1014).
+    constexpr char dbPath[] = "/data/vendor_de/0/fpdata";
+    uint8_t load[0x270] = {};
+    memcpy(load + 0x70, dbPath, sizeof(dbPath));
+    assert(b.prepare(PianoFpDbLoad, load, PIANO_FP_STORAGE_DEFAULT, remove));
+    assert(!b.prepare(PianoFpDbLoad, load, "/wrong", remove));
+    put32(load + 0x6c, 1);
+    assert(!b.prepare(PianoFpDbLoad, load, PIANO_FP_STORAGE_DEFAULT, remove));
+    put32(load + 0x6c, 0);
+    memcpy(load + 0x70, "/data/vendor_de/1/fpdata", sizeof(dbPath));
+    assert(!b.prepare(PianoFpDbLoad, load, PIANO_FP_STORAGE_DEFAULT, remove));
     puts("PianoFingerprint mesa lifecycle and Goodix receipt checks: PASS");
 }

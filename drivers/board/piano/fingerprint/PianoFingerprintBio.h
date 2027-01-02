@@ -35,8 +35,8 @@ struct Bio {
                                       wire::get32(p + 0x70) != event.fid)) clear();
     }
 
-    // Match the single group and storage namespace in piano_gfpia.c. Revoke
-    // an old FID before a mutation, including when the TA outcome is lost.
+    // Match the single GF_GROUP = 0 contract and storage namespace in piano_gfpia.c.
+    // Revoke an old FID before a mutation, including when the TA outcome is lost.
     template<class Call> bool prepare(uint32_t cmd, uint8_t *p, const char *root, Call call) {
         if (strcmp(root, PIANO_FP_STORAGE_DEFAULT)) return false;
         if (cmd == PianoFpDbLoad && (wire::get32(p + 0x6c) ||

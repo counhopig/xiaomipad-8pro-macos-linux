@@ -12,6 +12,11 @@ namespace pianofp {
 class Qtee {
 public:
     enum class AddrClass : uint8_t { Unallocated, Low32, High64 };
+    enum class ReserveReason : uint8_t {
+        NotTried, Ok, InUse, BadSize, NullAlloc, PrepareFail, BadExtent, Unaligned,
+        SafeInvalid, SafeCarveout, SafeAboveLow32, SafeInXnu, SafeOutsideXnu,
+        SafeNotAllowed, SafeNotAdopted
+    };
     struct Diag {
         uint32_t callbacks, fsCalls, gpfsCalls, gpfsMissing, pathMissing;
         uint32_t lastFsOp, lastGpfsOp, lastStorageError, lastAnyError;
@@ -19,6 +24,8 @@ public:
         uint32_t diagLogs, diagSuppressed, refusalLogs, refusalSuppressed;
         uint32_t lastRefusalCmd, lastRefusalGoodix, lastRefusalCb, lastRefusalGpfs;
         uint32_t lastRefusalGpfsMissing, lastRefusalGpfsOp;
+        uint32_t lastRefusalMap, lastRefusalSleep, lastRefusalRetain;
+        uint32_t lastRefusalRelease, lastRefusalTime, lastRefusalUnknown;
         int32_t lastRefusalStatus;
         const char *lastErrorClass, *lastMissingClass;
     };
@@ -31,6 +38,38 @@ public:
     }
     static const char *addrClassName(AddrClass c) {
         return c == AddrClass::Low32 ? "low32" : c == AddrClass::High64 ? "high64" : "none";
+    }
+    static const char *reserveReasonName(ReserveReason r) {
+        switch (r) {
+            case ReserveReason::Ok: return "ok";
+            case ReserveReason::InUse: return "in-use";
+            case ReserveReason::BadSize: return "bad-size";
+            case ReserveReason::NullAlloc: return "null-alloc";
+            case ReserveReason::PrepareFail: return "prepare-fail";
+            case ReserveReason::BadExtent: return "bad-extent";
+            case ReserveReason::Unaligned: return "unaligned";
+            case ReserveReason::SafeInvalid: return "safe-invalid";
+            case ReserveReason::SafeCarveout: return "safe-carveout";
+            case ReserveReason::SafeAboveLow32: return "safe-above-low32";
+            case ReserveReason::SafeInXnu: return "safe-in-xnu";
+            case ReserveReason::SafeOutsideXnu: return "safe-outside-xnu";
+            case ReserveReason::SafeNotAllowed: return "safe-not-allowed";
+            case ReserveReason::SafeNotAdopted: return "safe-not-adopted";
+            default: return "none";
+        }
+    }
+    static constexpr ReserveReason reasonFromRegionCheck(RegionCheck c) {
+        switch (c) {
+            case RegionCheck::Ok: return ReserveReason::Ok;
+            case RegionCheck::Invalid: return ReserveReason::SafeInvalid;
+            case RegionCheck::Carveout: return ReserveReason::SafeCarveout;
+            case RegionCheck::AboveLow32: return ReserveReason::SafeAboveLow32;
+            case RegionCheck::InsideXnuWindow: return ReserveReason::SafeInXnu;
+            case RegionCheck::OutsideXnuWindow: return ReserveReason::SafeOutsideXnu;
+            case RegionCheck::NotAllowed: return ReserveReason::SafeNotAllowed;
+            case RegionCheck::NotAdopted: return ReserveReason::SafeNotAdopted;
+        }
+        return ReserveReason::SafeInvalid;
     }
     static bool allowDiagLog(uint32_t &emitted, uint32_t &suppressed) {
         if (emitted < kDiagLogLimit) { ++emitted; return true; }
@@ -54,6 +93,8 @@ public:
     uint32_t storageError() const { return storageError_; }
     AddrClass payloadClass() const { return payloadClass_; }
     uint32_t payloadCapacity() const { return payloadCapacity_; }
+    ReserveReason payloadLowReason() const { return payloadLowReason_; }
+    ReserveReason payloadHighReason() const { return payloadHighReason_; }
     const Diag &diag() const { return diag_; }
     const Diag &lastRunDiag() const { return runDiag_; }
 
@@ -85,12 +126,14 @@ private:
     Storage storage_;
     char storageRoot_[PIANO_FP_PATH_BYTES] = PIANO_FP_STORAGE_DEFAULT;
     uint32_t requestedListeners_ = PianoFpListenerFs | PianoFpListenerGpfs;
-    uint32_t registeredListeners_ = 0, storageError_ = 0, fsError_ = 0;
+    uint32_t registeredListeners_ = 0, storageError_ = 0, fsError_ = 0, gpfsError_ = 0;
     uint32_t env_ = 0, loader_ = 0, registration_ = 0, controller_ = 0;
     uint32_t objectSerial_ = 0, mapSerial_ = 0, sequence_ = 1, callbacks_ = 0;
     int32_t lastScm_ = 0, lastResult_ = 0;
     AddrClass payloadClass_ = AddrClass::Unallocated;
     uint32_t payloadCapacity_ = 0;
+    ReserveReason payloadLowReason_ = ReserveReason::NotTried;
+    ReserveReason payloadHighReason_ = ReserveReason::NotTried;
     Diag diag_ = {}, runDiag_ = {};
     bool available_ = false, faulted_ = false, controllerReady_ = false;
 

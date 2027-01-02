@@ -5,9 +5,7 @@
 #include <string.h>
 
 enum {
-    COMMON = 0x6c, MODEL_CHUNK = 0x7cf9c, MODEL_MAX = 0x124ff4,
-    // Synthesized 1014 differs from the legacy owner GID. Pending live f51fb109 QTEE confirmation.
-    SYNTH_DB_GROUP = 1
+    COMMON = 0x6c, MODEL_CHUNK = 0x7cf9c, MODEL_MAX = 0x124ff4
 };
 _Static_assert(COMMON + MODEL_CHUNK == 0x7d008 && MODEL_MAX <= 3 * MODEL_CHUNK, "model layout");
 static const char db_path[] = "/data/vendor_de/0/fpdata";
@@ -197,7 +195,7 @@ static uint8_t *synthesize(unsigned index, const Asset models[2]) {
         break;
     }
     case PianoFpDbLoad:
-        put32(p + COMMON, SYNTH_DB_GROUP);
+        put32(p + COMMON, GF_GROUP);
         memcpy(p + COMMON + 4, db_path, sizeof(db_path));
         break;
     }
@@ -205,7 +203,7 @@ static uint8_t *synthesize(unsigned index, const Asset models[2]) {
 }
 
 static GfResult init_payload(GfEngine *e, unsigned index, uint8_t *p, uint32_t size,
-                             bool synthesized, uint32_t *model_total) {
+                             uint32_t *model_total) {
     uint32_t id = initialization[index].command;
     GfResult r = GF_PROTOCOL;
     if (size != initialization[index].size || get32(p + 0x44) != index) goto done;
@@ -220,7 +218,7 @@ static GfResult init_payload(GfEngine *e, unsigned index, uint8_t *p, uint32_t s
         for (uint32_t i = total > offset ? total - offset : 0; i < MODEL_CHUNK; ++i)
             if (p[COMMON + i]) goto done;
     }
-    if (id == PianoFpDbLoad && (get32(p + COMMON) != (synthesized ? SYNTH_DB_GROUP : GF_GROUP) ||
+    if (id == PianoFpDbLoad && (get32(p + COMMON) != GF_GROUP ||
                         memcmp(p + COMMON + 4, db_path, sizeof(db_path)))) goto done;
     r = command(e, id, p, size);
     if (r == GF_OK && id == PianoFpDetect) {
@@ -259,7 +257,7 @@ static GfResult initialize(GfEngine *e, GfContinue go, void *ctx) {
             p = synthesize(i, models);
             if (!p) { r = GF_IO; break; }
         }
-        r = init_payload(e, i, p, size, synthesized, &model_total);
+        r = init_payload(e, i, p, size, &model_total);
         if (r != GF_OK) break;
     }
     for (unsigned i = 0; i < 2; ++i) gf_free_asset(models[i].data, models[i].size);

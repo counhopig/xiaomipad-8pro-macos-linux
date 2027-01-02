@@ -380,11 +380,19 @@ void PianoFingerprint::publishDiag() {
     const auto &d = qtee_.diag();
     setProperty("PianoFingerprintPayloadClass", Qtee::addrClassName(qtee_.payloadClass()));
     setProperty("PianoFingerprintPayloadCap", qtee_.payloadCapacity(), 32);
+    setProperty("PianoFingerprintLowReason", Qtee::reserveReasonName(qtee_.payloadLowReason()));
+    setProperty("PianoFingerprintHighReason", Qtee::reserveReasonName(qtee_.payloadHighReason()));
     setProperty("PianoFingerprintCallbacks", d.callbacks, 32);
     setProperty("PianoFingerprintFsCalls", d.fsCalls, 32);
     setProperty("PianoFingerprintGpfsCalls", d.gpfsCalls, 32);
     setProperty("PianoFingerprintGpfsMissing", d.gpfsMissing, 32);
     setProperty("PianoFingerprintPathMissing", d.pathMissing, 32);
+    setProperty("PianoFingerprintPrimordialMap", d.primordialMap, 32);
+    setProperty("PianoFingerprintPrimordialSleep", d.primordialSleep, 32);
+    setProperty("PianoFingerprintRetainCalls", d.retainCalls, 32);
+    setProperty("PianoFingerprintReleaseCalls", d.releaseCalls, 32);
+    setProperty("PianoFingerprintTimeCalls", d.timeCalls, 32);
+    setProperty("PianoFingerprintUnknownCalls", d.unknownCalls, 32);
     setProperty("PianoFingerprintLastFsOp", d.lastFsOp, 32);
     setProperty("PianoFingerprintLastGpfsOp", d.lastGpfsOp, 32);
     setProperty("PianoFingerprintLastStorageErr", qtee_.storageError(), 32);
@@ -400,6 +408,12 @@ void PianoFingerprint::publishDiag() {
         setProperty("PianoFingerprintLastRefusalGpfs", d.lastRefusalGpfs, 32);
         setProperty("PianoFingerprintLastRefusalGpfsMissing", d.lastRefusalGpfsMissing, 32);
         setProperty("PianoFingerprintLastRefusalGpfsOp", d.lastRefusalGpfsOp, 32);
+        setProperty("PianoFingerprintLastRefusalMap", d.lastRefusalMap, 32);
+        setProperty("PianoFingerprintLastRefusalSleep", d.lastRefusalSleep, 32);
+        setProperty("PianoFingerprintLastRefusalRetain", d.lastRefusalRetain, 32);
+        setProperty("PianoFingerprintLastRefusalRelease", d.lastRefusalRelease, 32);
+        setProperty("PianoFingerprintLastRefusalTime", d.lastRefusalTime, 32);
+        setProperty("PianoFingerprintLastRefusalUnknown", d.lastRefusalUnknown, 32);
     }
 }
 

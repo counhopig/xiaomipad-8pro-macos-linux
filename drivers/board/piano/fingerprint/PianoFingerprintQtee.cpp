@@ -11,6 +11,10 @@
 
 extern "C" {
 extern unsigned long gPhysBase, gPhysSize;
+#ifdef KERNEL
+boolean_t pmap_valid_page(ppnum_t pn);
+bool arm_vm_outside_range(unsigned int index, uint64_t *base, uint64_t *end);
+#endif
 }
 
 #define SM8750_SCM_LOCK_KERNEL 1
@@ -115,22 +119,49 @@ void Qtee::probe() {
 static_assert(Qtee::kMissingError == listener::kMissing, "missing error mismatch");
 
 bool Qtee::reserve(Region &region, uint32_t size, bool low) {
-    if (region.inUse() || !size || size > PIANO_FP_IMAGE_MAX) return false;
-    // Both address classes require descriptor-owned pages validated by safeRegion.
+    auto recordReason = [&](ReserveReason reason) {
+        if (&region == &stagedPayload_) (low ? payloadLowReason_ : payloadHighReason_) = reason;
+    };
+    if (region.inUse()) { recordReason(ReserveReason::InUse); return false; }
+    if (!size || size > PIANO_FP_IMAGE_MAX) { recordReason(ReserveReason::BadSize); return false; }
+    // Both address classes require descriptor-owned pages validated by checkRegion.
+    // Low32 additionally confirms XNU outside-memory adoption on every 4 KiB page.
     const uint64_t mask = low ? 0xfffff000ULL : 0xfffffffff000ULL;
     auto *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task, IOOptionBits(kIODirectionInOut) | kIOMemoryPhysicallyContiguous, size, mask);
-    if (!memory) return false;
+    if (!memory) { recordReason(ReserveReason::NullAlloc); return false; }
     if (memory->prepare() != kIOReturnSuccess) {
         memory->release();
+        recordReason(ReserveReason::PrepareFail);
         return false;
     }
     IOByteCount extent = 0;
     const auto pa = memory->getPhysicalSegment(0, &extent, kIOMemoryMapperNone);
     auto *va = static_cast<uint8_t *>(memory->getBytesNoCopy());
-    if (!va || extent < size || (pa & 0xfff) || !safeRegion(pa, size, gPhysBase, gPhysSize, low)) {
+    ReserveReason failReason = ReserveReason::Ok;
+    if (!va || extent < size) {
+        failReason = ReserveReason::BadExtent;
+    } else if (pa & 0xfff) {
+        failReason = ReserveReason::Unaligned;
+    } else {
+        const auto check = checkRegion(pa, size, gPhysBase, gPhysSize, low);
+        if (check != RegionCheck::Ok) {
+            failReason = reasonFromRegionCheck(check);
+        } else if (low) {
+#ifdef KERNEL
+            const bool adopted = isAdoptedOutside(
+                pa, size, arm_vm_outside_range,
+                [](uint64_t page) { return pmap_valid_page(ppnum_t(page >> 12)) != 0; });
+#else
+            const bool adopted = isAdoptedOutside(pa, size, hostOutsideRange, hostOutsideValid);
+#endif
+            if (!adopted) failReason = ReserveReason::SafeNotAdopted;
+        }
+    }
+    if (failReason != ReserveReason::Ok) {
         memory->complete();
         memory->release();
+        recordReason(failReason);
         return false;
     }
     region.memory = memory;
@@ -138,6 +169,7 @@ bool Qtee::reserve(Region &region, uint32_t size, bool low) {
     region.pa = pa;
     region.size = region.capacity = size;
     region.addrClass = addrClassFor(pa, size);
+    recordReason(ReserveReason::Ok);
     if (&region == &stagedPayload_) {
         payloadClass_ = region.addrClass;
         payloadCapacity_ = size;
@@ -186,13 +218,22 @@ void Qtee::logRefusal(uint32_t command, uint32_t payloadBytes, uint32_t reqOutBy
     diag_.lastRefusalGpfs = runDiag_.gpfsCalls;
     diag_.lastRefusalGpfsMissing = runDiag_.gpfsMissing;
     diag_.lastRefusalGpfsOp = runDiag_.lastGpfsOp;
+    diag_.lastRefusalMap = runDiag_.primordialMap;
+    diag_.lastRefusalSleep = runDiag_.primordialSleep;
+    diag_.lastRefusalRetain = runDiag_.retainCalls;
+    diag_.lastRefusalRelease = runDiag_.releaseCalls;
+    diag_.lastRefusalTime = runDiag_.timeCalls;
+    diag_.lastRefusalUnknown = runDiag_.unknownCalls;
     if (!allowDiagLog(diag_.refusalLogs, diag_.refusalSuppressed)) return;
     IOLog("PianoFingerprint: GoodixCall refusal cmd=%u payload=%u reqOut=%u resp=%u "
           "status=%u refusal=%d cb=%u fs=%u gpfs=%u gpfsMissing=%u lastGpfsOp=0x%x "
+          "map=%u sleep=%u retain=%u release=%u time=%u unknown=%u "
           "storageErr=%u lastErr=%u errClass=%s missingClass=%s payloadClass=%s cap=%u suppressed=%u\n",
           command, payloadBytes, reqOutBytes, responseBytes,
           commandStatus, refusalStatus, runDiag_.callbacks, runDiag_.fsCalls,
           runDiag_.gpfsCalls, runDiag_.gpfsMissing, runDiag_.lastGpfsOp,
+          runDiag_.primordialMap, runDiag_.primordialSleep, runDiag_.retainCalls,
+          runDiag_.releaseCalls, runDiag_.timeCalls, runDiag_.unknownCalls,
           storageError_, runDiag_.lastAnyError,
           runDiag_.lastErrorClass ? runDiag_.lastErrorClass : "none",
           runDiag_.lastMissingClass ? runDiag_.lastMissingClass : "none",
@@ -200,6 +241,8 @@ void Qtee::logRefusal(uint32_t command, uint32_t payloadBytes, uint32_t reqOutBy
 }
 
 bool Qtee::preallocateTaBuffer(uint32_t bytes) {
+    payloadLowReason_ = ReserveReason::NotTried;
+    payloadHighReason_ = ReserveReason::NotTried;
     const bool ok = reserve(stagedTa_, wire::sharedBytes(bytes), false);
     const bool invokeOk = reserve(stagedInvoke_, wire::kInvokeBytes, false);
     const bool gpfsOk = reserve(stagedGpfs_, wire::sharedBytes(wire::kGpfsBytes), false);
@@ -213,9 +256,11 @@ bool Qtee::preallocateTaBuffer(uint32_t bytes) {
         payloadClass_ = AddrClass::Unallocated;
         payloadCapacity_ = 0;
     }
-    IOLog("PianoFingerprint: prealloc ta=%u invoke=%u gpfs=%u payload=%u payloadClass=%s payloadCap=%u\n",
+    IOLog("PianoFingerprint: prealloc ta=%u invoke=%u gpfs=%u payload=%u payloadClass=%s payloadCap=%u "
+          "lowReason=%s highReason=%s\n",
           unsigned(ok), unsigned(invokeOk), unsigned(gpfsOk), unsigned(reserved),
-          addrClassName(payloadClass_), payloadCapacity_);
+          addrClassName(payloadClass_), payloadCapacity_,
+          reserveReasonName(payloadLowReason_), reserveReasonName(payloadHighReason_));
     return ok && reserved;
 }
 
@@ -373,11 +418,16 @@ bool Qtee::handleListener(Listener &listener) {
     listener::Event ev = {};
     if (listener.id == wire::kFsId) {
         ok = listener::dispatchFs(r.va, r.size, storage_, fsError_, &ev);
-        storageError_ = fsError_;
-        recordListenerDiag(true, ev.opcode, ev.error, ev.pathClass);
+        if (ok) {
+            if (ev.error) storageError_ = fsError_;
+            recordListenerDiag(true, ev.opcode, ev.error, ev.pathClass);
+        }
     } else if (listener.id == wire::kGpfsId) {
-        ok = listener::dispatchGpfs(r.va, r.size, storage_, storageError_, &ev);
-        recordListenerDiag(false, ev.opcode, ev.error, ev.pathClass);
+        ok = listener::dispatchGpfs(r.va, r.size, storage_, gpfsError_, &ev);
+        if (ok) {
+            if (ev.error && ev.opcode != kGpfsMissingOp) storageError_ = gpfsError_;
+            recordListenerDiag(false, ev.opcode, ev.error, ev.pathClass);
+        }
     } else {
         clock_sec_t seconds = 0;
         clock_nsec_t nanos = 0;
@@ -409,7 +459,10 @@ int32_t Qtee::dispatch(const wire::Message &m) {
                 for (const auto &listener : listeners_)
                     if (m.object == listener.callback && listener.region) return 0;
                 ++diag_.unknownCalls; ++runDiag_.unknownCalls;
-    return wire::kUnavailable;
+                if (allowDiagLog(diag_.diagLogs, diag_.diagSuppressed))
+                    IOLog("PianoFingerprint: unknown retain op=0x%x counts=0x%x unknown=%u\n",
+                          op, counts, diag_.unknownCalls);
+                return wire::kUnavailable;
             }
         }
         return 0;
@@ -448,6 +501,9 @@ int32_t Qtee::dispatch(const wire::Message &m) {
         return wire::kInvalid;
     }
     ++diag_.unknownCalls; ++runDiag_.unknownCalls;
+    if (allowDiagLog(diag_.diagLogs, diag_.diagSuppressed))
+        IOLog("PianoFingerprint: unknown callback op=0x%x counts=0x%x unknown=%u\n",
+              op, counts, diag_.unknownCalls);
     return wire::kUnavailable;
 }
 
@@ -538,6 +594,7 @@ void Qtee::init() {
         lastResult_ = -EIO;
         return;
     }
+    fsError_ = gpfsError_ = 0;
     storageError_ = uint32_t(storage_.bind(storageRoot_));
     if (storageError_) {
         lastResult_ = -int32_t(storageError_);
