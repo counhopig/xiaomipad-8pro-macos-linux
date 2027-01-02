@@ -1431,5 +1431,101 @@ class Retry(unittest.TestCase):
         self.assertEqual(self.fetch.call_count, 1)
 
 
+class EmbeddedRelease(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.work = self.root / 'work'
+        self.work.mkdir()
+        self.pin = self.root / 'ram/opt/installer/prebuilt.sha256'
+        self.dist = self.pin.with_name('prebuilt')
+        self.dist.mkdir(parents=True)
+        self.module = runpy.run_path(str(REPO / 'tools/build-support/prebuilt.py'))
+        abl = struct.pack('>III24xII', 0xd00dfeed, 44, 40, 4, 0)
+        self.enterContext(patch.dict(self.module['AUDIT']['validate'].__globals__, firmware_volume=Mock()))
+        self.identity = dict(board='piano', version=(REPO / 'VERSION').read_text().strip(),
+                             commit='c' * 40, components={'abl': sha(abl)})
+        self.pin.with_name('release-identity.json').write_text(json.dumps(self.identity))
+        layout = {'boot': ['stage0.bin', 'piano-esp.fd', 'boot-inputs/piano-abl.dtb', 'boot-inputs/esp-shim.bin'],
+                  'kernel': ['kernel'], 'host-tools': ['host-tools.json'], 'userland': ['userland']}
+        for role, names in layout.items():
+            for name in names:
+                path = self.module['_root'](self.root / 'output', role) / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(abl if name == self.module['ABL'] else b'{}')
+        self.enterContext(patch.dict(self.module['_write_dist'].__globals__,
+                                     _layout=lambda role, *_: dict.fromkeys(layout[role], 0o644)))
+        self.module['_write_dist'](self.root / 'output', self.dist, {}, self.identity)
+        self.pin.write_bytes((self.dist / 'PREBUILT-SHA256SUMS').read_bytes())
+        self.net = self.enterContext(patch('urllib.request.urlopen', side_effect=AssertionError('unexpected network')))
+        self.enterContext(patch.dict(os.environ))
+        self.enterContext(patch.dict(assembly['release_sums'].__globals__, SUMS=self.pin,
+                                     _build=lambda: dict(PIN={'linux_boot_piano': {'dtb_sha256': sha(abl)}},
+                                                         _prebuilt_helpers=lambda: dict(REPO=REPO))))
+        original = runpy.run_path
+
+        def load(path, *args, **kwargs):
+            if Path(path).name == 'prebuilt.py':
+                return self.module
+            if Path(path).name == 'boot-build-kc.py':
+                return dict(abl_dtb=lambda *_: b'dtb')
+            if Path(path).name == 'boot-build-diagnostics.py':
+                return dict(write_v2=lambda target, *parts: target.write_bytes(b''.join(parts)))
+            return original(path, *args, **kwargs)
+        self.enterContext(patch.object(runpy, 'run_path', load))
+
+    def test_offline_release_and_boot_assets(self):
+        sums = assembly['release_sums'](self.work)
+        assets = assembly['boot_assets'](self.work, sums, None)
+        self.assertEqual(assets['stage0'].read_bytes(), b'{}')
+        self.assertEqual(assets['uefi_esp'].read_bytes(), b'{}{}dtb')
+        for path in self.dist.iterdir():
+            self.assertEqual((self.work / 'prebuilt' / path.name).read_bytes(), path.read_bytes())
+        (self.dist / 'piano-prebuilt-boot.tar.zst').unlink()
+        self.assertRaises(ValueError, assembly['boot_assets'], self.work, sums, None)
+        self.net.assert_not_called()
+
+    def test_bundle_inventory_and_newc(self):
+        build = runpy.run_path(str(REPO / 'tools/installer-build'))
+        audit = self.module['AUDIT']
+        for path in self.dist.iterdir():
+            path.chmod(0o444)
+        self.dist.chmod(0o555)
+        self.addCleanup(self.dist.chmod, 0o755)
+        inventory = audit['ram_inventory'](self.root / 'ram')
+        raw = self.work / 'archive'
+        build['newc'](self.root / 'ram', raw)
+        self.assertEqual(audit['audit_newc'](raw.read_bytes(), inventory), len(inventory))
+        self.pin.write_bytes(b'bad')
+        self.assertRaises(ValueError, audit['ram_inventory'], self.root / 'ram')
+
+    def test_invalid_bundle_never_falls_back(self):
+        for path in [*self.dist.iterdir(), self.pin]:
+            data = path.read_bytes()
+            with self.subTest(path=path.name):
+                path.unlink()
+                self.assertRaises(ValueError, assembly['release_sums'], self.work)
+                path.write_bytes(data + b'!')
+                self.assertRaises(ValueError, assembly['release_sums'], self.work)
+                path.write_bytes(data)
+        manifest = self.dist / 'prebuilt-manifest.json'
+        manifest.write_bytes(self.module['_json'](dict(json.loads(manifest.read_text()), version='wrong')))
+        sums = self.dist / 'PREBUILT-SHA256SUMS'
+        sums.write_bytes(self.module['_sums']({p.name: p.read_bytes() for p in self.dist.iterdir() if p != sums}))
+        self.pin.write_bytes(sums.read_bytes())
+        self.assertRaisesRegex(ValueError, 'incompatible', assembly['release_sums'], self.work)
+        self.net.assert_not_called()
+
+    def test_absent_directory_downloads_pinned_manifest(self):
+        remote = self.dist.rename(self.root / 'remote')
+        self.net.side_effect = None
+        data = (remote / 'prebuilt-manifest.json').read_bytes()
+        response = self.net.return_value
+        response.status, response.url = 200, 'https://github.com/'
+        response.read.side_effect = [data, b'']
+        self.assertEqual(assembly['release_sums'](self.work), self.pin)
+        self.net.assert_called_once()
+        self.assertTrue(self.net.call_args.args[0].full_url.endswith('/prebuilt-manifest.json'))
+
+
 if __name__ == '__main__':
     unittest.main()

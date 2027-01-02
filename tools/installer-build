@@ -492,7 +492,9 @@ def native(work):
         (dest / '.installer-patched').touch()
     for name in ('release-identity.json', 'prebuilt.sha256'):
         if (work / name).is_file():
-            shutil.copyfile(work / name, root / 'opt/installer' / name)
+            shutil.copy2(work / name, root / 'opt/installer' / name)
+    if (work / 'prebuilt').is_dir():
+        shutil.copytree(work / 'prebuilt', root / 'opt/installer/prebuilt').chmod(0o555)
     (root / 'opt/tools').symlink_to('installer/src/tools')
     (root / 'project').symlink_to('opt/installer/src')
     (root / 'bin/installer-setup').symlink_to('../opt/installer/src/tools/installer/installer-setup')
@@ -728,7 +730,7 @@ def installer_version(session_seconds, prebuilt_sums=None, *, floor=None):
         *(REPO / rel for rel in STOCK_SOURCES),
     ])
     if prebuilt_sums:
-        state.update(prebuilt_sums.read_bytes())
+        state.update(prebuilt_sums)
     state.update(subprocess.check_output(['git', '-C', REPO, 'rev-parse', 'HEAD']))
     return state.hexdigest()
 
@@ -739,15 +741,24 @@ def main():
     p.add_argument('--output', type=Path, required=True, help='Build directory for installer.img')
     p.add_argument('--session-seconds', type=int, default=900,
                    help='return to fastboot after this long without a host command, or with one still running')
-    p.add_argument('--prebuilt-sums', type=Path, help='Trusted release PREBUILT-SHA256SUMS for local installation')
+    p.add_argument('--prebuilt-sums', type=Path, help='Embed the six-file release containing this trusted PREBUILT-SHA256SUMS')
     args = p.parse_args()
     if args.session_seconds <= 0:
         p.error('RAM installer needs a finite positive recovery deadline')
     work = args.output.resolve()
     work.mkdir(parents=True, exist_ok=True)
     inputs_dir = args.inputs.resolve()
+    build = runpy.run_path(str(REPO / 'tools/build'))
+    prebuilt = build['prebuilt_tools']()
+    identity = prebuilt['_identity'](build['_prebuilt_helpers']())
+    bundle = {}
+    if args.prebuilt_sums:
+        if args.prebuilt_sums.name != prebuilt['SUMS_NAME']:
+            p.error('Expected PREBUILT-SHA256SUMS in a release directory')
+        bundle = prebuilt['read_dist'](args.prebuilt_sums.parent)
+        prebuilt['verify_files'](bundle, build, expected_identity=identity)
     floor = clock_floor()
-    key = installer_version(args.session_seconds, args.prebuilt_sums, floor=floor)
+    key = installer_version(args.session_seconds, bundle.get(prebuilt['SUMS_NAME']), floor=floor)
     stamp = work / '.installer-version'
     sealed = work / 'installer.img'
     audit = runpy.run_path(str(REPO / 'tools/build-support/prebuilt_audit.py'))
@@ -757,15 +768,6 @@ def main():
         audit['audit_installer'](sealed, json.loads(inventory.read_text()), export=exports(work, args.session_seconds))
         print(sealed)
         return
-    build = runpy.run_path(str(REPO / 'tools/build'))
-    prebuilt = build['prebuilt_tools']()
-    identity = prebuilt['_identity'](build['_prebuilt_helpers']())
-    if args.prebuilt_sums:
-        data = args.prebuilt_sums.read_text()
-        names = [*prebuilt['ARCHIVE_NAMES'].values(), prebuilt['MANIFEST_NAME']]
-        if len(data.splitlines()) != len(names) or any(not re.fullmatch('[0-9a-f]{64}  ' + re.escape(name), line)
-                                                       for line, name in zip(data.splitlines(), sorted(names))):
-            p.error('Expected a canonical release PREBUILT-SHA256SUMS')
     host_env = runpy.run_path(str(REPO / 'tools/build-support/host_env.py'))
     build_pin = tomllib.loads((REPO / 'pins/kernel-build.lock.toml').read_text())
     lock = tomllib.loads((REPO / 'pins/installer.lock.toml').read_text())
@@ -817,7 +819,12 @@ def main():
         apfs_sources(inputs_dir, stage)
         (stage / 'release-identity.json').write_text(json.dumps(identity, sort_keys=True))
         if args.prebuilt_sums:
-            shutil.copyfile(args.prebuilt_sums, stage / 'prebuilt.sha256')
+            (stage / 'prebuilt').mkdir()
+            for name, data in bundle.items():
+                target = stage / 'prebuilt' / name
+                target.write_bytes(data)
+                target.chmod(0o444)
+            shutil.copy2(stage / 'prebuilt' / prebuilt['SUMS_NAME'], stage / 'prebuilt.sha256')
         subprocess.run([REPO / 'boot/installer/ui/build', '--inputs', inputs_dir, work / 'ui'], check=True)
         (stage / 'ui').mkdir()
         for name in ('installer-ui', 'NotoSansCJKsc-Regular.otf', 'licenses'):

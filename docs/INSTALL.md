@@ -54,7 +54,7 @@ fastboot -s "$SERIAL" boot installer.img
 3. 等待「小米平板 8 Pro · macOS 安装」。Fastboot 返回成功不代表界面已运行。切换中文或英文，检查项目版本、型号、容量、现有系统及电量。安装器核验 `hwid.project=9`、序列号、解锁与 A 槽健康状态、合并状态、实时 FDT 和 GPT。两颗电量计均须 ≥30%，可用 RAM ≥3 GiB。原厂布局要求原始 Android v4 `boot_a`。若已挂接引导、界面只读、触控失效或 Wi-Fi 不可用，停止并用 USB 主机检查，备齐匹配的 Android 原件。主机 ACM 通道优先并与本机共用写锁。看到「电脑正在操作这台平板」就到电脑查看进度，别断电。
 4. 仅在原厂布局上选择全新安装。只提供 `android-macos` 和 `android-linux-macos`，后者仅给 Linux 留空分区。界面标 GB，按 GiB 计算。Android 数据区至少 16 GiB，可选 Linux 至少 68 GiB（含固定 60 GiB 根分区），余量给 macOS（至少 64 GiB）。另留 ESP 1 GiB、NVRAM 8 MiB。要求 4096 字节扇区和 8 MiB 对齐。原厂启动备份大小加 560 MiB 必须严格小于新 ESP 容量。
 5. 选择地区（`zh_CN`、`zh_TW`、`en_US`、`en_GB`、`ja_JP`、`ko_KR`），决定系统语言、区域和时区，与安装界面语言分开。默认管理员为 `admin`，密码 `admin`。自定义用户名须符合 `[a-z][a-z0-9_]{0,30}` 且非保留名，密码 1–128 个字符、不含 NUL，两次输入一致。两种账户均启用自动登录。首次登录立即改默认密码，另行关闭自动登录。
-6. 连接可上网的开放或个人 PSK/SAE Wi-Fi。SSID 为 1–32 字节可打印字符，个人网络口令为 8–63 字节可打印字符。不要依赖门户认证或 802.1X。须能访问 GitHub Releases/API、Apple 恢复镜像成员及解密所需资料。以现场估算的下载量和耗时为准。
+6. 连接可上网的开放或个人 PSK/SAE Wi-Fi。SSID 为 1–32 字节可打印字符，个人网络口令为 8–63 字节可打印字符。不要依赖门户认证或 802.1X。须能访问 Apple 恢复镜像成员及解密所需资料。如需 HTTP 代理，请在电脑上开启局域网共享，在 Wi-Fi 页面按 `host:port` 输入电脑的局域网地址和端口（如 `192.168.1.2:7890`）。留空即直连。不支持 SOCKS 或代理认证。以现场估算的下载量和耗时为准。
 7. 核对擦除项、保留项和容量。接好电源并保持供电。只有机主可长按 2 秒启动所选界面事务。助手止于预览。匹配的 EFI 启动可另行确认安装器并清理 ESP。
 
 全新安装会改 GPT、格式化 ESP、保存恢复文件和进度、擦除数据，在 `macos` 暂存下载并直接组装 APFS，最后写存储头。可复用匹配的中断下载。安装器会核验 ESP，首次可为原厂 v4 `boot_a` 接入引导并写入、回读。安装后分开验证 macOS 冷启动、Android A 完整启动和槽位状态。
@@ -63,7 +63,7 @@ fastboot -s "$SERIAL" boot installer.img
 
 **本机材料**　安装器校验缓存或只读采集 `super` 中的 `vendor_a`、`odm_a` 及 `modem_a`、`bluetooth_a` 的 17 项固件。已知固件配置包括 `OS3.0.303.0.WPYCNXM` 和 `OS4.0.6.0.XPYCN`。后续 OTA 须通过[路径、格式和大小检查](BUILD.md#输入)。无线板文件按设备硬件地区选择，与界面中的系统地区无关。校准使用 `persist`、SoC 属性和 ROM 配置。本机安装需要已绑定的传感器包或经校验的实时 ROM 归档，冲突时转主机。不要上传原厂数据。
 
-**时钟和下载**　安装器尝试只读同步 PMIC RTC。若系统时间早于 `CLOCK_FLOOR` 或上次校时尚未确认，联网后须先完成[两阶段 HTTPS 校时](ARCHITECTURE.md#ram-安装器)。若失败，请检查网络能否直接访问 GitHub。不要绕过证书校验或手工删除 `/run/installer/clock-unconfirmed`。
+**时钟和下载**　安装器尝试只读同步 PMIC RTC。若系统时间早于 `CLOCK_FLOOR` 或上次校时尚未确认，联网后须先完成[两阶段 HTTPS 校时](ARCHITECTURE.md#ram-安装器)。校时优先访问 `www.apple.com.cn`，首次请求失败才尝试 `github.com`。安装器在本地校验内置的六个预构建文件，缺失或损坏即停止安装。仅未内置整套文件的镜像会从 GitHub 下载这些文件。获取 ESP 安装器仍需访问 GitHub。不要绕过证书校验或手工删除 `/run/installer/clock-unconfirmed`。
 
 ## 主机预览
 

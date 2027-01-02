@@ -237,9 +237,30 @@ def parse_sha256sums(text):
     return want
 
 
+def release_identity():
+    identity = json.loads(SUMS.with_name('release-identity.json').read_text())
+    if identity['board'] != 'piano' or identity['version'] != (REPO / 'VERSION').read_text().strip():
+        raise ValueError('Wrong release identity')
+    return identity
+
+
+def embedded(module):
+    directory = SUMS.with_name('prebuilt')
+    try:
+        directory.lstat()
+    except FileNotFoundError:
+        return None
+    files = module['read_dist'](directory)
+    pin = module['_read'](SUMS.parent, SUMS.name, module['LIMITS'][module['SUMS_NAME']])
+    module['verify_index'](files, release_identity(), hashlib.sha256(pin).hexdigest())
+    return pin
+
+
 def release_sums(work):
     """Use the public build's pinned index, or resolve only this exact commit through its HTTPS release metadata."""
     module = runpy.run_path(str(SUPPORT / 'prebuilt.py'))
+    if embedded(module):
+        return SUMS.with_name('prebuilt') / module['SUMS_NAME']
     names = sorted([*module['ARCHIVE_NAMES'].values(), module['MANIFEST_NAME']])
     path = SUMS
     if not path.is_file():
@@ -265,7 +286,7 @@ def release_sums(work):
     url = f'{RELEASE}/v{release_version}/{name}'
     download(url, manifest, Progress(None, 'check', 4 << 20),
              lambda part: _check(url, part, want[name]), module['LIMITS'][name])
-    identity = json.loads(Path('/opt/installer/release-identity.json').read_text())
+    identity = release_identity()
     metadata = module['_parse'](manifest.read_bytes())
     archives = metadata.pop('archives')
     if metadata != identity or archives.keys() != module['ARCHIVE_NAMES'].keys():
@@ -281,7 +302,12 @@ def prebuilt(source, sums, cache, output, progress=None):
     """The release's prebuilt archives from SOURCE (a release download URL or a directory), checked against SUMS (the
     installation environment's list), unpacked into OUTPUT as tools/build's hydrate leaves them."""
     module = runpy.run_path(str(SUPPORT / 'prebuilt.py'))
-    want = parse_sha256sums(Path(sums).read_text())
+    pin = embedded(module)
+    if pin is not None:
+        source = SUMS.with_name('prebuilt')
+    else:
+        pin = Path(sums).read_bytes()
+    want = parse_sha256sums(pin.decode())
     names = [*module['ARCHIVE_NAMES'].values(), module['MANIFEST_NAME']]
     if missing := [n for n in names if n not in want]:
         raise ValueError(f'{sums} lists no {", ".join(missing)}')
@@ -297,10 +323,8 @@ def prebuilt(source, sums, cache, output, progress=None):
             continue
         url = f'{str(source).rstrip("/")}/{name}' if re.match(r'https?://', str(source)) else Path(source) / name
         _get(url, cache / name, progress, want[name])
-    (cache / module['SUMS_NAME']).write_bytes(Path(sums).read_bytes())
-    identity = json.loads(Path('/opt/installer/release-identity.json').read_text())
-    if identity['board'] != 'piano' or identity['version'] != (REPO / 'VERSION').read_text().strip():
-        raise ValueError('Wrong release identity')
+    (cache / module['SUMS_NAME']).write_bytes(pin)
+    identity = release_identity()
     os.environ['PROJECT_REVISION'] = identity['commit'][:12]
     module['hydrate'](cache, cache.parent / 'inputs', output, _build()['_prebuilt_helpers'](), expected_identity=identity)
     return output

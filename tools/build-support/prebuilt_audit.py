@@ -102,7 +102,13 @@ def stock_payload(name, data):
                         check(digest != variant['sha256'], f'{name}: embedded stock payload')
 
 
+def reject_private_key(name, data):
+    check(not re.search(rb'-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----\s+[A-Za-z0-9+/=]{24}', data),
+          f'{name}: private key')
+
+
 def scan(name, data):
+    reject_private_key(name, data)
     check(Path(name).name.lower() not in NAMES, f'{name}: private firmware filename')
     lower = data.lower()
     check(not any(marker in lower for marker in MARKERS) and STOCK_GUID not in data,
@@ -369,6 +375,20 @@ def _ram_json(name, data):
     check(len(license_fields) == 2 and data == json.dumps(license_fields).encode(), f'{name}: non-license driver data')
 
 
+BUNDLE = 'opt/installer/prebuilt/'
+PIN = 'opt/installer/prebuilt.sha256'
+IDENTITY = 'opt/installer/release-identity.json'
+
+
+def _ram_bundle(members):
+    files = {name[len(BUNDLE):]: data for name, data in members.items() if name.startswith(BUNDLE)}
+    if files or BUNDLE[:-1] in members:
+        check(BUNDLE[:-1] in members and PIN in members and IDENTITY in members, 'missing release pin or identity')
+        module = runpy.run_path(str(ROOT / 'tools/build-support/prebuilt.py'))
+        module['verify_files'](files, sums_sha256=hashlib.sha256(members[PIN]).hexdigest(),
+                               expected_identity=json.loads(members[IDENTITY]))
+
+
 def _ram_member(name, mode, data):
     """Public pins may name a private input. Payloads are never allowed."""
     import stat
@@ -376,6 +396,12 @@ def _ram_member(name, mode, data):
     check(not path.is_absolute() and '..' not in path.parts and path.as_posix() == name and name != '.',
           'noncanonical RAM path')
     check(stat.S_ISLNK(mode) or stat.S_ISDIR(mode) or stat.S_ISREG(mode), 'unexpected RAM object')
+    if name == BUNDLE[:-1]:
+        check(mode == (stat.S_IFDIR | 0o555), 'expected read-only prebuilt directory')
+    if name.startswith(BUNDLE):
+        # Both inventory passes audit these bytes together, including every decoded archive member.
+        check(mode == (stat.S_IFREG | 0o444), 'expected read-only release file')
+        return [mode, len(data), hashlib.sha256(data).hexdigest()]
     lower = name.lower()
     check(not lower.startswith(('lib/firmware/', 'usr/lib/firmware/', 'run/owner/'))
           and path.name.lower() not in NAMES and 'mipps_keys' not in lower
@@ -400,8 +426,7 @@ def _ram_member(name, mode, data):
         reject_container(name, data)
         check(not data.startswith((b'AEA1', b'SSCPACK1', b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe')),
               f'{name}: Apple input or owner pack')
-        check(not re.search(rb'-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----\s+[A-Za-z0-9+/=]{24}', data),
-              f'{name}: private key')
+        reject_private_key(name, data)
         for match in re.finditer(b'PMIPKEY1', data):
             rest = data[match.end():match.end() + 4]
             check(rest == bytes(4) or (rest[:1] in (b"'", b'"') and b'\0' not in data),
@@ -412,17 +437,20 @@ def _ram_member(name, mode, data):
 def ram_inventory(root):
     """Record the complete, trusted staging tree outside the image, before packing."""
     import os
-    result = {}
+    result, members = {}, {}
     for path in sorted(root.rglob('*')):
         name = path.relative_to(root).as_posix()
         data = os.readlink(path).encode() if path.is_symlink() else path.read_bytes() if path.is_file() else b''
         result[name] = _ram_member(name, path.lstat().st_mode, data)
+        if name.startswith(BUNDLE) or name in (BUNDLE[:-1], PIN, IDENTITY):
+            members[name] = data
+    _ram_bundle(members)
     return result
 
 
 def audit_newc(raw, inventory):
     """Require exactly one canonical newc and match every byte, type and link against the independent staging tree."""
-    pos, seen = 0, set()
+    pos, seen, members = 0, set(), {}
     while True:
         header = raw[pos:pos + 110]
         check(len(header) == 110 and header.startswith(b'070701'), 'bad newc header')
@@ -443,7 +471,10 @@ def audit_newc(raw, inventory):
         check(name not in seen and ino == len(seen) + 1, 'duplicate newc name')
         seen.add(name)
         check(_ram_member(name, mode, raw[start:end]) == inventory.get(name), f'{name}: unexpected installer member')
+        if name.startswith(BUNDLE) or name in (BUNDLE[:-1], PIN, IDENTITY):
+            members[name] = raw[start:end]
     check(seen == inventory.keys(), 'missing newc member')
+    _ram_bundle(members)
     # Search even unaligned, renamed stock slices. Public two-byte filters
     # and hashes are metadata and contain none of the reference payload.
     for pin in PINS:

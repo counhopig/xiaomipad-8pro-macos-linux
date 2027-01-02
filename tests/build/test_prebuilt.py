@@ -318,6 +318,22 @@ class Distribution(Temporary):
             self.rejects()
         self.assertFalse((self.root / 'escaped').exists())
 
+    def test_private_key_in_embedded_archive(self):
+        name = 'Info.plist'
+        self.layout['boot'] = {name: 0o644}
+        for kind in ('RSA', 'EC', 'OPENSSH'):
+            data = plistlib.dumps({'note': f'-----BEGIN {kind} PRIVATE KEY-----\n' + 'A' * 24})
+            blob = P['_compress'](P['_tar']({name: (0o644, data)}))
+            self.resign(archive=blob, originals={name: [SHA(data), []]})
+            files = P['read_dist'](self.dist)
+            members = {A['BUNDLE'] + key: value for key, value in files.items()}
+            members.update({A['BUNDLE'][:-1]: b'', A['PIN']: files[SUM], A['IDENTITY']: P['_json'](self.ident)})
+            with self.subTest(kind=kind, audit='release'), self.assertRaisesRegex(ValueError, 'Info[.]plist: private key'):
+                P['verify_files'](files, self.build)
+            with self.subTest(kind=kind, audit='embedded'), patch.object(runpy, 'run_path', return_value=P):
+                with self.assertRaisesRegex(ValueError, 'Info[.]plist: private key'):
+                    A['_ram_bundle'](members)
+
     def test_substitutions_with_updated_member_digests(self):
         for data in (b'MiPpsKeys', b'{"keyed":true}', b'prefix\0PMIPKEY1\x01\x00\x00\x00', b'Apple/KDK/file',
                      b'/Users/test/canary', b'libclang_rt.cc_kext.a', b'KC/blob', b'Piano-Sensors.Pack',

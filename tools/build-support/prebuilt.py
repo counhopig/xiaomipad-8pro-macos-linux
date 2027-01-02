@@ -267,12 +267,11 @@ def _write_dist(output, dist, build, identity):
             stream.write(data)
 
 
-def verify_prebuilt_dist(dist, build=None, *, sums_sha256=None, expected_identity=None):
-    """Return only verified in-memory products. No archive pathname is ever extracted."""
-    dist = Path(dist)
-    check(dist.is_dir() and not dist.is_symlink() and {p.name for p in dist.iterdir()} == LIMITS.keys(),
-          'expected exactly the four archives, manifest and checksums')
-    files = {name: _read(dist, name, limit) for name, limit in LIMITS.items()}
+def verify_index(files, identity, sums_sha256):
+    """Check all six blobs against the trusted release before decoding any archive."""
+    check(files.keys() == LIMITS.keys() and all(0 < len(files[n]) <= limit for n, limit in LIMITS.items()),
+          'missing or oversized prebuilt files')
+    files = files.copy()
     sums = files.pop(SUMS_NAME)
     check(sums_sha256 is None or _sha(sums) == sums_sha256, 'untrusted release checksums')
     check(sums == _sums(files), 'invalid release checksums')
@@ -281,8 +280,7 @@ def verify_prebuilt_dist(dist, build=None, *, sums_sha256=None, expected_identit
     obj = _parse(manifest)
     check(isinstance(obj, dict) and manifest == _json(obj), 'noncanonical manifest')
     archives = obj.pop('archives', None)
-    build = build or runpy.run_path(str(REPO / 'tools/build'))
-    check(_json(obj) == _json(expected_identity if expected_identity is not None else _identity(build)), 'incompatible piano release')
+    check(_json(obj) == _json(identity), 'incompatible piano release')
     check(isinstance(archives, dict) and archives.keys() == ARCHIVE_NAMES.keys(), 'unexpected archive roles')
     for role, filename in ARCHIVE_NAMES.items():
         record = archives[role]
@@ -291,10 +289,30 @@ def verify_prebuilt_dist(dist, build=None, *, sums_sha256=None, expected_identit
               and record['filename'] == filename and record['size'] == len(blob)
               and record['sha256'] == _sha(blob) and isinstance(record['originals'], dict),
               f'{filename}: inconsistent archive record')
+    return obj, archives
+
+
+def verify_prebuilt_dist(dist, build=None, *, sums_sha256=None, expected_identity=None):
+    """Return only verified in-memory products. No archive pathname is ever extracted."""
+    return verify_files(read_dist(dist), build, sums_sha256=sums_sha256, expected_identity=expected_identity)
+
+
+def read_dist(dist):
+    dist = Path(dist)
+    check(dist.is_dir() and not dist.is_symlink() and {p.name for p in dist.iterdir()} == LIMITS.keys(),
+          'expected exactly the four archives, manifest and checksums')
+    return {name: _read(dist, name, limit) for name, limit in LIMITS.items()}
+
+
+def verify_files(files, build=None, *, sums_sha256=None, expected_identity=None):
+    build = build or runpy.run_path(str(REPO / 'tools/build'))
+    identity = expected_identity if expected_identity is not None else _identity(build)
+    obj, archives = verify_index(files, identity, sums_sha256)
+
     result = {}
     remaining = 1 << 30
     for role, filename in ARCHIVE_NAMES.items():
-        entries, size = _unpack(files.pop(filename), min(remaining, 512 << 20))
+        entries, size = _unpack(files[filename], min(remaining, 512 << 20))
         remaining -= size
         originals = archives[role]['originals']
 

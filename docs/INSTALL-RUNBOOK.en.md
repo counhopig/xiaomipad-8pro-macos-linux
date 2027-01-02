@@ -124,6 +124,8 @@ First check identity, GPT, live FDT and disk sectors. For an existing upgrade co
 
 If the RAM UI stalls, first check whether ACM has taken control. Keep `/run/installer-setup.log` local. A scan establishes radio operation only. Network readiness also requires DHCP, DNS and [clock verification](ARCHITECTURE.en.md#ram-installer). Preserve `/run/installer/clock-unconfirmed` and keep TLS checks enabled.
 
+For an optional HTTP proxy, enable LAN sharing on the PC and enter its LAN address and port in the Wi-Fi screen as `host:port` (for example, `192.168.1.2:7890`). Leave it blank for a direct connection. SOCKS and proxy authentication are unsupported. Clock sync tries `www.apple.com.cn` first and falls back to `github.com` if the initial request fails. The installer verifies all six embedded prebuilt files locally. An incomplete or damaged bundle stops installation. Only images without the bundle fetch these files from GitHub.
+
 ```sh
 python3 tools/install inspect --serial "$SERIAL" --bundle "$BUNDLE" --work "$WORK"
 ```
