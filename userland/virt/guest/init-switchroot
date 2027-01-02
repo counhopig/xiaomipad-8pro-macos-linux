@@ -84,6 +84,51 @@ mount_project() {
     fail "project missing"
 }
 
+# BEGIN STRICT
+# Keep the archive's disk contract independent of the probe order.
+discover_strict() {
+    root=
+    seed=
+    for sys in /sys/block/vd*; do
+        [ -d "$sys" ] || continue
+        dev=/dev/${sys##*/}
+        [ -b "$dev" ] && [ -f "$sys/serial" ] && [ -f "$sys/ro" ] || return 1
+        # Accept one optional sysfs newline without hiding other delimiters.
+        id=$(tr '\000@\n' 'XX@' <"$sys/serial") || fail "serial $dev"
+        mode=$(tr '\000@\n' 'XX@' <"$sys/ro") || fail "mode $dev"
+        case "${id%@}" in
+            piano-gh-linux)
+                [ -z "$root" ] || fail "duplicate root"
+                [ "${mode%@}" = 0 ] || fail "root mode $dev"
+                root=$dev ;;
+            piano-gh-seed)
+                [ "$layout" = 'root+seed@' ] || fail "unexpected seed"
+                [ -z "$seed" ] || fail "duplicate seed"
+                [ "${mode%@}" = 1 ] || fail "seed mode $dev"
+                seed=$dev ;;
+            *) fail "unknown serial $dev" ;;
+        esac
+    done
+    [ -n "$root" ] && { [ "$layout" = 'root@' ] || [ -n "$seed" ]; }
+}
+
+strict=/piano,strict-blk-serial
+if [ -e "$strict" ] || [ -L "$strict" ]; then
+    [ -f "$strict" ] && [ ! -L "$strict" ] || fail "strict serial marker"
+    layout=$(tr '\000@\n' 'XX@' <"$strict") || fail "strict serial marker"
+    case "$layout" in 'root@'|'root+seed@') ;; *) fail "strict serial marker" ;; esac
+    # Same ten-second probe budget as legacy discovery.
+    left=10
+    until discover_strict; do
+        [ "$left" -gt 0 ] || fail "wait for required disk serials"
+        sleep 1
+        left=$((left - 1))
+    done
+    mount -t ext4 -o rw "$root" /newroot || fail "mount ext4"
+    grep -q "^$root /newroot ext4 rw," /proc/mounts || fail "writable root"
+    if [ -n "$seed" ]; then mount_project; fi
+else
+# END STRICT
 # Allow ten seconds for virtio block discovery.
 left=10
 if [ -e "$marker" ]; then
@@ -111,6 +156,9 @@ done
 mount -t ext4 -o rw /dev/vda /newroot || fail "mount ext4"
 grep -q '^/dev/vda /newroot ext4 rw,' /proc/mounts || fail "writable root"
 fi # END SEED
+# BEGIN STRICT
+fi
+# END STRICT
 # BEGIN SHARE
 
 mount_share() {

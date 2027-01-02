@@ -38,6 +38,7 @@ bash "$guest/alpine-vm.sh" --minirootfs alpine.tar.gz --sha256 "$ALPINE_SHA256" 
 
 - `--cpus` 可选 1、2 或 4（默认 1）。`--mem-mb` 接受 512 至 2048 之间的偶数 MiB（默认 512）。若出现 `Create NoMemory`，请等宿主内存压力下降或调低 `--mem-mb`。
 - `gh-linux` 自动写入设备树的 `/chosen/rng-seed`（32 字节随机数）和 `/chosen/piano,utc-seconds`（宿主机 Unix 时间）。早期用户空间用有效时间校时，默认将 `/dev/vda` 挂为可写 ext4，再用 `switch_root` 让 Alpine 的 `/sbin/init` 接管 PID 1。只读的 `--disk` 无法启动此镜像。
+- 向 `alpine-vm.sh` 传入 `--strict-blk-serial` 后，必须找到可写的 `piano-gh-linux` 根盘，探测顺序不限。若构建时设定 `PIANO_SEED_RO=1`，还必须找到只读的 `piano-gh-seed` 项目盘。initramfs 内的 `/piano,strict-blk-serial` 标记独立于 chosen 属性决定所需磁盘。缺盘等待十秒后超时，遇到未知或重复序列号、读写模式错误、标记无效或挂载源不符时停止启动。省略此选项保留原有探测行为。
 - 仅使用项目盘时，在 Alpine 构建命令前加 `PIANO_SEED_RO=1`。配套使用生成的 initramfs 和根盘镜像，按下例准备 `project.ext4`。
 - 在 `--disk-rw alpine.ext4` 后追加一次 `--seed-ro project.ext4`。使用独立的普通文件（512 B 至 1 TiB，大小为 512 B 的整数倍，不能是符号链接或根盘别名）。当 `/chosen/piano,seed-ro` 为字符串 `1` 时，早期用户空间按序列号（`piano-gh-linux` 和 `piano-gh-seed`）识别可写根盘和只读项目盘，核对两者的读写模式，再用 `ro,noload,nodev,nosuid,noexec` 将项目盘挂载到 `/mnt/project`。
 - 追加一次 `--share-ro <host_dir>`，通过只读 `9P2000.L` 共享受控的宿主目录。配合支持 `PIANO_SHARE_RO=1` 的客户机镜像，当 `/chosen/piano,share-ro` 为字符串 `1` 时，将标签 `host` 挂载到 `/mnt/share`。槽位 4（MMIO `0x0a004000`、SPI 20、RM 门铃 14）可与 `--seed-ro` 同时使用。宿主启动时解析指定路径。目录树中不要放置敏感文件或挂载别名，运行期间避免并发写入。客户机遍历时拒绝符号链接。
