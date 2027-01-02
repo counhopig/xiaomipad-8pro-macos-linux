@@ -2,6 +2,9 @@
 # Ubuntu 24.04 (noble) release-pocket arm64 packages of the installer environment: BusyBox, partitioning,
 # filesystems, GNU tar, Wi-Fi, Python 3.12 with cryptography, LZFSE, and the libraries they load.
 
+[clock]
+head_urls = ["https://www.apple.com.cn/", "https://github.com/"]
+
 [[deb]]
 name = "busybox-static"
 version = "1:1.36.1-6ubuntu3"

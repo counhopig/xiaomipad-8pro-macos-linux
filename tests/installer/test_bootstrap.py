@@ -14,6 +14,7 @@ import signal
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 from unittest.mock import MagicMock, Mock, call, patch
 
@@ -144,7 +145,9 @@ class Wireless(unittest.TestCase):
 
     def test_untrusted_clock(self):
         with patch(OPEN, side_effect=OSError) as request, patch('time.clock_settime') as clock:
-            self.assertRaises(OSError, self.net['set_clock'])
+            self.assertRaisesRegex(SystemExit, 'timeout', self.net['set_clock'])
+            lock = tomllib.loads((REPO / 'pins/installer.lock.toml').read_text())
+            self.assertEqual([c.args[1].full_url for c in request.call_args_list], lock['clock']['head_urls'])
             self.assertTrue(request.call_args.args[1].full_url.startswith('https://'))
             self.assertTrue(request.call_args.kwargs['context'].check_hostname)
             clock.assert_not_called()
@@ -224,7 +227,7 @@ class Clock(unittest.TestCase):
             board.write_text(f'DISK=/dev/sda\nCLOCK_FLOOR={epoch}\nSESSION_SECONDS=900\n')
             self.assertEqual(read(board), max(epoch, 1767225600))
 
-    def reply(self, epoch, age=None, url='https://github.com/', code=200, location=None):
+    def reply(self, epoch, age=None, url='https://www.apple.com.cn/', code=200, location=None):
         headers = {}
         if epoch is not None:
             headers['Date'] = epoch if isinstance(epoch, str) else email.utils.formatdate(epoch, usegmt=True)
@@ -237,10 +240,10 @@ class Clock(unittest.TestCase):
         response.__enter__.return_value = response
         return response
 
-    def check_head(self, request, provisional=False):
+    def check_head(self, request, provisional=False, url='https://www.apple.com.cn/'):
         connection, head = request.args
         self.assertIs(connection, http.client.HTTPSConnection)
-        self.assertEqual((head.get_method(), head.full_url), ('HEAD', 'https://github.com/'))
+        self.assertEqual((head.get_method(), head.full_url), ('HEAD', url))
         self.assertEqual(head.get_header('Cache-control'), 'no-cache')
         context = request.kwargs['context']
         self.assertTrue(context.check_hostname)
@@ -250,7 +253,7 @@ class Clock(unittest.TestCase):
 
     def test_strict_rtc_drift(self):
         for drift in (0, 60, -60, 61, -61, 86400, -86400, 86401, -86401):
-            now = self.floor + 86400
+            now = self.floor + 86401
             self.clock.time.return_value = now
             self.clock.clock_settime.reset_mock()
             with self.subTest(drift=drift), patch(OPEN, return_value=self.reply(now + drift)) as url:
@@ -275,10 +278,26 @@ class Clock(unittest.TestCase):
                 with self.subTest(local=local, args=str(args)[:70]), patch(
                         OPEN, return_value=self.reply(*args)) as url:
                     self.assertRaisesRegex(SystemExit, 'timeout', self.sync)
-                    url.assert_called_once()
-                    self.check_head(url.call_args, provisional=local == 0)
+                    first, second = url.call_args_list
+                    self.check_head(first, provisional=local == 0)
+                    self.check_head(second, provisional=local == 0, url='https://github.com/')
                     self.clock.clock_settime.assert_not_called()
                     self.assertFalse(self.marker.exists())
+
+    def test_fallback_confirms_on_same_host(self):
+        fallback = 'https://github.com/'
+        for failure in (TimeoutError(), ssl.SSLError(), self.reply(self.floor, code=403),
+                        self.reply(self.floor - 1), self.reply('bad')):
+            with self.subTest(failure=failure):
+                self.clock.time.return_value = 17.25
+                with patch(OPEN, side_effect=[failure, self.reply(self.floor, url=fallback),
+                                              self.reply(self.floor, url=fallback)]) as url:
+                    self.sync()
+                primary, provisional, strict = url.call_args_list
+                self.assertEqual(self.clock.time(), self.floor)
+                self.check_head(primary, provisional=True)
+                self.assertIsNot(self.check_head(provisional, True, fallback), self.check_head(strict, False, fallback))
+                self.assertFalse(self.marker.exists())
 
     def test_bootstrap_requires_fresh_strict_context(self):
         now = self.floor + 3600
@@ -328,7 +347,7 @@ class Clock(unittest.TestCase):
             self.clock.monotonic.return_value = 90
             self.clock.time.return_value = 90 + offset
 
-            def delayed(context):
+            def delayed(context, url):
                 if self.clock.time() < self.floor:
                     return self.floor
                 self.clock.monotonic.return_value += 0.25
@@ -377,7 +396,7 @@ class Clock(unittest.TestCase):
         self.net['READY'].write_text('2')
         self.addCleanup(signal.signal, signal.SIGALRM, signal.getsignal(signal.SIGALRM))
 
-        def interrupt(context):
+        def interrupt(context, url):
             if self.clock.time() < self.floor:
                 return self.floor
             self.clock.monotonic.return_value += 0.25
@@ -403,9 +422,10 @@ class Clock(unittest.TestCase):
                              self.reply(None, code=301, location='https://github.com/'),
                              self.reply(self.floor), self.reply(self.floor)]
                 with self.subTest(code=code, target=target), patch(OPEN, side_effect=responses) as url:
-                    self.assertRaises(OSError, self.sync)
-                    url.assert_called_once()
-                    self.check_head(url.call_args, provisional=True)
+                    self.assertRaisesRegex(SystemExit, 'timeout', self.sync)
+                    first, second = url.call_args_list
+                    self.check_head(first, provisional=True)
+                    self.check_head(second, True, 'https://github.com/')
                     self.clock.clock_settime.assert_not_called()
                     self.assertFalse(self.marker.exists())
 
@@ -413,9 +433,10 @@ class Clock(unittest.TestCase):
         redirect = self.reply(None, code=302, location=self.downgrade)
         self.clock.time.return_value = self.floor
         with patch(OPEN, return_value=redirect) as url:
-            self.assertRaises(OSError, self.sync)
-            url.assert_called_once()
-            self.check_head(url.call_args)
+            self.assertRaisesRegex(SystemExit, 'timeout', self.sync)
+            first, second = url.call_args_list
+            self.check_head(first)
+            self.check_head(second, url='https://github.com/')
             self.clock.clock_settime.assert_not_called()
         self.clock.time.return_value = 17.25
         with patch(OPEN, side_effect=[self.reply(self.floor), redirect]) as url:
@@ -436,7 +457,7 @@ class Clock(unittest.TestCase):
             connection.return_value.getresponse.return_value = response
             self.sync()
         self.assertEqual([c.args[0] for c in connection.call_args_list], ['192.0.2.1:3128'] * 2)
-        self.assertEqual([c.args[0] for c in connection.return_value.set_tunnel.call_args_list], ['github.com'] * 2)
+        self.assertEqual([c.args[0] for c in connection.return_value.set_tunnel.call_args_list], ['www.apple.com.cn'] * 2)
         self.assertEqual([c.kwargs['context'].verify_flags for c in connection.call_args_list],
                          [self.flags | 0x200000, self.flags])
 

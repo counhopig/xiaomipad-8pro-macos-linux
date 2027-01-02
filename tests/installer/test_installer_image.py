@@ -266,6 +266,12 @@ assert tablet.main.menu_config.LAYOUTS['android-macos']
                         b'-----BEGIN PRIVATE KEY-----\n' + b'A' * 42, b'SSCPACK1\x01\0\0\0'):
             self.assertRaises(ValueError, test, 'lib/renamed', mode, content)
 
+    def test_private_key_in_ordinary_ram_file(self):
+        for kind in (b'RSA', b'EC', b'OPENSSH'):
+            data = b'prefix -----BEGIN ' + kind + b' PRIVATE KEY-----\n' + b'A' * 24
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, 'lib/renamed: private key'):
+                AUDIT['_ram_member']('lib/renamed', stat.S_IFREG | 0o644, data)
+
     def test_sensor_and_calibration_content_not_just_names(self):
         test = AUDIT['_ram_member']
         mode = stat.S_IFREG | 0o644
@@ -282,6 +288,13 @@ assert tablet.main.menu_config.LAYOUTS['android-macos']
         entry['payload'] = []
         self.assertRaises(ValueError, test, name, mode, json.dumps(entry).encode())
         self.assertRaises(ValueError, test, 'renamed.json', mode, b'{}')
+
+    def test_payload_must_leave_avb_margin(self):
+        hook = runpy.run_path(str(REPO / 'tools/boot-hook.py'))
+        capacity = hook['load_board_config'](REPO / 'boards/piano/board.toml')['boot_bytes']
+        self.assertEqual(capacity, 96 << 20)
+        with self.assertRaisesRegex(ValueError, 'insufficient room'):
+            hook['seal_boot_image'](range((95 << 20) + 1), capacity, None, None, None)
 
     def test_newc_exact_inventory(self):
         with tempfile.TemporaryDirectory() as tmp:

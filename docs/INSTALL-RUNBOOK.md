@@ -124,6 +124,8 @@ bundle 内部为 desktop 设置 `--esp --persistent-data --reset-after 0`，不�
 
 RAM 界面异常时先核对 ACM 是否已接管。`/run/installer-setup.log` 只供本机诊断。扫描到接入点只说明无线电可用。网络就绪还需 DHCP、DNS 和[时钟验证](ARCHITECTURE.md#ram-安装器)。保留 `/run/installer/clock-unconfirmed`，勿关闭 TLS 检查。
 
+如需 HTTP 代理，请在电脑上开启局域网共享，在 Wi-Fi 页面按 `host:port` 输入电脑的局域网地址和端口（如 `192.168.1.2:7890`）。留空即直连。不支持 SOCKS 或代理认证。校时优先访问 `www.apple.com.cn`，首次请求失败才尝试 `github.com`。安装器在本地校验内置的六个预构建文件，缺失或损坏即停止安装。仅未内置整套文件的镜像会从 GitHub 下载这些文件。
+
 ```sh
 python3 tools/install inspect --serial "$SERIAL" --bundle "$BUNDLE" --work "$WORK"
 ```

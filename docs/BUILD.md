@@ -60,7 +60,7 @@ python3 tools/installer-build --inputs "$INSTALLER_INPUTS" --output "$INSTALLER_
 
 第二步亦可用 `tools/build installer` 转交 `--prebuilt-sums`。仅直接调用时可设正数 `--session-seconds`（默认 900，主机恢复时限）。校验固定内核和 DTB、v2 结构、AVB 填充、initrd 摘要、XZ 与嵌套归档清单。内容校验不能证明来源或分发权。审核每项声明、许可和提供对应源码的义务。
 
-发布构建把校验文件嵌入 `/opt/installer/prebuilt.sha256`。常规 `bundle` 构建安装器不传该参数。缺省时平板按精确版本获取发布记录并核对 API 提供的校验文件摘要。两条路径都核验清单和归档身份。安装环境仍需 GitHub 元数据、规范三段版本标签、匹配 URL 以及镜像和安装清单各自的 API 摘要，不能假定离线可用。
+发布构建校验 `DIST` 中的六个文件并以只读方式嵌入 `/opt/installer/prebuilt/`。平板使用前按 `/opt/installer/prebuilt.sha256` 和发布身份重新校验。常规 `bundle` 构建安装器不传该参数。缺省时平板按精确版本获取发布记录并核对 API 提供的校验文件摘要。两条路径都核验清单和归档身份。安装环境仍需 GitHub 元数据、规范三段版本标签、匹配 URL 以及镜像和安装清单各自的 API 摘要，不能假定离线可用。
 
 合并改变提交时须基于最终提交重建八项。核对标签、版本、完整提交、唯一文件名、URL、摘要及四个启动部件，再复测全新私有组装和正式发布后的平板路径。安装器自动发现仅列出稳定版。PianoStatus 直接读取主分支的双语更新日志，发布时须协调资产与版本公告。
 

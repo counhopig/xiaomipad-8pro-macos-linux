@@ -11,6 +11,7 @@ import argparse
 import signal
 import email.utils
 import ssl
+import http.client
 import ipaddress
 import json
 import os
@@ -21,6 +22,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
+import urllib.error
 import urllib.request
 
 sys.path.insert(0, '/opt/installer/src/tools/installer')
@@ -228,33 +230,44 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise OSError('redirected clock request')
 
 
-def https_time(context):
-    request = urllib.request.Request('https://github.com/', method='HEAD', headers={'Cache-Control': 'no-cache'})
+def https_time(context, url):
+    request = urllib.request.Request(url, method='HEAD', headers={'Cache-Control': 'no-cache'})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler(), NoRedirectHandler(),
                                          urllib.request.HTTPSHandler(context=context))
     with opener.open(request, timeout=10) as reply:
-        if urllib.parse.urlsplit(reply.url).scheme != 'https':
-            sys.exit('timeout')
+        if reply.url != url or reply.code != 200:
+            raise ValueError('invalid clock response')
         try:
             date = email.utils.parsedate_to_datetime(reply.headers.get('Date', ''))
         except (TypeError, ValueError, OverflowError):
-            sys.exit('timeout')
+            raise ValueError('invalid clock response')
         # A proxy may serve a cached Date. Accept at most one hour of decimal Age seconds.
         age = reply.headers.get('Age', '0').strip()
         if date.utcoffset() is None or not re.fullmatch('[0-9]{1,4}', age) or int(age) > 3600:
-            sys.exit('timeout')
+            raise ValueError('invalid clock response')
         stamp = date.timestamp()
         now = stamp + int(age)
         if stamp < CLOCK_FLOOR or now >= CLOCK_CEILING:
-            sys.exit('timeout')
+            raise ValueError('invalid clock response')
         return now
+
+
+def initial_time(context):
+    for url in ('https://www.apple.com.cn/', 'https://github.com/'):
+        try:
+            return https_time(context, url), url
+        except urllib.error.HTTPError as error:
+            error.close()
+        except (OSError, ValueError, http.client.HTTPException):
+            continue
+    sys.exit('timeout')
 
 
 def set_clock():
     """Only a plausible RTC or a confirmed clock can use the one-day drift limit."""
     context = ssl.create_default_context()
     if time.time() >= CLOCK_FLOOR and not CLOCK_UNCONFIRMED.exists():
-        now = https_time(context)
+        now, _ = initial_time(context)
         drift = abs(now - time.time())
         if drift > 86400:
             sys.exit('timeout')
@@ -265,14 +278,17 @@ def set_clock():
     # Stock HyperOS can leave the PMIC offset unset. Keep chain and hostname
     # checks for the tentative time, then require a new, fully checked handshake.
     context.verify_flags |= X509_V_FLAG_NO_CHECK_TIME
-    now = https_time(context)
+    now, url = initial_time(context)
     # A later connect runs in a new process, even if rollback failed or we were killed.
     CLOCK_UNCONFIRMED.touch(mode=0o600)
     before_real = time.time()
     before_mono = time.monotonic()
     try:
         time.clock_settime(time.CLOCK_REALTIME, now)
-        confirmed = https_time(ssl.create_default_context())
+        try:
+            confirmed = https_time(ssl.create_default_context(), url)
+        except (ValueError, http.client.HTTPException):
+            sys.exit('timeout')
         if abs(confirmed - time.time()) > 60:
             sys.exit('timeout')
     except BaseException:  # Includes validation exits and the command deadline.

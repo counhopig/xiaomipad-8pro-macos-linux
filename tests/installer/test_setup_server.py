@@ -142,6 +142,13 @@ class Server(unittest.TestCase):
         self.action('back', screen='wifi')
         self.assertEqual(server.screen, 'account')
 
+    def test_wifi_rejects_socks_and_proxy_credentials(self):
+        with patch.object(self.server, 'installer_net') as net, patch.dict(os.environ):
+            for proxy in ('socks5://192.168.1.2:7890', 'user:password@192.168.1.2:7890'):
+                self.server.connect('home', '', proxy)
+                self.assertEqual(self.sent[-1]['error'], 'proxy')
+            net.assert_not_called()
+
     def test_wifi_invalid_proxy_and_back_clear_old_route(self):
         self.confirm_screen()
         self.action('back')
