@@ -116,18 +116,34 @@ class BootSwitchTests(unittest.TestCase):
         self.assertEqual({flag.strip() for flag in kind.split("|")},
                          {"CTLTYPE_STRING", "CTLFLAG_RD", "CTLFLAG_LOCKED", "CTLFLAG_KERN"})
 
-    def test_macos_ota_status(self):
-        # Compile the Darwin command path on Linux. Any attempt to use the
-        # existing write API aborts, including for malformed command lines.
+    def build_darwin(self):
+        # Compile the Darwin command path on Linux. Writes require explicit test opt-in.
         for name in ('CoreFoundation/CoreFoundation.h', 'IOKit/IOKitLib.h'):
             header = self.work / name
             header.parent.mkdir(exist_ok=True)
             header.write_text('')
+        (self.work / 'sys').mkdir(exist_ok=True)
+        (self.work / 'sys/reboot.h').write_text('#define RB_AUTOBOOT 0\n#define reboot mock_reboot\n')
         stub = self.work / 'darwin.c'
         stub.write_text(r"""
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <errno.h>
+#include <unistd.h>
+#define sync() ((void)0)
+#define execv(path, args) mock_shutdown(path, args)
+static int mock_shutdown(const char *path, char *const args[]) {
+    if (!getenv("TEST_WRITE") || strcmp(path, "/sbin/shutdown") ||
+        strcmp(args[1], "-r") || strcmp(args[2], "now")) abort();
+    _exit(getenv("FAIL_REBOOT") != NULL);
+}
+static int mock_reboot(int flags) {
+    if (flags || !getenv("TEST_WRITE")) abort();
+    puts("reboot");
+    errno = EPERM;
+    return getenv("FAIL_REBOOT") ? -1 : 0;
+}
 typedef const void *CFTypeRef, *CFStringRef, *CFDictionaryRef, *CFMutableDictionaryRef, *CFNumberRef;
 typedef int io_service_t, kern_return_t;
 enum { kIOMainPortDefault, kIOReturnNotPrivileged, kCFNumberIntType };
@@ -149,17 +165,30 @@ static const unsigned char *CFDataGetBytePtr(CFDataRef d) {
 #define CFRelease(p) ((void)(p))
 #define IOObjectRelease(p) ((void)(p))
 #define IOServiceMatching(name) (name)
-#define IOServiceGetMatchingService(port, name) (!getenv("NO_SERVICE"))
+#define IOServiceGetMatchingService(port, name) (!strcmp(name, "PianoBootMailbox") && !getenv("NO_SERVICE"))
 #define CFStringCreateWithCString(a, s, enc) (s)
-#define CFDictionaryCreateMutable(...) NULL
-#define CFDictionarySetValue(d, k, v) ((void)(v))
-#define IORegistryEntrySetCFProperties(...) (abort(), 1)
+#define CFDictionaryCreateMutable(...) (&dict)
+#define CFStringGetTypeID() 5
+#define CFEqual(a, b) (!strcmp(a, b))
+static const char *written, *pending;
+static void CFDictionarySetValue(CFMutableDictionaryRef d, CFStringRef k, CFTypeRef v) {
+    if (d != &dict || !getenv("TEST_WRITE") || strcmp(k, "request-next")) abort();
+    written = v;
+}
+static int IORegistryEntrySetCFProperties(int service, CFDictionaryRef d) {
+    if (!service || d != &dict || !written) abort();
+    printf("request-next=%s\n", written);
+    if (getenv("FAIL_WRITE") && !strcmp(written, getenv("FAIL_WRITE"))) return kIOReturnNotPrivileged;
+    pending = getenv("REPLACEMENT") ? getenv("REPLACEMENT") : written;
+    return KERN_SUCCESS;
+}
 #define CFDictionaryGetTypeID() 1
 #define CFNumberGetTypeID() 2
 #define CFNumberIsFloatType(n) 0
 #define CFNumberGetValue(n, type, out) (*(out) = *(const int *)(n), 1)
 static int CFGetTypeID(CFTypeRef v) {
     if (!v) abort();
+    if (v == pending) return CFStringGetTypeID();
     if (v == raw || v == prev) return 4;
     return v == &dict ? 1 : v == &number || v == &zero ? 2 : 3;
 }
@@ -183,6 +212,12 @@ static CFTypeRef CFDictionaryGetValue(CFDictionaryRef d, CFStringRef key) {
             if (sscanf(hex + 2*i, "%2hhx", data + i) != 1) abort();
         return data;
     }
+    if (!strcmp(key, "have-android")) return &no;
+    if (!strcmp(key, "have-fastboot")) return &yes;
+    if (!strcmp(key, "pending-next")) {
+        if (!written) pending = getenv("INITIAL_PENDING");
+        return getenv("BAD_PENDING") ? (CFTypeRef)&zero : pending;
+    }
     if (!strcmp(key, "ota-status")) return &dict;
     if (!strcmp(key, "guard_healthy")) return getenv("BAD_TYPE") ? &zero : &yes;
     if (!strcmp(key, "bundle_attempts") || !strcmp(key, "attempts")) return &number;
@@ -197,6 +232,56 @@ static CFTypeRef CFDictionaryGetValue(CFDictionaryRef d, CFStringRef key) {
                         '-U__linux__', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
                         '-fno-sanitize-recover=all', '-I', self.work, '-I', REPO / 'tools/boot-switch',
                         stub, '-o', exe], check=True)
+
+        return exe
+
+    def test_macos_next(self):
+        exe = self.build_darwin()
+
+        def check(target, status, events, *args, **env):
+            result = subprocess.run([exe, 'next', target, *args], capture_output=True, text=True,
+                                    env=dict(os.environ, TEST_WRITE='1', **env))
+            self.assertEqual(result.returncode, status, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), events)
+            return result.stderr
+
+        mark = 'request-next=fastboot'
+        restart = [mark, 'reboot']
+        rollback = [*restart, 'request-next=none']
+        self.assertIn('fastboot', subprocess.check_output([exe, '--help'], text=True))
+        check('fastboot', 0, restart)
+        check('Fastboot', 0, [mark], '--no-reboot', INITIAL_PENDING='android')
+        check('fastboot', 1, [mark], FAIL_WRITE='fastboot')
+        check('fastboot', 1, [mark], '--no-reboot', FAIL_WRITE='fastboot')
+        check('fastboot', 1, rollback, FAIL_REBOOT='1')
+        self.assertIn('rollback failed', check('fastboot', 1, rollback, FAIL_REBOOT='1', FAIL_WRITE='none'))
+        check('fastboot', 1, restart, FAIL_REBOOT='1', INITIAL_PENDING='fastboot')
+        check('fastboot', 1, restart, FAIL_REBOOT='1', REPLACEMENT='menu')
+        for env in (dict(NO_SERVICE='1'), dict(ERROR='1'), dict(MISSING='have-fastboot'),
+                    dict(BAD_PENDING='1'), dict(INITIAL_PENDING='android')):
+            check('fastboot', 1, [], **env)
+        for target in ('macos', 'linux', 'android', 'menu', 'ubuntu'):
+            canonical = 'linux' if target == 'ubuntu' else target
+            check(target, 0, ['request-next=' + canonical], '--no-reboot')
+        check('android', 1, ['request-next=android', 'request-next=none'], FAIL_REBOOT='1')
+        check('unknown', 2, [], '--no-reboot')
+        check('fastboot', 2, [], '--invalid')
+        self.assertEqual(self.run_switch('next', 'fastboot', '--no-reboot', check=False).returncode, 2)
+
+    def test_macos_reboot_failure_closed_stderr(self):
+        exe = self.build_darwin()
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, 'wb') as stderr:
+            result = subprocess.run([exe, 'next', 'fastboot'], stderr=stderr,
+                                    stdout=subprocess.PIPE, text=True,
+                                    env=dict(os.environ, TEST_WRITE='1', FAIL_REBOOT='1'))
+        self.assertEqual(result.stdout.splitlines(),
+                         ['request-next=fastboot', 'reboot', 'request-next=none'])
+        self.assertEqual(result.returncode, 1)
+
+    def test_macos_ota_status(self):
+        exe = self.build_darwin()
 
         def run(*extra, **env):
             return subprocess.run([exe, '--ota-status', *extra], env={**os.environ, **env},

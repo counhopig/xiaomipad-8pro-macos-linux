@@ -181,6 +181,6 @@ Flashing clears success. Complete stock Android setup and repeat the ADB checks 
 
 ### Switching across systems
 
-Standalone `boot` and `desktop` default to a 300-second reset. `--reset-after 0` enables continuous operation with a 180-second WindowServer guard and is used internally by bundle. Only with authorization use `boot-switch next android --no-reboot` on macOS for one boot. macOS offers `--ota-status`, Linux offers `list` and `default`. Choose Fastboot in PianoStatus. It is unavailable in `boot-switch next`.
+Standalone `boot` and `desktop` default to a 300-second reset. `--reset-after 0` enables continuous operation with a 180-second WindowServer guard and is used internally by bundle. Only with authorization use `boot-switch next android --no-reboot` on macOS for one boot. macOS offers `--ota-status`, Linux offers `list` and `default`. On macOS, use PianoStatus or `sudo boot-switch next fastboot` to restart into Fastboot. Add `--no-reboot` to set the next target without restarting.
 
 PianoStatus can request one boot after confirmation. After a cancelled or failed restart, reopen the panel. If Next Boot still shows a target, select Cancel and verify clearance. This leaves the default unchanged. UniXNU defaults to macOS. Choosing Android during the countdown requests one Android boot on the same slot. Verify it through ADB after Android starts.

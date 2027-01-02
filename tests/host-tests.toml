@@ -1469,6 +1469,27 @@ paths = ["drivers/common/boot-mailbox/", "boot/stage0/handoff.h"]
 run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/common/boot-mailbox/tests/inventory.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "boot-mailbox-fastboot"
+paths = [
+  "drivers/common/boot-mailbox/", "drivers/common/privilege/",
+  "kernel/patches/xnu-12377.121.6/sm8750/k27/0069-k27-piano-psci-halt-restart-and-power-off-through-PSCI-the-guard-keeps-a-started-restart-s-reason.patch",
+  "kernel/patches/xnu-12377.121.6/local/arm64-read-boot-guard-in-kernel.patch",
+]
+run = '''
+patches="$PWD/kernel/patches/xnu-12377.121.6"
+guard="$patches/local/arm64-read-boot-guard-in-kernel.patch"
+grep -Fxq '+_sm8750_prepare_fastboot' "$guard" || exit 1
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_halt_policy.h "$patches"/sm8750/k27/0069-*.patch
+sed -n '/^+sm8750_prepare_fastboot(void)/,/^+}/s/^+//p' "$guard" > "$OUT/prepare.inc"
+sed -n '/^IOReturn PianoBootMailbox::setProperties(/,/^}/p' drivers/common/boot-mailbox/PianoBootMailbox.cpp > "$OUT/setter.inc"
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -Idrivers/common/privilege/tests/host -I"$OUT" -I"$OUT/xnu/osfmk/arm64" \
+  drivers/common/boot-mailbox/tests/fastboot.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "boot-switch"
 paths = ["drivers/common/boot-mailbox/BootEvidence.h", "tools/boot-switch/", "boot/menu/", "boot/stage0/", "boards/piano/board.toml", "tests/boot/", "kernel/patches/xnu-12377.121.6/series", "kernel/patches/xnu-12377.121.6/local/arm64-read-boot-guard-in-kernel.patch"]
 run = "python3 tests/boot/test_boot_switch.py"
@@ -2177,8 +2198,11 @@ paths = [
 ]
 run = '''
 git init -q "$OUT/xnu"
-git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_halt_policy.h \
-  "$PWD/kernel/patches/xnu-12377.121.6/sm8750/k27/0069-k27-piano-psci-halt-restart-and-power-off-through-PSCI-the-guard-keeps-a-started-restart-s-reason.patch"
+halt_patch="$PWD/kernel/patches/xnu-12377.121.6/sm8750/k27/0069-k27-piano-psci-halt-restart-and-power-off-through-PSCI-the-guard-keeps-a-started-restart-s-reason.patch"
+# Permit the kernel caller while retaining root-only user writes.
+grep -F -A1 '+SYSCTL_PROC(_machdep, OID_AUTO, sm8750_restart_started,' "$halt_patch" |
+  grep -Fxq '+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,' || exit 1
+git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_halt_policy.h "$halt_patch"
 git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_orderly_policy.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-restore-normal-restart-reason-on-orderly-reboot.patch"
 ! grep -q 'piano-boot-guard-orderly' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-restore-normal-restart-reason-on-orderly-reboot.patch" || exit 1
