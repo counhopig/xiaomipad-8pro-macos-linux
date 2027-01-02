@@ -3,6 +3,8 @@
 #include "PianoFingerprint.h"
 
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include "PianoFingerprintMesa.h"
 #include <Sm8750PowerContract.h>
 #include <Sm8750RpmhAbi.h>
 #include <CmdDb.h>
@@ -122,6 +124,10 @@ bool PianoFingerprint::startHardware(IOService *provider) {
     setProperty("PianoFingerprintSensor", "Goodix gf3656zs1");
     setProperty("PianoFingerprintRail", "vreg_l9b_3p3");
     setProperty("PianoFingerprintIrqMode", "TLMM raw latch poll");
+    if (sm8750bio::native(PE_boot_args())) {
+        expiry_ = thread_call_allocate(expireReceipt, this);
+        if (expiry_) mesa_ = publishMesa(PE_boot_args());
+    }
     registerService();
     return true;
 }
@@ -144,10 +150,17 @@ void PianoFingerprint::stop(IOService *provider) {
         qtee_.shutdown();
         qtee_.releasePreallocatedTaBuffer();
     }
+    if (expiry_) thread_call_cancel_wait(expiry_);
+    detachMesa(mesa_);
     IOService::stop(provider);
 }
 
 void PianoFingerprint::free() {
+    detachMesa(mesa_);
+    if (expiry_) {
+        thread_call_cancel_wait(expiry_);
+        thread_call_free(expiry_);
+    }
     if (powerCall_) thread_call_free(powerCall_);
     if (resetMap_) resetMap_->release();
     if (irqMap_) irqMap_->release();
@@ -189,6 +202,7 @@ bool PianoFingerprint::restoreSensor(bool pulse) {
 }
 
 void PianoFingerprint::parkSensor() {
+    bio_.clear();
     sleepArmed_ = false;
     if (powered_) {
         pins_.disarm(io_);
@@ -210,6 +224,7 @@ void PianoFingerprint::parkSensor() {
 
 void PianoFingerprint::applyPower(bool on) {
     Lock pins(pinsLock_);
+    if (!on) bio_.clear();
     systemOn_ = on;
     if (!on && !stopping_ && sleepWake_ && owner_ && powered_ && sensorReady_ && qtee_.controller()) {
         if (!sleepArmed_) pins_.rearm(io_);
@@ -374,6 +389,52 @@ void PianoFingerprint::fillInfo(PianoFpInfo &out) {
            powerError_, 0};
 }
 
+void PianoFingerprint::expireReceipt(thread_call_param_t context, thread_call_param_t) {
+    auto *self = static_cast<PianoFingerprint *>(context);
+    Lock lock(self->sessionLock_);
+    auto &bio = self->bio_;
+    if (bio.stage == Bio::Matched && sm8750irq::nowMs() - bio.issued >= Bio::kReceiptMs) bio.clear();
+}
+
+bool pianofp::Bio::aks(sm8750bio::Event &event) {
+    auto *match = IOService::serviceMatching("AppleKeyStore");
+    if (!match) return false;
+    auto *it = IOService::getMatchingServices(match);
+    match->release();
+    if (!it) return false;
+    auto *store = OSDynamicCast(IOService, it->getNextObject());
+    const bool ok = store && store->callPlatformFunction("pianoAksBioUnlocked", true, &event, nullptr,
+                                                        nullptr, nullptr) == kIOReturnSuccess;
+    it->release();
+    return ok;
+}
+
+IOReturn PianoFingerprint::send(const PianoFpSendRequestData &req, PianoFpSendResponse &out) {
+    if (!mesa_) return qtee_.send(req, out, nullptr);
+    bio_.begin(req.command, generation_, Bio::aks);
+    const bool pending = bio_.stage == Bio::Identifying;
+    const auto rc = qtee_.send(req, out, &bio_);
+    const bool success = rc == kIOReturnSuccess && out.payloadBytes == req.payloadBytes &&
+                         out.qtee.ready && !out.qtee.scmStatus && !out.qtee.qteeResult &&
+                         !out.refusalStatus && qtee_.controller() &&
+                         (!out.commandStatus || req.command == PianoFpServiceIrq);
+    using Action = sm8750bio::Action;
+    if (!success || generation_ != bio_.generation) {
+        bio_.clear();
+    } else if (pending && bio_.stage == Bio::Matched) {
+        uint64_t deadline;
+        clock_interval_to_deadline(Bio::kReceiptMs, NSEC_PER_MSEC, &deadline);
+        thread_call_enter1_delayed(expiry_, nullptr, deadline);
+    } else if (req.command == PianoFpDbSave && bio_.stage == Bio::Finished) {
+        bio_.event.action = Action::Bind;
+        // A replacement revoked its old session before the TA call. Never
+        // refresh that session here or silently inherit its password grant.
+        if (Bio::aks(bio_.event)) out.bindingStatus = PianoFpBindingBound;
+        bio_.clear();
+    }
+    return rc;
+}
+
 IOReturn PianoFingerprint::method(PianoFingerprintUserClient *client, uint32_t selector, const void *in, void *out) {
     if (selector == PianoFpIrqWait || selector == PianoFpIrqRearm)
         return irqMethod(client, selector, static_cast<const PianoFpIrqWaitRequest *>(in), *static_cast<PianoFpIrqStatus *>(out));
@@ -387,6 +448,17 @@ IOReturn PianoFingerprint::method(PianoFingerprintUserClient *client, uint32_t s
             return kIOReturnNotReady;
     }
     IOReturn result = kIOReturnSuccess;
+    if (selector == PianoFpArmBioUnlock) {
+        if (!mesa_) return kIOReturnUnsupported;
+        sm8750bio::Event event{};
+        wire::ScopedWipe<sm8750bio::Event> wipeEvent{event};
+        if (!bio_.consume(*static_cast<const PianoFpBioRequest *>(in), generation_, sm8750irq::nowMs(), event) ||
+            !sensorReady_ || !qtee_.controller() || !qtee_.status().ready || !Bio::aks(event))
+            return kIOReturnNotPermitted;
+        return kIOReturnSuccess;
+    }
+    if (selector == PianoFpReset || selector == PianoFpLoadTa || selector == PianoFpUnloadTa ||
+        selector == PianoFpQteeInit) bio_.clear();
     switch (selector) {
         case PianoFpGetInfo:
             fillInfo(*static_cast<PianoFpInfo *>(out));
@@ -408,7 +480,7 @@ IOReturn PianoFingerprint::method(PianoFingerprintUserClient *client, uint32_t s
             break;
         case PianoFpSendRequest:
             if (!sensorReady_) return kIOReturnNotReady;
-            result = qtee_.send(*static_cast<const PianoFpSendRequestData *>(in), *static_cast<PianoFpSendResponse *>(out));
+            result = send(*static_cast<const PianoFpSendRequestData *>(in), *static_cast<PianoFpSendResponse *>(out));
             break;
         case PianoFpConfigureStorage:
             result = qtee_.configure(*static_cast<const PianoFpStorageConfig *>(in));

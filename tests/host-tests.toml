@@ -27,15 +27,21 @@ run = "python3 -m unittest discover -s tests/collection"
 
 [[test]]
 name = "piano-fingerprint"
-paths = ["drivers/board/piano/fingerprint/", "drivers/common/irq/Sm8750Irq.h", "drivers/common/include/Sm8750ExtraRam.h"]
+paths = ["drivers/board/piano/fingerprint/", "drivers/common/irq/Sm8750Irq.h", "drivers/common/include/Sm8750ExtraRam.h", "drivers/common/include/Sm8750Bio.h"]
 run = '''
 # Compile the production lock, power and wait methods against the host IOKit fixture.
 sed -n '/^constexpr uint32_t kPollIdlePeriodMs/,/^};/p
         /^bool PianoFingerprint::restoreSensor/,/^IOReturn PianoFingerprint::newUserClient/{ /^IOReturn PianoFingerprint::newUserClient/!p; }
-        /^void PianoFingerprint::fillIrq/,/^IOReturn PianoFingerprint::reset(/{ /^IOReturn PianoFingerprint::reset(/!p; }' \
+        /^void PianoFingerprint::releaseClient/,/^IOReturn PianoFingerprint::reset(/{ p; }
+        /^IOReturn PianoFingerprint::reset(/,/^}/{ /^IOReturn PianoFingerprint::reset(/!p; }
+        /^void PianoFingerprint::expireReceipt/,/^}/p
+        /^IOReturn PianoFingerprint::send(/,$p' \
     drivers/board/piano/fingerprint/PianoFingerprint.cpp > "$OUT/FingerprintMethods.inc"
 # Exercise QTEE descriptor ownership with host IOKit and SCM stand-ins.
 fp=drivers/board/piano/fingerprint
+sed -n '/^namespace {/,/^} \/\/ namespace/p; /^IOReturn PianoFingerprintUserClient::externalMethod/,$p' \
+    "$fp/PianoFingerprintUserClient.cpp" > "$OUT/FingerprintClient.inc"
+sed -n '/^IOReturn Qtee::send(/,/^}/p' "$fp/PianoFingerprintQtee.cpp" > "$OUT/FingerprintSend.inc"
 sed -n '/^class Qtee {/,/^};/{ s/^private:/public:/; p; }' "$fp/PianoFingerprintQtee.h" > "$OUT/Qtee.inc"
 sed -n '/^bool Qtee::reserve(/,/^Qtee::Region \*Qtee::makeObject/{ /makeObject/!p; }
         /^void Qtee::shutdown()/,/^}/p
@@ -168,7 +174,7 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 
 [[test]]
 name = "platform-keystore"
-paths = ["drivers/common/platform/"]
+paths = ["drivers/common/platform/", "drivers/common/include/Sm8750Bio.h"]
 run = '''
 mkdir -p "$OUT/host/IOKit" "$OUT/host/kern" "$OUT/host/libkern/c++" "$OUT/host/libkern/crypto" "$OUT/host/mach" "$OUT/host/sys"
 for h in IOKit/IODeviceTreeSupport.h IOKit/IOLib.h IOKit/IOLocks.h IOKit/IOMemoryDescriptor.h IOKit/IOService.h IOKit/IOUserClient.h kern/clock.h kern/thread_call.h libkern/c++/OSBoolean.h libkern/c++/OSData.h libkern/copyio.h libkern/crypto/sha2.h mach/mach_time.h sys/codesign.h sys/dirent.h sys/fcntl.h sys/kauth.h sys/random.h sys/uio.h sys/vnode.h; do

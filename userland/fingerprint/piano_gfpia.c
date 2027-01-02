@@ -82,6 +82,7 @@ static GfResult send(GfEngine *e, uint32_t command, uint8_t *p, uint32_t size) {
         e->ready = false;
         return GF_STALE;
     }
+    if (command == PianoFpDbSave && !output.commandStatus) e->binding_status = output.bindingStatus;
     return GF_OK;
 }
 static GfResult command(GfEngine *e, uint32_t id, uint8_t *p, uint32_t size) {
@@ -490,6 +491,7 @@ static GfResult finish_operation(GfEngine *e, GfResult r) {
 }
 GfResult gf_enroll(GfEngine *e, unsigned timeout, GfContinue go, GfProgress progress,
                    void *ctx, GfFinger *id) {
+    e->binding_status = PianoFpBindingNone;
     GfFinger listed[GF_MAX_FINGERS];
     size_t count;
     GfResult r = gf_cancel(e);

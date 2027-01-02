@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: mccding/Snapdragon8Elite-Hackintosh PR #18 e28f14af drivers/PianoFingerprint/tests/fingerprint_host.cpp
 #include "../PianoFingerprintGpio.h"
+#include "../PianoFingerprintBio.h"
 #include "../PianoFingerprintListeners.h"
 #include "../PianoFingerprintMemory.h"
 
 #include <array>
 #include <cassert>
+#include <cerrno>
 #include <cstdio>
 #include <vector>
 #include <functional>
@@ -14,6 +16,19 @@
 namespace sm8750irq {
 static uint64_t clockMs;
 static uint64_t nowMs() { return clockMs; }
+}
+
+static unsigned bindings, unlocks;
+static bool allowBind;
+bool pianofp::Bio::aks(sm8750bio::Event &e) {
+    using sm8750bio::Action;
+    if (e.action == Action::Begin) { e.uid = 501; e.session = 9; }
+    if (e.action == Action::Bind) { ++bindings; return allowBind; }
+    if (e.action == Action::Unlock) {
+        assert(e.authenticator == 19 && e.session == 9);
+        ++unlocks;
+    }
+    return true;
 }
 
 namespace {
@@ -26,11 +41,11 @@ static_assert(sizeof(PianoFpInfo) == 64);
 static_assert(sizeof(PianoFpResetRequest) == 8 && sizeof(PianoFpIrqWaitRequest) == 8 && sizeof(PianoFpIrqStatus) == 16);
 static_assert(sizeof(PianoFpQteeStatus) == 24);
 static_assert(sizeof(PianoFpLoadRequest) == 16 && sizeof(PianoFpLoadResponse) == 32);
-static_assert(sizeof(PianoFpSendRequestData) == 32 && sizeof(PianoFpSendResponse) == 96);
+static_assert(sizeof(PianoFpSendRequestData) == 32 && sizeof(PianoFpSendResponse) == 100 && offsetof(PianoFpSendResponse, bindingStatus) == 96);
 static_assert(sizeof(PianoFpStorageConfig) == 264 && offsetof(PianoFpStorageConfig, root) == 8);
 static_assert(offsetof(PianoFpSendRequestData, command) == 24 && offsetof(PianoFpSendResponse, remaining) == 40);
 static_assert(offsetof(PianoFpLoadResponse, controller) == 24 && offsetof(PianoFpInfo, irqCount) == 20);
-static_assert(PianoFpGetInfo == 0 && PianoFpConfigureStorage == 8 && PianoFpUnloadTa == 9 && PianoFpSelectorCount == 10);
+static_assert(PianoFpGetInfo == 0 && PianoFpConfigureStorage == 8 && PianoFpUnloadTa == 9 && PianoFpArmBioUnlock == 10 && PianoFpSelectorCount == 11);
 
 void testSmcRetry() {
     constexpr auto request = w::invoke(0x1000, 0x2000);
@@ -359,6 +374,7 @@ struct MockPins {
 };
 
 #include "power_wait.h"
+#include "dispatch.h"
 
 void testGpio() {
     assert(fingerprintBootMode(nullptr) == 0 && fingerprintBootMode("piano-fp") == 0);
@@ -410,8 +426,9 @@ int main() {
     testFs();
     testGpfsAndTime();
     testGpio();
+    testDispatch();
     testSleepDuringWait(false);
     testSleepDuringWait(true);
     testFingerprintWake();
-    puts("PianoFingerprint host tests: PASS (wire, callbacks, storage paths, FS/GPFS/Time, GPIO, ABI)");
+    puts("PianoFingerprint host tests: PASS (wire, callbacks, storage paths, FS/GPFS/Time, GPIO, ABI, native dispatch)");
 }

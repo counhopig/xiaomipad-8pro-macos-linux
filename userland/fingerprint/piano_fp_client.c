@@ -3,6 +3,7 @@
 #include "piano_fp_client.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -28,6 +29,12 @@ static int32_t call(void *ctx, uint32_t selector, const void *in, size_t in_size
     PianoFpClient *client = ctx;
     size_t size = out_size;
     kern_return_t r = IOConnectCallStructMethod(client->connection, selector, in, in_size, out, &size);
+    // Legacy ABI 2 returns only the TA result. Never replay a completed command.
+    if (r == KERN_SUCCESS && selector == PianoFpSendRequest && out &&
+        out_size == sizeof(PianoFpSendResponse) && size == offsetof(PianoFpSendResponse, bindingStatus)) {
+        ((PianoFpSendResponse *)out)->bindingStatus = PianoFpBindingNone;
+        return KERN_SUCCESS;
+    }
     return r == KERN_SUCCESS && size != out_size ? kIOReturnBadMessageID : r;
 }
 static GfAssetResult read_asset(void *ctx, const char *relative, uint32_t limit, uint8_t **out, uint32_t *bytes) {

@@ -5,9 +5,29 @@
 using IOReturn = int;
 using thread_call_param_t = void *;
 struct IOService {};
-struct PianoFingerprintUserClient {};
 enum { kIOReturnSuccess, kIOReturnOffline, kIOReturnNotReady, kIOReturnBadArgument,
-       kIOReturnAborted, kIOReturnNotFound, THREAD_INTERRUPTIBLE, THREAD_INTERRUPTED };
+       kIOReturnAborted, kIOReturnNotFound, THREAD_INTERRUPTIBLE, THREAD_INTERRUPTED,
+       kIOReturnNotPrivileged, kIOReturnUnsupported, kIOClientPrivilegeAdministrator,
+       kIOReturnNoMemory, kIOReturnVMError, kIOReturnNotPermitted };
+struct PianoFingerprint;
+using task_t = int;
+using OSObject = void;
+using IOExternalMethodDispatch = void;
+struct IOExternalMethodArguments {
+    unsigned scalarInputCount, scalarOutputCount, asyncWakePort;
+    void *structureInputDescriptor, *structureOutputDescriptor;
+    unsigned structureInputSize, structureOutputSize;
+    void *structureInput, *structureOutput;
+};
+struct PianoFingerprintUserClient {
+    task_t task_ = 1;
+    inline static bool root = false;
+    PianoFingerprint *service_ = nullptr;
+    bool isInactive() { return false; }
+    task_t current_task() { return 1; }
+    static int clientHasPrivilege(int, int) { return root ? kIOReturnSuccess : kIOReturnNotPrivileged; }
+    int externalMethod(uint32_t, IOExternalMethodArguments *, void *, void *, void *);
+};
 namespace sm8750power { constexpr int kOn = 1, kAckNow = 0; }
 
 struct IOLock {
@@ -57,6 +77,8 @@ int rpmhWriteActive(const uint32_t *, const uint32_t *values, unsigned n) {
     return 0;
 }
 
+#include "transport.h"
+
 struct PianoFingerprint {
     IOLock session, pins;
     IOLock *sessionLock_ = &session, *pinsLock_ = &pins;
@@ -67,12 +89,16 @@ struct PianoFingerprint {
         unsigned reads = 0;
         uint32_t readIrq(uint32_t reg) { ++reads; return MockPins::readIrq(reg); }
     } io_;
-    struct {
-        unsigned invalidations = 0;
-        bool ready = true;
-        uint32_t controller() const { return ready ? 1 : 0; }
-        void invalidateController() { ++invalidations; }
-    } qtee_;
+    Qtee qtee_;
+    bool mesa_ = false;
+    uint64_t expiry_ = 0;
+    void releaseClient(PianoFingerprintUserClient *);
+    IOReturn reset(const PianoFpResetRequest &, PianoFpIrqStatus &);
+    void fillInfo(PianoFpInfo &) { assert(false); }
+    static void expireReceipt(void *, void *);
+    IOReturn send(const PianoFpSendRequestData &, PianoFpSendResponse &);
+    IOReturn method(PianoFingerprintUserClient *, uint32_t, const void *, void *);
+    pianofp::Bio bio_;
     uint32_t generation_ = 0, rail_ = 0;
     int powerError_ = 0;
     bool powered_ = false, railVoted_ = false, sensorReady_ = false;
@@ -90,6 +116,7 @@ struct PianoFingerprint {
 };
 
 #include <FingerprintMethods.inc>
+#include <FingerprintClient.inc>
 
 void testSleepDuringWait(bool busy) {
     PianoFingerprint d;
