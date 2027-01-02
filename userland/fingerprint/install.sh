@@ -1,5 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
+set -eu
 source "$(dirname "$0")/package.sh"
 [[ $# == 4 ]] || die 'Usage: install.sh USER BUILD_DIR ASSETS_DIR none|sudo'
 account=$1

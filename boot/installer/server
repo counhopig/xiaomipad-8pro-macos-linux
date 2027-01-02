@@ -1,10 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-2-Clause-Patent
+set -eu
 # Commands originate from the local host installer. Each response is framed;
 # failures stop that transaction, and never trigger a write retry.
 export PATH=/bin LC_ALL=C
 # The session deadline in init counts from the last of these marks: the uptime when a command starts and
-# when it ends.
+# when it ends. A failed activity mark must not interrupt a frame.
 mark() { { read -r up _ </proc/uptime && echo "${up%.*}" >/run/installer-active; } 2>/dev/null; }
 # The first complete frame takes ownership through disconnect. The latch
 # prevents the UI taking over between commands or during a host reconnect.
@@ -28,16 +29,16 @@ claim() {
 while IFS=' ' read -r token command; do
     case "$token" in
         I[0-9]*)
-            mark
+            mark || :
             printf '\nBEGIN %s\n' "$token"
             if claim "$command"; then
-                /bin/sh -c "$command"
-                result=$?
+                result=0
+                /bin/sh -c "$command" || result=$?
             else
                 printf 'Tablet installer busy. Retry after it finishes.\n'
                 result=75
             fi
-            mark
+            mark || :
             printf '\nEND %s %s\n' "$token" "$result"
             ;;
     esac
