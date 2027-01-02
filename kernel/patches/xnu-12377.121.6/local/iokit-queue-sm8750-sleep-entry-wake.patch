@@ -7,13 +7,15 @@ The s2idle driver veto opens only when power children are notified.
 Publish actual entry to policy and serialize earlier wake requests with
 power transitions. Retain the existing veto for the child handoff.
 Balance priority notifications and retire the outstanding reply timer.
+Send WillNotSleep only to powerd on a confirmed user revert or
+pre-suspend graphics recovery. Preserve the real wake clock.
 
 Reference: mccding/Snapdragon8Elite-Hackintosh b4729f49 (MIT).
 Use the local power event queue instead of waiting for a gate in the
 input callback. The existing driver cancellation interface is unchanged.
 
 diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
-index 5b10f06..c091027 100644
+index 5b10f06..be0dc34 100644
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
 @@ -194,7 +194,9 @@ enum {
@@ -27,19 +29,20 @@ index 5b10f06..c091027 100644
  };
  
  // For evaluatePolicy()
-@@ -533,6 +535,11 @@ static IOPMrootDomain * gRootDomain;
+@@ -533,6 +535,12 @@ static IOPMrootDomain * gRootDomain;
  #if defined(XNU_VM_GUEST) && defined(__arm64__)
  /* piano (k27 0062): suspend-to-idle (osfmk/arm64/sm8750_pm.c, UniXNU-piano docs/power.md) */
  extern "C" bool sm8750_sleep_enabled(void);
 +// PM gate only, except for the handoff to willNotifyPowerChildren.
 +static uint64_t sm8750SleepEnterMs;
 +static bool sm8750PriorityNotified;
++static bool sm8750WillSleepOutstanding;
 +static bool sm8750WakePending;
 +static constexpr UInt32 kSm8750SleepEntry = iokit_vendor_specific_msg(0x875);
  extern "C" int sm8750_s2idle_last_reason(void);
  extern "C" const char *sm8750_s2idle_reason_name(int reason);
  extern "C" void sm8750_sleep_system_up(void (*request_sleep)(void));
-@@ -4033,8 +4040,12 @@ IOPMrootDomain::tellChangeUp( unsigned long stateNum )
+@@ -4033,8 +4041,12 @@ IOPMrootDomain::tellChangeUp( unsigned long stateNum )
  			NULL, NULL, NULL);
  
  		if (getPowerState() == ON_STATE) {
@@ -54,7 +57,24 @@ index 5b10f06..c091027 100644
  				// rdar://problem/50363791
  				// If system is in dark wake and sleep is cancelled, do not
  				// send SystemWillPowerOn/HasPoweredOn messages to kernel
-@@ -4054,6 +4065,9 @@ IOPMrootDomain::tellChangeUp( unsigned long stateNum )
+@@ -4048,12 +4060,26 @@ IOPMrootDomain::tellChangeUp( unsigned long stateNum )
+ 				_systemMessageClientMask &= ~kSystemMessageClientKernel;
+ 			}
+ 
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++			// A revert after WillSleep skips sleepKernel(). Balance powerd
++			// before restoring capabilities. Its capability notifier filters
++			// out the legacy WillPowerOn/HasPoweredOn pair.
++			if (sm8750WillSleepOutstanding && __atomic_load_n(&sm8750WakePending, __ATOMIC_ACQUIRE) &&
++			    systemCapabilityNotifier && !clamshellClosed && !systemShutdown && !gWillShutdown &&
++			    checkSystemCanSustainFullWake()) {
++				sm8750WillSleepOutstanding = false;
++				messageClient(kIOMessageSystemWillNotSleep, systemCapabilityNotifier.get(), NULL);
++			}
++#endif
+ 			systemDidNotSleep();
+ 			tellClients( kIOMessageSystemWillPowerOn );
+ 		}
  
  		tracePoint( kIOPMTracePointWakeApplications );
  		tellClients( kIOMessageSystemHasPoweredOn );
@@ -64,7 +84,7 @@ index 5b10f06..c091027 100644
  	} else if (stateNum == AOT_STATE) {
  		if (getPowerState() == AOT_STATE) {
  			// Sleep was cancelled by idle cancel or revert
-@@ -4556,6 +4570,9 @@ IOPMrootDomain::willNotifyPowerChildren( IOPMPowerStateIndex newPowerState )
+@@ -4556,6 +4582,9 @@ IOPMrootDomain::willNotifyPowerChildren( IOPMPowerStateIndex newPowerState )
  #if defined(XNU_VM_GUEST) && defined(__arm64__)
  		/* piano (k27 0064): the drivers go down next; from here until the freeze one of them may cancel this suspend */
  		sm8750_s2idle_cancel_window(true, lastSleepReason == kIOPMSleepReasonClamshell);
@@ -74,7 +94,24 @@ index 5b10f06..c091027 100644
  		if (!clamshellClosed) {
  			sm8750_s2idle_lid_opened();
  		}
-@@ -6845,6 +6862,27 @@ IOPMrootDomain::handleOurPowerChangeStart(
+@@ -6693,6 +6722,16 @@ IOPMrootDomain::handleOurPowerChangeStart(
+ 	if (kSystemTransitionCapability == _systemTransitionType) {
+ 		// Dark to Full transition.
+ 		if (CAP_GAIN(kIOPMSystemCapabilityGraphics)) {
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++			// If graphics loss completed, promotion bypasses tellChangeUp.
++			// A completed sleep or revert already retired the entry token.
++			if (sm8750WillSleepOutstanding && __atomic_load_n(&sm8750WakePending, __ATOMIC_ACQUIRE) &&
++			    systemCapabilityNotifier && !clamshellClosed && !systemShutdown && !gWillShutdown &&
++			    checkSystemCanSustainFullWake()) {
++				sm8750WillSleepOutstanding = false;
++				messageClient(kIOMessageSystemWillNotSleep, systemCapabilityNotifier.get(), NULL);
++			}
++#endif
+ 			tracePoint( kIOPMTracePointDarkWakeExit );
+ 
+ #if defined(XNU_TARGET_OS_OSX)
+@@ -6845,6 +6884,27 @@ IOPMrootDomain::handleOurPowerChangeStart(
  
  	if ((kSystemTransitionNone != _systemTransitionType) &&
  	    (kSystemTransitionNewCapClient != _systemTransitionType)) {
@@ -102,7 +139,7 @@ index 5b10f06..c091027 100644
  		_systemStateGeneration++;
  		systemDarkWake = false;
  
-@@ -7060,6 +7098,15 @@ IOPMrootDomain::handleOurPowerChangeDone(
+@@ -7060,6 +7120,16 @@ IOPMrootDomain::handleOurPowerChangeDone(
  			darkWakeCnt++;
  		}
  
@@ -110,6 +147,7 @@ index 5b10f06..c091027 100644
 +		if (sm8750SleepEnterMs && ((changeFlags & kIOPMNotDone) ||
 +		    (_pendingCapability & kIOPMSystemCapabilityGraphics) ||
 +		    _systemTransitionType == kSystemTransitionSleep)) {
++			sm8750WillSleepOutstanding = false;
 +			sm8750SleepEnterMs = 0;
 +			__atomic_store_n(&sm8750WakePending, false, __ATOMIC_RELEASE);
 +			messageClients(kSm8750SleepEntry, NULL);
@@ -118,7 +156,21 @@ index 5b10f06..c091027 100644
  		// Update current system capability.
  		if (_currentCapability != _pendingCapability) {
  			_currentCapability = _pendingCapability;
-@@ -7646,6 +7693,11 @@ IOPMrootDomain::systemMessageFilter(
+@@ -7636,6 +7706,13 @@ IOPMrootDomain::systemMessageFilter(
+ 			}
+ 
+ 			allow = true;
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++			// Only an allowed legacy app notification needs balancing.
++			// Keep it across graphics loss even if the next sleep masks apps.
++			if (sm8750SleepEnterMs && context->messageType == kIOMessageSystemWillSleep) {
++				sm8750WillSleepOutstanding = true;
++			}
++#endif
+ 
+ 			if (waitForReply) {
+ 				if (notifier->ackTimeoutCnt >= 3) {
+@@ -7646,6 +7723,11 @@ IOPMrootDomain::systemMessageFilter(
  			}
  		} else if ((context->notifyType == kNotifyPriority) &&
  		    (_systemMessageClientMask & kSystemMessageClientKernel)) {
@@ -130,7 +182,7 @@ index 5b10f06..c091027 100644
  			allow = true;
  		}
  
-@@ -8585,6 +8637,57 @@ IOPMrootDomain::dispatchPowerEvent(
+@@ -8585,6 +8667,57 @@ IOPMrootDomain::dispatchPowerEvent(
  		messageClients(kIOPMMessageFeatureChange, this);
  		break;
  
@@ -188,7 +240,7 @@ index 5b10f06..c091027 100644
  	case kPowerEventReceivedPowerNotification:
  		DMSG("power event %u args %p 0x%llx\n", event, OBFUSCATE(arg0), arg1);
  		handlePowerNotification((UInt32)(uintptr_t) arg0 );
-@@ -10051,6 +10154,20 @@ IOPMrootDomain::callPlatformFunction(
+@@ -10051,6 +10184,20 @@ IOPMrootDomain::callPlatformFunction(
  		return kIOReturnSuccess;
  	}
  #if defined(XNU_VM_GUEST) && defined(__arm64__)

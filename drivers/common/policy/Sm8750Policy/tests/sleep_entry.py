@@ -11,13 +11,24 @@ def block(start):
     return added[added.index(start):].split('#endif', 1)[0]
 
 
+# Exercise both added hooks in their source contexts, before the stock
+# capability rollback or graphics promotion can reach powerd.
+def balance_before(anchor):
+    hunk = patch.split(anchor, 1)[0].rsplit('@@', 1)[1]
+    code = hunk.rsplit('+#if defined(XNU_VM_GUEST)', 1)[1].split('+#endif')[0]
+    return '\n'.join(line[1:] for line in code.splitlines() if line.startswith('+'))
+
+
+revert = balance_before('systemDidNotSleep();')
+gain = balance_before('tracePoint( kIOPMTracePointDarkWakeExit );')
 policy = (Path(__file__).resolve().parents[1] / 'Sm8750Policy.cpp').read_text()
 drain = policy.split('    // gpio95 rising since', 1)[0].rsplit('    }\n', 1)[1]
 activity = policy.split('case Kind::userActive:', 1)[1].split('case Kind::thermalProfile:', 1)[0]
 dispatch = block('case kPowerEventSm8750DarkWake:')
 submit = block('else if (functionName && functionName->isEqualTo("sm8750-dark-wake"))')
 start = block('if (sm8750_sleep_enabled()')
-finish = block('if (sm8750SleepEnterMs &&')
+will_sleep = balance_before('if (waitForReply) {')
+finish = block('if (sm8750SleepEnterMs && ((changeFlags')
 print('''
 #include "Policy.h"
 #include <cassert>
@@ -29,7 +40,7 @@ constexpr unsigned kSystemTransitionCapability = 1, kSystemTransitionSleep = 2;
 constexpr unsigned kIOPMSystemCapabilityGraphics = 1, kIOPMNotDone = 2;
 constexpr unsigned kSm8750SleepEntry = 0x875, NSEC_PER_MSEC = 1000000;
 uint64_t sm8750SleepEnterMs, now, policyEntry;
-bool sm8750WakePending;
+bool sm8750WakePending, sm8750WillSleepOutstanding;
 bool enabled = true;
 bool sm8750_sleep_enabled() { return enabled; }
 bool CAP_LOSS(unsigned) { return true; }
@@ -39,6 +50,17 @@ void messageClients(unsigned, void *entry) { policyEntry = uintptr_t(entry); }
 
 void begin(unsigned _systemTransitionType) {
 ''', start, '''
+}
+constexpr unsigned powerd = 1, legacyApp = 2, kernel = 4;
+bool tellChangeDown(unsigned mask = powerd | legacyApp) {
+  // systemMessageFilter rejects powerd capability interest for legacy messages.
+  // Only an allowed kNotifyApps client reaches the patched filter hook.
+  if (!(mask & legacyApp)) return false;
+  constexpr unsigned kIOMessageSystemWillSleep = 1;
+  struct Interest { unsigned messageType; } app{kIOMessageSystemWillSleep};
+  auto *context = &app;
+''', will_sleep, '''
+  return true;
 }
 void done(unsigned _systemTransitionType, unsigned changeFlags, unsigned _pendingCapability) {
 ''', finish, '''
@@ -150,12 +172,14 @@ void hallOrder() {
 struct Gate {
   bool systemDarkWake = true, clamshellClosed = false, systemShutdown = false, gWillShutdown = false;
   bool lowBatteryCondition = false, thermalWarningState = false, thermalEmergencyState = false;
-  bool sustainable = true, darkWakeExit = false;
+  bool acAdaptorConnected = false, sustainable = true, darkWakeExit = false;
   unsigned _systemTransitionType = kSystemTransitionNone, fullWakeReason = kFullWakeReasonNone;
   unsigned caps = kIOPMSystemCapabilityCPU, lastSleepReason = kIOPMSleepReasonIdle;
   unsigned promotions = 0, cancels = 0, overrides = 0;
   bool CAP_CURRENT(unsigned bit) { return caps & bit; }
-  bool checkSystemCanSustainFullWake() { return sustainable; }
+  bool checkSystemCanSustainFullWake() {
+    return sustainable && (!clamshellClosed || acAdaptorConnected) && !lowBatteryCondition && !thermalWarningState && !thermalEmergencyState;
+  }
   void requestFullWake(unsigned reason) {
     assert(reason == kFullWakeReasonLocalUser);
     fullWakeReason = reason;
@@ -166,6 +190,28 @@ struct Gate {
   int getRUN_STATE() { return 0; }
   static constexpr int kCPSReasonSustainFullWake = 0;
   void changePowerStateWithOverrideTo(int, int) { ++overrides; }
+
+  // Model the observed powerd contract. A no-sleep notification retires
+  // the outstanding request without advancing the real wake clock.
+  uint64_t wake = 0x1ccc5191c, lastCall = 0;
+  unsigned resets = 0;
+  bool canLight() const { return lastCall <= wake; }
+  static constexpr unsigned kIOMessageSystemWillNotSleep = 1;
+  struct Notifier {
+    Notifier *get() { return this; }
+    explicit operator bool() const { return true; }
+  } systemCapabilityNotifier;
+  void messageClient(unsigned msg, Notifier *target, void *payload) {
+    assert(msg == kIOMessageSystemWillNotSleep && target == &systemCapabilityNotifier && !payload);
+    ++resets;
+    lastCall = 0;
+  }
+  void revertOn() {
+''', revert, '''
+  }
+  void gainGraphics() {
+''', gain, '''
+  }
 
   void drain() {
     void *arg0 = queue.arg0;
@@ -284,7 +330,156 @@ void stable() {
   Gate{}.expect(0);
 }
 
+void rapidPower() {
+  enum Phase { asking, losingGraphics, dark, sleeping };
+  for (auto power : {Power::external, Power::battery}) {
+    for (auto phase : {asking, losingGraphics, dark, sleeping}) {
+      Gate g;
+      g.lastSleepReason = kIOPMSleepReasonSoftware;
+      Inputs in;
+      in.screen = Screen::off;
+      in.lid = Lid::open;
+      in.sleepOn = true;
+      in.power = power;
+      IOService policy;
+      const Action key{Kind::userActive, kWakePowerKey, "power", 0};
+      const auto first = ++now;
+      for (unsigned delay : {684u, 120u}) {
+        ++now;
+        begin(kSystemTransitionCapability);
+        g._systemTransitionType = kSystemTransitionCapability;
+        g.caps = kIOPMSystemCapabilityCPU | kIOPMSystemCapabilityGraphics;
+        g.darkWakeExit = false;
+        g.fullWakeReason = kFullWakeReasonNone;
+        if (phase != asking) {
+          tellChangeDown();
+          g.lastCall = 0x1e74fad4c; // Software Sleep pid=-1, WillSleep at 13:20:15.138
+          assert(!g.canLight());
+        }
+        if (phase == dark || phase == sleeping) {
+          g.caps = kIOPMSystemCapabilityCPU;
+          done(kSystemTransitionCapability, 0, g.caps);
+          g._systemTransitionType = phase == dark ? kSystemTransitionNone : kSystemTransitionSleep;
+          if (phase == sleeping) {
+            begin(kSystemTransitionSleep);
+            assert(!tellChangeDown(powerd | kernel));
+            assert(sm8750WillSleepOutstanding); // earlier full-to-dark delivery
+          }
+        }
+        now += delay;
+        policy.perform({policyEntry, now, true}, in, key, true);
+        assert(queue.event == kPowerEventSm8750UserWake && queue.arg1 == policyEntry);
+        const auto overrides = g.overrides, resets = g.resets;
+        g.drain();
+        g.drain(); // duplicate edge
+        assert(g.overrides == overrides + 1 && sm8750WakePending);
+        if (phase == asking) {
+          // SyncTellClientsPowerDown uses stock tellNoChangeDown.
+          g.messageClient(Gate::kIOMessageSystemWillNotSleep, &g.systemCapabilityNotifier, nullptr);
+        } else if (phase == dark) {
+          assert(g.fullWakeReason == kFullWakeReasonLocalUser);
+          g.gainGraphics();
+        } else {
+          g.revertOn();
+        }
+        assert(!sm8750WillSleepOutstanding);
+        g.gainGraphics(); // before completion can retire the token
+        assert(g.canLight() && g.wake == 0x1ccc5191c && g.resets == resets + 1);
+        done(phase == sleeping ? kSystemTransitionSleep : kSystemTransitionCapability,
+             phase == dark ? 0 : kIOPMNotDone,
+             phase == dark ? g.caps | kIOPMSystemCapabilityGraphics : g.caps);
+        assert(!sm8750WakePending && !policyEntry);
+        if (phase == sleeping) g.gainGraphics(); // subsequent promotion must not reset twice
+        g.drain(); // retired token
+        assert(g.resets == resets + 1 && g.overrides == overrides + 1);
+      }
+      assert(now - first < 1000 && policy.submissions == 2);
+    }
+  }
+}
+
+void directSleep() {
+  Symbol early{"sm8750-user-wake"};
+  enum Phase { asking, masked, full };
+  for (auto phase : {asking, masked, full}) {
+    now = 1000;
+    begin(kSystemTransitionSleep);
+    Gate g;
+    g._systemTransitionType = kSystemTransitionSleep;
+    g.lastSleepReason = kIOPMSleepReasonIdle;
+    if (phase == full) g.caps |= kIOPMSystemCapabilityGraphics;
+    // Fresh wake with no prior graphics loss. Mirror the stock sleep mask.
+    const unsigned highest = g.caps;
+    unsigned mask = powerd | legacyApp | kernel;
+    if (!(g.caps & kIOPMSystemCapabilityGraphics)) mask &= ~legacyApp;
+    if (!(highest & kIOPMSystemCapabilityGraphics)) mask &= ~kernel;
+    const bool appWillSleep = phase != asking && tellChangeDown(mask);
+    assert(appWillSleep == (phase == full));
+    // Even with legacy apps masked, the capability reply may still be pending
+    // before priority notification. Cancel during that wait.
+    if (phase == masked) assert(mask == 1 && !appWillSleep);
+    const bool outstanding = sm8750WillSleepOutstanding;
+    assert(submit(&early, (void *)policyEntry, nullptr, nullptr) == kIOReturnSuccess);
+    g.drain();
+    assert(sm8750WakePending);
+    g.revertOn();
+    if (phase != asking)
+      printf("direct post-app mask=%u appWillSleep=%d outstanding=%d WillNotSleep=%u\\n",
+             mask, appWillSleep, outstanding, g.resets);
+    assert(outstanding == appWillSleep && g.resets == unsigned(appWillSleep));
+    done(kSystemTransitionSleep, kIOPMNotDone, 0);
+  }
+}
+
+void protectedSleep() {
+  now = 1000;
+  begin(kSystemTransitionCapability);
+  tellChangeDown();
+  Symbol early{"sm8750-user-wake"};
+  assert(submit(&early, (void *)policyEntry, nullptr, nullptr) == kIOReturnSuccess);
+  for (bool gain : {false, true}) {
+    for (bool ac : {false, true}) {
+      Gate g;
+      g.acAdaptorConnected = ac;
+      sm8750WakePending = false;
+      g.drain();
+      assert(sm8750WakePending && sm8750WillSleepOutstanding);
+      g.clamshellClosed = true;
+      if (gain) g.gainGraphics(); else g.revertOn();
+      assert(!g.resets);
+    }
+    for (auto flag : {&Gate::systemShutdown, &Gate::gWillShutdown, &Gate::lowBatteryCondition,
+                      &Gate::thermalWarningState, &Gate::thermalEmergencyState, &Gate::sustainable}) {
+      Gate g;
+      sm8750WakePending = false;
+      g.*flag = !(g.*flag);
+      g.expect(0);
+      g.*flag = !(g.*flag);
+      g.drain();
+      assert(sm8750WakePending && sm8750WillSleepOutstanding);
+      g.*flag = !(g.*flag);
+      if (gain) g.gainGraphics(); else g.revertOn();
+      assert(!g.resets);
+    }
+  }
+  sm8750WakePending = false;
+  Gate emergency;
+  emergency.lastSleepReason = 99;
+  emergency.expect(0);
+  Gate real;
+  real.drain();
+  assert(sm8750WakePending && sm8750WillSleepOutstanding);
+  done(kSystemTransitionSleep, 0, 0);
+  assert(!sm8750WillSleepOutstanding);
+  real.gainGraphics();
+  assert(!real.resets);
+}
+
 int main() {
+  rapidPower();
+  protectedSleep();
+  directSleep();
+  puts("sleep_entry: #321 rapid AC/battery cycles, late lid closure, direct ask and emergency exclusions passed");
   hallOrder();
   stable();
   using namespace sm8750policy;
