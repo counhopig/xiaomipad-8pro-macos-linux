@@ -18,6 +18,8 @@ static_assert(kModuleSerialLen <= mesawire::kMaxModuleSerialSize, "module serial
 
 // cmd 0x28 GetBiometrickitdInfo fixed payload size (0x17 B).
 inline constexpr size_t kBiometrickitdInfoSize = 0x17u;
+// Bounded table of cached catacomb_state_v1_t (8 B) user entries for cmd 0x3c.
+inline constexpr size_t kMaxCatacombStates = 8u;
 // Bounded prefix read covering the 8 B header and all read-only handshake inputs.
 inline constexpr size_t kMaxHandledInputSize = 256u;
 // Bounded stack output buffer for non-queue read-only handshake responses.
@@ -106,6 +108,16 @@ struct State {
     uint8_t lastMatchIdentity[mesawire::kIdentityV1Size] = {};
     uint8_t moduleSerial[mesawire::kMaxModuleSerialSize] = {};
     size_t moduleSerialLen = 0;
+    uint32_t cancelCount = 0;
+    mesawire::CatacombStateV1 catacombStates[kMaxCatacombStates] = {};
+    size_t catacombStateCount = 0;
+    bool noCatacombGlobal = false;
+    uint32_t lastNoCatacombUser = 0;
+    bool displayOn = false;
+    bool systemSleeping = false;
+    uint64_t lastWakeFromHibernation = 0;
+    uint16_t loggingState = 0;
+    bool xartAvailable = false;
 
     void initDefaults() {
         *this = {};
@@ -113,6 +125,30 @@ struct State {
         moduleSerialLen = kModuleSerialLen;
     }
 };
+
+inline void clearCatacombState(State &state, uint32_t userId) {
+    state.lastNoCatacombUser = userId;
+    if (userId == mesawire::kNoCatacombAllUsers) {
+        state.noCatacombGlobal = true;
+        mesawire::wipe(state.catacombStates, sizeof(state.catacombStates));
+        state.catacombStateCount = 0;
+        return;
+    }
+    const size_t count = state.catacombStateCount <= kMaxCatacombStates
+        ? state.catacombStateCount
+        : kMaxCatacombStates;
+    size_t kept = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (state.catacombStates[i].userId != userId) {
+            state.catacombStates[kept++] = state.catacombStates[i];
+        }
+    }
+    if (kept < kMaxCatacombStates) {
+        mesawire::wipe(&state.catacombStates[kept],
+                       (kMaxCatacombStates - kept) * sizeof(mesawire::CatacombStateV1));
+    }
+    state.catacombStateCount = kept;
+}
 
 struct DispatchOutput {
     Status status = Status::Offline;
@@ -227,6 +263,16 @@ inline DispatchOutput dispatchRequest(bool nativeEnabled, bool hasMesaEntitlemen
             res.status = Status::Ok;
             return res;
         }
+        case mesawire::kCmdCancel:
+            if (req.version != 1u) {
+                res.status = Status::BadArgument;
+                return res;
+            }
+            // Read-only stand-in has no active sensor op; keep queued notifications intact.
+            ++state.cancelCount;
+            res.outLen = 0;
+            res.status = Status::Ok;
+            return res;
         case mesawire::kCmdRequestMaxIdentityCount:
             if (!outBuf || outCap < 4u) {
                 res.status = Status::NoSpace;
@@ -243,6 +289,16 @@ inline DispatchOutput dispatchRequest(bool nativeEnabled, bool hasMesaEntitlemen
             }
             mesawire::put32(outBuf, state.provisioningState);
             res.outLen = 4u;
+            res.status = Status::Ok;
+            return res;
+        case mesawire::kCmdDisplayStatusChanged:
+            if (req.version != 1u) {
+                res.status = Status::BadArgument;
+                return res;
+            }
+            // 26C62 passes display state in header inValue (+0x06) with 0 B payload.
+            state.displayOn = (req.inValue != 0u);
+            res.outLen = 0;
             res.status = Status::Ok;
             return res;
         case mesawire::kCmdGetSensorCalibrationStatus:
@@ -321,6 +377,15 @@ inline DispatchOutput dispatchRequest(bool nativeEnabled, bool hasMesaEntitlemen
             res.outLen = 1u;
             res.status = Status::Ok;
             return res;
+        case mesawire::kCmdNoCatacomb:
+            if (req.version != 1u || payloadLen < 4u || payloadAvail < 4u) {
+                res.status = Status::BadArgument;
+                return res;
+            }
+            clearCatacombState(state, mesawire::get32(payload));
+            res.outLen = 0;
+            res.status = Status::Ok;
+            return res;
         case mesawire::kCmdGetSensorInfo:
             if (!outBuf || outCap < sizeof(mesawire::SensorInfoV1)) {
                 res.status = Status::NoSpace;
@@ -330,6 +395,43 @@ inline DispatchOutput dispatchRequest(bool nativeEnabled, bool hasMesaEntitlemen
             mesawire::put32(outBuf + 4u, uint32_t(sizeof(mesawire::SensorInfoV1)));
             mesawire::put32(outBuf + 8u, state.sensorState);
             res.outLen = sizeof(mesawire::SensorInfoV1);
+            res.status = Status::Ok;
+            return res;
+        case mesawire::kCmdGetCatacombState: {
+            if (req.version != 1u) {
+                res.status = Status::BadArgument;
+                return res;
+            }
+            const size_t count = state.catacombStateCount <= kMaxCatacombStates
+                ? state.catacombStateCount
+                : kMaxCatacombStates;
+            const size_t needed = count * sizeof(mesawire::CatacombStateV1);
+            const size_t minCap = needed > 0u ? needed : sizeof(mesawire::CatacombStateV1);
+            if (!outBuf || outCap < minCap) {
+                res.status = Status::NoSpace;
+                return res;
+            }
+            for (size_t i = 0; i < count; ++i) {
+                const size_t off = i * sizeof(mesawire::CatacombStateV1);
+                mesawire::put32(outBuf + off, state.catacombStates[i].state);
+                mesawire::put32(outBuf + off + 4u, state.catacombStates[i].userId);
+            }
+            res.outLen = needed;
+            res.status = Status::Ok;
+            return res;
+        }
+        case mesawire::kCmdIsXARTAvailable:
+            if (req.version != 1u) {
+                res.status = Status::BadArgument;
+                return res;
+            }
+            if (!outBuf || outCap < 1u) {
+                res.status = Status::NoSpace;
+                return res;
+            }
+            // Non-SEP platform has no hardware xART support unless explicitly configured.
+            outBuf[0] = state.xartAvailable ? 1u : 0u;
+            res.outLen = 1u;
             res.status = Status::Ok;
             return res;
         case mesawire::kCmdGetLastMatchEvent:
@@ -349,6 +451,19 @@ inline DispatchOutput dispatchRequest(bool nativeEnabled, bool hasMesaEntitlemen
             res.outLen = sizeof(mesawire::MatchEventV1);
             res.status = Status::Ok;
             return res;
+        case mesawire::kCmdGetLastWakeFromHibernation:
+            if (req.version != 1u) {
+                res.status = Status::BadArgument;
+                return res;
+            }
+            if (!outBuf || outCap < sizeof(uint64_t)) {
+                res.status = Status::NoSpace;
+                return res;
+            }
+            mesawire::put64(outBuf, state.lastWakeFromHibernation);
+            res.outLen = sizeof(uint64_t);
+            res.status = Status::Ok;
+            return res;
         case mesawire::kCmdGetBioDeviceList:
             res.outLen = 0;
             res.status = Status::Ok;
@@ -360,6 +475,27 @@ inline DispatchOutput dispatchRequest(bool nativeEnabled, bool hasMesaEntitlemen
             }
             outBuf[0] = state.sensorReady ? 1u : 0u;
             res.outLen = 1u;
+            res.status = Status::Ok;
+            return res;
+        case mesawire::kCmdSystemSleepStateChanged:
+            if (req.version != 1u) {
+                res.status = Status::BadArgument;
+                return res;
+            }
+            // 26C62 passes sleep state in header inValue (+0x06) with 0 B payload.
+            state.systemSleeping = (req.inValue != 0u);
+            res.outLen = 0;
+            res.status = Status::Ok;
+            return res;
+        case mesawire::kCmdSetLoggingDataCommand:
+            if (req.version != 1u ||
+                (req.inValue & mesawire::kLoggingCmdEnableBit) == 0u) {
+                res.status = Status::BadArgument;
+                return res;
+            }
+            // Matches 26C62 IOMesaLogging::setDataCommand for non-SEP capability (< 2).
+            state.loggingState = uint16_t(req.inValue & mesawire::kLoggingStateNonSepMask);
+            res.outLen = 0;
             res.status = Status::Ok;
             return res;
         default:

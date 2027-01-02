@@ -28,6 +28,9 @@ constexpr size_t kUuidSize = 16u;
 constexpr size_t kIdentityV1Size = 20u;
 constexpr size_t kCatacombHashSize = 32u;
 constexpr size_t kSetSysProtCfgTailSize = 40u;
+constexpr uint32_t kNoCatacombAllUsers = 0xffffffffu;
+constexpr uint16_t kLoggingCmdEnableBit = 0x0001u;
+constexpr uint16_t kLoggingStateNonSepMask = 0x0002u;
 
 constexpr uint32_t kMessageTypeVendor = 0xe3ff8000u;
 
@@ -237,6 +240,14 @@ struct __attribute__((packed)) CatacombHashV1 {
 static_assert(sizeof(CatacombHashV1) == 0x21, "CatacombHashV1 must be 33 bytes");
 static_assert(offsetof(CatacombHashV1, valid) == 0x00, "CatacombHashV1.valid offset");
 static_assert(offsetof(CatacombHashV1, hash) == 0x01, "CatacombHashV1.hash offset");
+
+struct __attribute__((packed)) CatacombStateV1 {
+    uint32_t state;
+    uint32_t userId;
+};
+static_assert(sizeof(CatacombStateV1) == 8, "CatacombStateV1 must be 8 bytes");
+static_assert(offsetof(CatacombStateV1, state) == 0x00, "CatacombStateV1.state offset");
+static_assert(offsetof(CatacombStateV1, userId) == 0x04, "CatacombStateV1.userId offset");
 
 // Outer sizes (28/36/68/76 B) and the 8-byte v1->v2 gap at +0x1c are fixed on
 // the 26C62 driver boundary; inner bytes are SEP-opaque pass-through payloads.

@@ -19,6 +19,10 @@ inline IORegistryEntry *publishMesa(const char *args) {
         char compatible[] = "biosensor,mesa";
         uint8_t mesaType[4] = {1u, 0u, 0u, 0u};
         char sensorId[4] = {'V', '3', '\0', '\0'};
+        // Set both default (gIONameKey) and IODeviceTree plane names so
+        // IORegistryEntryGetName (used by libMobileGestalt) and
+        // IORegistryEntry::fromPath("/arm-io/mesa", gIODTPlane) both resolve "mesa".
+        node->setName("mesa", nullptr);
         node->setName("mesa", gIODTPlane);
         const bool propsOk =
             node->setProperty("name", name, sizeof(name)) &&

@@ -11,15 +11,21 @@
 static int live, attached;
 static bool allow = true;
 static bool failProp = false;
-constexpr int gIODTPlane = 1;
+static constexpr int kDtPlaneId = 1;
+static constexpr const int *gIODTPlane = &kDtPlaneId;
 struct IORegistryEntry {
     std::map<std::string, std::vector<uint8_t>> props;
+    std::map<int, std::string> names;
     IORegistryEntry() { ++live; }
-    static IORegistryEntry *fromPath(const char *path, int) {
+    static IORegistryEntry *fromPath(const char *path, const int *plane) {
+        assert(plane == gIODTPlane);
         return attached || !strcmp(path, "/arm-io") ? new IORegistryEntry : nullptr;
     }
     void release() { --live; delete this; }
-    void setName(const char *name, int) { assert(!strcmp(name, "mesa")); }
+    void setName(const char *name, const int *plane) {
+        assert(!strcmp(name, "mesa"));
+        names[plane ? *plane : 0] = name;
+    }
     bool init() { return true; }
     bool setProperty(const char *key, void *bytes, unsigned len) {
         if (failProp) return false;
@@ -27,8 +33,15 @@ struct IORegistryEntry {
         props[key] = std::vector<uint8_t>(p, p + len);
         return true;
     }
-    bool attachToParent(IORegistryEntry *, int) { attached = allow; return allow; }
-    void detachAbove(int) { assert(attached); attached = 0; }
+    bool attachToParent(IORegistryEntry *, const int *plane) {
+        assert(plane == gIODTPlane);
+        attached = allow;
+        return allow;
+    }
+    void detachAbove(const int *plane) {
+        assert(plane == gIODTPlane && attached);
+        attached = 0;
+    }
 };
 #include "../PianoFingerprintMesa.h"
 
@@ -61,6 +74,7 @@ int main() {
     failProp = false;
     auto *node = publishMesa(args);
     assert(node && attached && !publishMesa(args) && live == 1);
+    assert(node->names.size() == 2 && node->names[0] == "mesa" && node->names[*gIODTPlane] == "mesa");
     assert(node->props.size() == 5);
     assert(node->props["name"] == (std::vector<uint8_t>{'m', 'e', 's', 'a', 0}));
     assert(node->props["device_type"] == (std::vector<uint8_t>{'m', 'e', 's', 'a', 0}));

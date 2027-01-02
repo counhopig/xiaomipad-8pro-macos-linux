@@ -8,6 +8,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <utility>
 
 namespace {
 
@@ -165,6 +166,10 @@ void testCmcmAndEntitlements() {
         kCmdGetSKSLockState, kCmdGetBiometrickitdInfo, kCmdRequestMessageData,
         kCmdGetEnabledForUnlock, kCmdGetSensorInfo, kCmdGetLastMatchEvent,
         kCmdGetBioDeviceList, kCmdIsSensorReady, kCmdGetProtectedConfig,
+        kCmdCancel, kCmdGetCatacombState, kCmdNoCatacomb,
+        kCmdDisplayStatusChanged, kCmdSystemSleepStateChanged,
+        kCmdGetLastWakeFromHibernation, kCmdSetLoggingDataCommand,
+        kCmdIsXARTAvailable,
     };
     for (uint16_t cmd : gatedCmds) {
         uint8_t payload[8] = {};
@@ -349,6 +354,212 @@ void testBmReadOnlyCommands() {
     assert(res.status == Status::Ok && res.outLen == 0);
 }
 
+void testHandshakeOpcodes() {
+    State state;
+    state.initDefaults();
+    std::unique_ptr<Queue> queue(new Queue(Queue::OverflowPolicy::RejectNew, 1));
+    DryRunLogger logger;
+
+    uint8_t inBuf[32] = {};
+    uint8_t outBuf[128] = {};
+    uint8_t payload[8] = {};
+    size_t inLen = 0;
+
+    // Queue a notification ticket to confirm 0x0c Cancel does not drop pending messages.
+    uint8_t matchPayload[sizeof(MatchEventV1)] = {};
+    McMessageHeader hdr = {};
+    assert(queue->push(kMsgMatchEvent, 1, kBaseNs, 0, matchPayload, sizeof(matchPayload), hdr));
+
+    // All 8 opcodes stay inert when nativeEnabled == false.
+    const struct { uint16_t cmd; uint16_t inVal; size_t pLen; size_t outCap; } liveCalls[] = {
+        {kCmdCancel, 0u, 0u, 0u},
+        {kCmdGetCatacombState, 0u, 0u, 8u},
+        {kCmdNoCatacomb, 0u, 4u, 0u},
+        {kCmdDisplayStatusChanged, 1u, 0u, 0u},
+        {kCmdSystemSleepStateChanged, 1u, 0u, 0u},
+        {kCmdGetLastWakeFromHibernation, 0u, 0u, 8u},
+        {kCmdSetLoggingDataCommand, 1u, 0u, 0u},
+        {kCmdIsXARTAvailable, 0u, 0u, 1u},
+    };
+    for (const auto &tc : liveCalls) {
+        assert(encodeBmRequest(inBuf, sizeof(inBuf), tc.cmd, 1, tc.inVal, payload, tc.pLen, inLen));
+        fillCanary(outBuf, sizeof(outBuf));
+        auto off = dispatchRequest(false, true, inBuf, inLen, inLen, outBuf, tc.outCap,
+                                   kBaseNs, state, queue.get(), logger);
+        assert(off.status == Status::Offline && off.outLen == 0 && !off.dryRunLogged);
+        assertTailClean(outBuf, 0, sizeof(outBuf));
+
+        auto denied = dispatchRequest(true, false, inBuf, inLen, inLen, outBuf, tc.outCap,
+                                      kBaseNs, state, queue.get(), logger);
+        assert(denied.status == Status::NotPermitted && denied.outLen == 0 && !denied.dryRunLogged);
+        assertTailClean(outBuf, 0, sizeof(outBuf));
+
+        // Every one of the 8 opcodes requires version == 1 (matching 26C62 driver checks).
+        for (uint16_t badVer : {uint16_t(0u), uint16_t(2u)}) {
+            assert(encodeBmRequest(inBuf, sizeof(inBuf), tc.cmd, badVer, tc.inVal, payload, tc.pLen, inLen));
+            fillCanary(outBuf, sizeof(outBuf));
+            auto bad = dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, tc.outCap,
+                                       kBaseNs, state, queue.get(), logger);
+            assert(bad.status == Status::BadArgument && bad.outLen == 0 && !bad.dryRunLogged);
+            assertTailClean(outBuf, 0, sizeof(outBuf));
+        }
+    }
+    assert(!state.cancelCount && !state.noCatacombGlobal && !state.displayOn &&
+           !state.systemSleeping && !state.loggingState && logger.logged() == 0);
+
+    // 0x0c Cancel increments cancelCount and preserves pending notification tickets.
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdCancel, 1, 0, nullptr, 0, inLen));
+    auto res = dispatchRequest(true, true, inBuf, inLen, inLen, nullptr, 0,
+                               kBaseNs, state, queue.get(), logger);
+    assert(res.status == Status::Ok && res.outLen == 0 && !res.dryRunLogged);
+    assert(state.cancelCount == 1u && queue->count() == 1u);
+
+    // 0x14 DisplayStatusChanged reads header inValue (+0x06) with 0 B payload.
+    for (const auto &tc : {std::pair<uint16_t, bool>{0u, false}, {1u, true}, {2u, true}, {0u, false}}) {
+        assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdDisplayStatusChanged, 1, tc.first, nullptr, 0, inLen));
+        res = dispatchRequest(true, true, inBuf, inLen, inLen, nullptr, 0,
+                              kBaseNs, state, queue.get(), logger);
+        assert(res.status == Status::Ok && res.outLen == 0 && state.displayOn == tc.second);
+    }
+
+    // 0x57 SystemSleepStateChanged reads header inValue (+0x06) with 0 B payload.
+    for (const auto &tc : {std::pair<uint16_t, bool>{0u, false}, {1u, true}, {0x00ffu, true}, {0u, false}}) {
+        assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdSystemSleepStateChanged, 1, tc.first, nullptr, 0, inLen));
+        res = dispatchRequest(true, true, inBuf, inLen, inLen, nullptr, 0,
+                              kBaseNs, state, queue.get(), logger);
+        assert(res.status == Status::Ok && res.outLen == 0 && state.systemSleeping == tc.second);
+    }
+
+    // 0x60 SetLoggingDataCommand requires bit 0 set and retains only non-SEP bit 0x2.
+    state.loggingState = 0x0002u;
+    for (uint16_t badVal : {uint16_t(0u), uint16_t(2u), uint16_t(0xfffcu)}) {
+        assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdSetLoggingDataCommand, 1, badVal, nullptr, 0, inLen));
+        res = dispatchRequest(true, true, inBuf, inLen, inLen, nullptr, 0,
+                              kBaseNs, state, queue.get(), logger);
+        assert(res.status == Status::BadArgument && res.outLen == 0 && state.loggingState == 0x0002u);
+    }
+    const struct { uint16_t inVal; uint16_t expected; } logCases[] = {
+        {0x0001u, 0x0000u},
+        {0x0003u, 0x0002u},
+        {0xffffu, 0x0002u},
+    };
+    for (const auto &lc : logCases) {
+        assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdSetLoggingDataCommand, 1, lc.inVal, nullptr, 0, inLen));
+        res = dispatchRequest(true, true, inBuf, inLen, inLen, nullptr, 0,
+                              kBaseNs, state, queue.get(), logger);
+        assert(res.status == Status::Ok && res.outLen == 0 && state.loggingState == lc.expected);
+    }
+
+    // 0x4f GetLastWakeFromHibernation: 8 B LE, default 0, rejects short outputs.
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetLastWakeFromHibernation, 1, 0, nullptr, 0, inLen));
+    for (size_t cap = 0; cap < 8u; ++cap) {
+        fillCanary(outBuf, sizeof(outBuf));
+        res = dispatchRequest(true, true, inBuf, inLen, inLen, cap ? outBuf : nullptr, cap,
+                              kBaseNs, state, queue.get(), logger);
+        assert(res.status == Status::NoSpace && res.outLen == 0);
+        assertTailClean(outBuf, 0, sizeof(outBuf));
+    }
+    fillCanary(outBuf, sizeof(outBuf));
+    res = dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, 8u,
+                          kBaseNs, state, queue.get(), logger);
+    assert(res.status == Status::Ok && res.outLen == 8u && get64(outBuf) == 0u);
+    assertTailClean(outBuf, 8u, sizeof(outBuf));
+    state.lastWakeFromHibernation = 0x0102030405060708ULL;
+    fillCanary(outBuf, sizeof(outBuf));
+    res = dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, 8u,
+                          kBaseNs, state, queue.get(), logger);
+    assert(res.status == Status::Ok && res.outLen == 8u && get64(outBuf) == 0x0102030405060708ULL);
+    assertTailClean(outBuf, 8u, sizeof(outBuf));
+
+    // 0x4c IsXARTAvailable: 1 B bool, default 0, rejects 0-byte/null outputs.
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdIsXARTAvailable, 1, 0, nullptr, 0, inLen));
+    assert(dispatchRequest(true, true, inBuf, inLen, inLen, nullptr, 0,
+                           kBaseNs, state, queue.get(), logger).status == Status::NoSpace);
+    for (bool avail : {false, true}) {
+        state.xartAvailable = avail;
+        fillCanary(outBuf, sizeof(outBuf));
+        res = dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, 1u,
+                              kBaseNs, state, queue.get(), logger);
+        assert(res.status == Status::Ok && res.outLen == 1u && outBuf[0] == (avail ? 1u : 0u));
+        assertTailClean(outBuf, 1u, sizeof(outBuf));
+    }
+
+    // 0x3c GetCatacombState: empty returns 0 B when outCap >= 8, rejects outCap < 8.
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetCatacombState, 1, 0, nullptr, 0, inLen));
+    for (size_t cap = 0; cap < sizeof(CatacombStateV1); ++cap) {
+        fillCanary(outBuf, sizeof(outBuf));
+        res = dispatchRequest(true, true, inBuf, inLen, inLen, cap ? outBuf : nullptr, cap,
+                              kBaseNs, state, queue.get(), logger);
+        assert(res.status == Status::NoSpace && res.outLen == 0);
+        assertTailClean(outBuf, 0, sizeof(outBuf));
+    }
+    fillCanary(outBuf, sizeof(outBuf));
+    res = dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, 8u,
+                          kBaseNs, state, queue.get(), logger);
+    assert(res.status == Status::Ok && res.outLen == 0u);
+    assertTailClean(outBuf, 0, sizeof(outBuf));
+
+    // Populated 0x3c returns packed {state, userId} LE pairs and checks full capacity.
+    state.catacombStates[0] = {0x00000005u, 501u};
+    state.catacombStates[1] = {0x00000009u, 502u};
+    state.catacombStateCount = 2u;
+    fillCanary(outBuf, sizeof(outBuf));
+    assert(dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, 15u,
+                           kBaseNs, state, queue.get(), logger).status == Status::NoSpace);
+    assertTailClean(outBuf, 0, sizeof(outBuf));
+    res = dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, 16u,
+                          kBaseNs, state, queue.get(), logger);
+    assert(res.status == Status::Ok && res.outLen == 16u);
+    assert(get32(outBuf) == 5u && get32(outBuf + 4u) == 501u);
+    assert(get32(outBuf + 8u) == 9u && get32(outBuf + 12u) == 502u);
+    assertTailClean(outBuf, 16u, sizeof(outBuf));
+
+    // 0x3c clamps count to kMaxCatacombStates.
+    state.catacombStateCount = kMaxCatacombStates + 4u;
+    fillCanary(outBuf, sizeof(outBuf));
+    res = dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, sizeof(outBuf),
+                          kBaseNs, state, queue.get(), logger);
+    assert(res.status == Status::Ok && res.outLen == kMaxCatacombStates * sizeof(CatacombStateV1));
+    assertTailClean(outBuf, res.outLen, sizeof(outBuf));
+    state.catacombStateCount = 2u;
+
+    // 0x31 NoCatacomb: reject short payload and prefix-truncated copyin.
+    for (size_t badLen = 0; badLen < 4u; ++badLen) {
+        assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdNoCatacomb, 1, 0, payload, badLen, inLen));
+        res = dispatchRequest(true, true, inBuf, inLen, inLen, nullptr, 0,
+                              kBaseNs, state, queue.get(), logger);
+        assert(res.status == Status::BadArgument && state.catacombStateCount == 2u);
+    }
+    put32(payload, 501u);
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdNoCatacomb, 1, 0, payload, 4u, inLen));
+    assert(dispatchRequest(true, true, inBuf, 11u, 12u, nullptr, 0,
+                           kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    assert(state.catacombStateCount == 2u && !state.noCatacombGlobal);
+
+    // 0x31 for uid 501 removes only uid 501, keeps uid 502, wipes trailing slot.
+    res = dispatchRequest(true, true, inBuf, inLen, inLen, nullptr, 0,
+                          kBaseNs, state, queue.get(), logger);
+    assert(res.status == Status::Ok && res.outLen == 0 && !state.noCatacombGlobal);
+    assert(state.lastNoCatacombUser == 501u && state.catacombStateCount == 1u);
+    assert(state.catacombStates[0].userId == 502u && state.catacombStates[0].state == 9u);
+    assert(state.catacombStates[1].userId == 0u && state.catacombStates[1].state == 0u);
+
+    // 0x31 for wildcard 0xffffffff clears all entries and sets noCatacombGlobal.
+    put32(payload, kNoCatacombAllUsers);
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdNoCatacomb, 1, 0, payload, 4u, inLen));
+    res = dispatchRequest(true, true, inBuf, inLen, inLen, nullptr, 0,
+                          kBaseNs, state, queue.get(), logger);
+    assert(res.status == Status::Ok && res.outLen == 0 && state.noCatacombGlobal);
+    assert(state.lastNoCatacombUser == kNoCatacombAllUsers && state.catacombStateCount == 0u);
+    assert(state.catacombStates[0].userId == 0u && state.catacombStates[0].state == 0u);
+
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetCatacombState, 1, 0, nullptr, 0, inLen));
+    res = dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, 8u,
+                          kBaseNs, state, queue.get(), logger);
+    assert(res.status == Status::Ok && res.outLen == 0u);
+    assert(logger.logged() == 0u && logger.suppressed() == 0u);
+}
+
 void testRequestMessageDataPullAndExpiry() {
     State state;
     state.initDefaults();
@@ -466,7 +677,11 @@ void testDryRunLoggerAndMalformedFrames() {
             cmd == kCmdGetBiometrickitdInfo || cmd == kCmdRequestMessageData ||
             cmd == kCmdGetEnabledForUnlock || cmd == kCmdGetSensorInfo ||
             cmd == kCmdGetLastMatchEvent || cmd == kCmdGetBioDeviceList ||
-            cmd == kCmdIsSensorReady) {
+            cmd == kCmdIsSensorReady || cmd == kCmdCancel ||
+            cmd == kCmdDisplayStatusChanged || cmd == kCmdNoCatacomb ||
+            cmd == kCmdGetCatacombState || cmd == kCmdIsXARTAvailable ||
+            cmd == kCmdGetLastWakeFromHibernation || cmd == kCmdSystemSleepStateChanged ||
+            cmd == kCmdSetLoggingDataCommand) {
             continue;
         }
         assert(encodeBmRequest(inBuf, sizeof(inBuf), cmd, 1, 0, nullptr, 0, inLen));
@@ -486,6 +701,7 @@ int main() {
     testDisabledInert();
     testCmcmAndEntitlements();
     testBmReadOnlyCommands();
+    testHandshakeOpcodes();
     testRequestMessageDataPullAndExpiry();
     testDryRunLoggerAndMalformedFrames();
     puts("AppleBiometricServices & AppleBiometricSensor checks: PASS");
