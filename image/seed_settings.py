@@ -138,9 +138,10 @@ def files(settings, originals, recipe_paths=()):
             yield SOFTWARE_UPDATE, update_preferences(SOFTWARE_UPDATE, originals), 0o644, 0, 0
         # 26C62 removes AutomaticCheckEnabled from ordinary preferences. Exact XML identifies our policy at opt-out.
         if MANAGED_UPDATE not in originals and MANAGED_UPDATE not in recipe_paths:
-            entries = ''.join(f'<key>{key}</key><false/>' for key in ('AutomaticCheckEnabled', *UPDATE_KEYS))
-            policy = f'<plist version="1.0"><dict><!-- piano -->{entries}</dict></plist>\n'
-            yield MANAGED_UPDATE, policy.encode(), 0o644, 0, 0
+            # Keep key order and a distinctive blank line. A byte-identical copy is indistinguishable.
+            values = dict.fromkeys(('AutomaticCheckEnabled', *UPDATE_KEYS), False)
+            policy = plistlib.dumps(values, sort_keys=False).replace(b'<dict>\n', b'<dict>\n\n', 1)
+            yield MANAGED_UPDATE, policy, 0o644, 0, 0
     name = settings.get('user')
     if not name:
         if settings.get('auto_login') or settings.get('accessibility_keyboard'):

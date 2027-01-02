@@ -161,16 +161,31 @@ for job in $listed; do
     done
 done
 echo $listed > "$applied.new" && /bin/mv -f "$applied.new" "$applied"
-# macOS clears managed preferences on boot. Install only after initial setup.
-# 26C62 ships /usr/bin/ruby and Ruby.framework 2.6 with Fiddle. Install
-# before setting uchg since Darwin can reject renaming an immutable file.
-install_setup_pages() (
-    pages='/Library/Managed Preferences/com.apple.SetupAssistant.managed.plist'
-    /bin/mkdir -p "${pages%/*}" || exit 1
-    /usr/bin/ruby --disable-gems - "$pages" <<'RUBY'
+# ManagedClient clears managed preferences at boot. Publish before setting
+# uchg since Darwin can reject renaming an immutable file (26C62 Ruby 2.6).
+managed_policy() (
+    /usr/bin/ruby --disable-gems - "$@" <<'RUBY'
 require 'fiddle'
-path = ARGV.fetch(0)
-policy = '<plist version="1.0"><dict><key>SkipSetupItems</key><array><string>All</string></array></dict></plist>' + "\n"
+path, action, *keys = ARGV
+legacy = nil
+if keys.empty?
+  policy = '<plist version="1.0"><dict><key>SkipSetupItems</key><array><string>All</string></array></dict></plist>' + "\n"
+else
+  # Match seed_settings.py including key order and the blank line. This
+  # distinguishes ordinary XML serializers without relying on XML comments.
+  entries = keys.map { |key| "\t<key>#{key}</key>\n\t<false/>\n" }.join
+  policy = <<~XML
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+
+    #{entries}</dict>
+    </plist>
+  XML
+  # ESP-only upgrades can retain the exact RC2 seed on Data.
+  legacy = '<plist version="1.0"><dict><!-- piano -->' + entries.delete("\t\n") + "</dict></plist>\n"
+end
 # Darwin sys/stdio.h and sys/stat.h
 RENAME_EXCL = 0x04
 UF_IMMUTABLE = 0x02
@@ -179,37 +194,101 @@ ptr = Fiddle::TYPE_VOIDP
 publish = Fiddle::Function.new(Fiddle::Handle::DEFAULT['renamex_np'], [ptr, ptr, int], int)
 lock = Fiddle::Function.new(Fiddle::Handle::DEFAULT['fchflags'], [int, int], int)
 
-begin
-  original = File.lstat(path)
-  exit unless original.file?
-rescue Errno::ENOENT
-  # Publish without replacing a concurrent policy or leaving a second hard
-  # link behind on interruption. A failed fchflags can be retried next boot.
-  staged = "#{path}.#{$$}.#{rand(1 << 64)}"
-  File.open(staged, File::WRONLY | File::CREAT | File::EXCL | File::NOFOLLOW, 0644) do |tmp|
-    begin
-      tmp.chmod(0644)
-      raise IOError unless tmp.write(policy) == policy.bytesize
-      tmp.fsync
-      original = tmp.stat
-      unless publish.call(staged, path, RENAME_EXCL).zero?
-        raise SystemCallError.new('renamex_np', Fiddle.last_error)
-      end
-    ensure
-      File.unlink(staged) if File.identical?(tmp, staged)
-    end
-  end
+# Darwin sys/attr.h: ATTR_BIT_MAP_COUNT, ATTR_CMN_FLAGS. Read flags on
+# the same descriptor so toggling uchg preserves unrelated flags.
+signature = [int, ptr, ptr, Fiddle::TYPE_SIZE_T, Fiddle::TYPE_LONG]
+getattr = Fiddle::Function.new(Fiddle::Handle::DEFAULT['fgetattrlist'], signature, int)
+
+def verified(file, original, policy)
+  st = file.stat
+  return false unless st.file? && st.dev == original.dev && st.ino == original.ino
+  file.rewind
+  return false unless file.read(policy.bytesize + 1) == policy
+  st = file.stat
+  st.uid == 0 && st.nlink == 1 && (st.mode & 07777) == 0644 && st.size == policy.bytesize
 end
 
-File.open(path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
-  st = file.stat
-  next unless st.file? && st.dev == original.dev && st.ino == original.ino
-  next unless file.read(policy.bytesize + 1) == policy
-  st = file.stat
-  next unless st.uid == 0 && st.nlink == 1 && (st.mode & 07777) == 0644 && st.size == policy.bytesize
-  raise SystemCallError.new('fchflags', Fiddle.last_error) unless lock.call(file.fileno, UF_IMMUTABLE).zero?
+loop do
+  begin
+    original = File.lstat(path)
+    exit unless original.file?
+  rescue Errno::ENOENT
+    exit if action == 'remove'
+    # Publish without replacing a concurrent policy or leaving a second hard
+    # link behind on interruption. A failed fchflags can be retried next boot.
+    staged = "#{path}.#{$$}.#{rand(1 << 64)}"
+    File.open(staged, File::WRONLY | File::CREAT | File::EXCL | File::NOFOLLOW, 0644) do |tmp|
+      begin
+        tmp.chown(0, 0)
+        tmp.chmod(0644)
+        raise IOError unless tmp.write(policy) == policy.bytesize
+        tmp.fsync
+        original = tmp.stat
+        unless publish.call(staged, path, RENAME_EXCL).zero?
+          raise SystemCallError.new('renamex_np', Fiddle.last_error)
+        end
+      ensure
+        File.unlink(staged) if File.identical?(tmp, staged)
+      end
+    end
+  end
+
+  File.open(path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
+    expected = [policy, legacy].compact.find { |candidate| verified(file, original, candidate) }
+    exit unless expected
+    attrs = [5, 0, 0x00040000, 0, 0, 0, 0].pack('S2L5')
+    result = [0, 0].pack('L2')
+    unless getattr.call(file.fileno, attrs, result, result.bytesize, 0).zero?
+      raise SystemCallError.new('fgetattrlist', Fiddle.last_error)
+    end
+    size, flags = result.unpack('L2')
+    raise IOError unless size == result.bytesize
+    remove = action == 'remove' || expected == legacy
+    wanted = remove ? flags & ~UF_IMMUTABLE : flags | UF_IMMUTABLE
+    exit unless verified(file, original, expected)
+    unless wanted == flags || lock.call(file.fileno, wanted).zero?
+      raise SystemCallError.new('fchflags', Fiddle.last_error)
+    end
+    # An in-place writer could change the same inode before uchg took effect.
+    if !remove && wanted != flags
+      begin
+        raise IOError, 'policy changed during lock' unless verified(file, original, policy)
+      rescue StandardError
+        unless lock.call(file.fileno, flags).zero?
+          raise SystemCallError.new('fchflags rollback', Fiddle.last_error)
+        end
+        raise
+      end
+    end
+    exit unless remove
+
+    # Recheck after moving into a private directory. Restore a raced
+    # replacement exclusively, retaining its path if another writer wins.
+    stage = "#{File.dirname(path)}/.piano.#{$$}.#{rand(1 << 64)}"
+    Dir.mkdir(stage, 0700)
+    saved = "#{stage}/policy"
+    begin
+      File.rename(path, saved)
+      moved = File.lstat(saved)
+      if moved.dev == original.dev && moved.ino == original.ino && verified(file, original, expected)
+        File.unlink(saved)
+      else
+        raise "policy retained at #{saved}" unless publish.call(saved, path, RENAME_EXCL).zero?
+        exit
+      end
+    ensure
+      Dir.rmdir(stage) unless File.exist?(saved) || File.symlink?(saved)
+    end
+    exit if action == 'remove'
+    # Only a successfully removed legacy seed needs a new publication.
+    legacy = nil
+  end
 end
 RUBY
+)
+install_setup_pages() (
+    pages='/Library/Managed Preferences/com.apple.SetupAssistant.managed.plist'
+    /bin/mkdir -p "${pages%/*}" && managed_policy "$pages" install
 )
 [ ! -e /private/var/db/.AppleSetupDone ] || install_setup_pages ||
     say "could not retain Setup Assistant preferences" >&2
@@ -219,57 +298,22 @@ disable_macos_updates() (
     allow=/private/var/db/piano-allow-macos-updates
     managed='/Library/Managed Preferences/com.apple.SoftwareUpdate.plist'
     keys='AutomaticDownload AutomaticallyInstallMacOSUpdates ConfigDataInstall CriticalUpdateInstall SplatEnabled'
-    # 26C62 removes AutomaticCheckEnabled from ordinary defaults. Match seed_settings.py byte for byte
-    # so opt-out leaves third-party policies alone, even if they set the same keys.
-    policy() {
-        printf '%s' '<plist version="1.0"><dict><!-- piano -->'
-        printf '<key>%s</key><false/>' AutomaticCheckEnabled $keys
-        printf '%s\n' '</dict></plist>'
-    }
     valid_plist() {
         [ -f "$1" ] && /usr/bin/plutil -lint "$1" >/dev/null
     }
-    remove_policy() (
-        # Keep the compared inode open. A management agent can rename a new
-        # policy over the public name even after a successful comparison.
-        exec 3< "$managed" || exit 1
-        policy | /usr/bin/cmp -s - /dev/fd/3 || { [ "$?" = 1 ] && exit 0; exit 1; }
-        stage=$(/usr/bin/mktemp -d "$dir/.piano.XXXXXXXX") || exit 1
-        trap '/bin/rmdir "$stage"' EXIT
-        # Only unlink in our private directory. Restore a raced replacement
-        # exclusively. If another writer wins too, retain and report its path.
-        policy | /usr/bin/perl -e '
-            my ($path, $saved) = @ARGV;
-            open my $file, "<&=3" or die $!;
-            my @before = stat $file or die $!;
-            my $expected = <STDIN>;
-            defined $expected or die "missing policy";
-            rename $path, $saved or die $!;
-            my @after = lstat $saved;
-            my $data;
-            my $same = @after && -f _ && $before[0] == $after[0] && $before[1] == $after[1];
-            my $size = $same && seek($file, 0, 0) && read($file, $data, length($expected) + 1);
-            unless ($size && $data eq $expected) {
-                link $saved, $path or die "policy retained at $saved: $!";
-            }
-            unlink $saved or die "$saved: $!";
-        ' "$managed" "$stage/policy"
-    )
     manage_policy() (
         dir=${managed%/*}
         [ ! -L "$dir" ] && [ ! -L "$managed" ] || exit 1
-        if [ -e "$managed" ]; then
-            valid_plist "$managed" || exit 1
-            [ ! -e "$allow" ] || remove_policy
-            exit $?
+        [ ! -e "$managed" ] || valid_plist "$managed" || exit 1
+        action=install
+        if [ -e "$allow" ]; then
+            [ -e "$managed" ] || exit 0
+            action=remove
+        else
+            /bin/mkdir -p "$dir" || exit 1
         fi
-        [ ! -e "$allow" ] || exit 0
-        /bin/mkdir -p "$dir" || exit 1
-        tmp=$(/usr/bin/mktemp "$managed.XXXXXXXX") || exit 1
-        trap '/bin/rm -f "$tmp"' EXIT
-        # Publish exclusively so a concurrent management write wins.
-        policy > "$tmp" && /usr/sbin/chown 0:0 "$tmp" && /bin/chmod 0644 "$tmp" &&
-            /usr/bin/perl -e 'link($ARGV[0], $ARGV[1]) or die $!' "$tmp" "$managed"
+        # 26C62 removes AutomaticCheckEnabled from ordinary defaults.
+        managed_policy "$managed" "$action" AutomaticCheckEnabled $keys
     )
     manage_policy || say "could not apply Software Update policy" >&2
     [ ! -e "$allow" ] || exit 0
