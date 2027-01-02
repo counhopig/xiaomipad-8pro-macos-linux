@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <cassert>
+#include <future>
 #include <initializer_list>
 #include <map>
 #include <thread>
@@ -426,34 +427,57 @@ int main()
         // Use the same verified test password at both sides of the UID boundary.
         ShadowHash hash{};
         assert(readShadowHash(501, hash));
+        InstallationSecret installation;
+        assert(installation.init());
         for (uint32_t uid : {499u, 500u}) {
             DeviceLock device;
             UserBagStore users;
             int32_t handle = 0;
-            assert(device.init(store) && users.init());
+            assert(device.init(store, installation) && users.init());
             assert(users.createBag(handle) == kIOReturnSuccess);
             assert((users.setSystem(handle, uid, 0) == kIOReturnSuccess) == (uid == 500));
             assert(device.opens(uid, reinterpret_cast<const uint8_t *>("secret"), 6, hash));
             assert(device.unlock(true, uid, device.session()) == kIOReturnSuccess);
             Event attempt{};
+            // Hold the kernel callback until a different thread has taken
+            // the device lock. A lock inversion must fail, not hang the suite.
+            unsigned callbacks = 0;
+            gNvramHook = [&] {
+                assert(gInKernelTask);
+                auto query = std::async(std::launch::async, [&] {
+                    assert(!device.state().locked);
+                    assert(device.session());
+                    if (callbacks == 1) device.lock(true, 0);
+                });
+                assert(query.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+                query.get();
+                ++callbacks;
+            };
             assert((device.armBioUnlock(attempt, users) == kIOReturnSuccess) == (uid == 500));
+            assert(callbacks == 1); // lazy read
             if (uid == 500) {
                 attempt.action = Action::Bind;
                 attempt.fid = 7;
                 assert(device.armBioUnlock(attempt, users) == kIOReturnSuccess);
+                assert(callbacks == 2); // bind write
+                assert(device.state().locked); // write completion preserved the concurrent lock
+                gNvramHook = {};
                 assert(device.session());
                 device.destroy();
-                assert(device.init(store) && !device.session());
+                assert(device.init(store, installation) && !device.session());
                 assert(device.opens(uid, reinterpret_cast<const uint8_t *>("secret"), 6, hash));
                 assert(device.unlock(true, uid, device.session()) == kIOReturnSuccess);
                 attempt.action = Action::Begin;
                 assert(device.armBioUnlock(attempt, users) == kIOReturnSuccess);
                 attempt.action = Action::Bind;
-                assert(device.armBioUnlock(attempt, users) == kIOReturnSuccess);
+                assert(device.armBioUnlock(attempt, users) == kIOReturnNotPermitted);
             }
+            gNvramHook = {};
             device.destroy();
             users.destroy();
         }
+        installation.destroy();
+        gNvram.erase(kBindingVariable);
         gBootArgs = "";
         IOUserClient *login = openAs(store, loginwindow, 501);
         IOUserClient *bags = openAs(store, applekeystored, 0);
@@ -547,6 +571,119 @@ int main()
             assert(bio(store, Action::Begin));
             assert(bio(store, Action::Bind) == (e.fid < 52));
         }
+        auto reboot = [&](bool native = true) {
+            reader->release();
+            bags->release();
+            login->release();
+            destroyService(store);
+            gBootArgs = native ? "piano-fp=1 piano-fp-native=1" : "piano-fp=1";
+            store = new AppleKeyStore;
+            assert(store->init() && store->start(nullptr));
+            gBootArgs = "";
+            login = openAs(store, loginwindow, 501);
+            bags = openAs(store, applekeystored, 0);
+            reader = openAs(store, userSecd, 501);
+            assert(bags->externalMethod(2, &create) == kIOReturnSuccess && staged == 1);
+            assert(bags->externalMethod(5, &reg) == kIOReturnSuccess);
+            e = {Action::Unlock, 501, 42, 0, 19};
+            assert(!bio(store, Action::Unlock) && !bio(store, Action::Begin));
+            assert(lockState(reader, -3) == kNeverUnlocked);
+            password();
+        };
+        auto match = [&](uint32_t fid, bool expected) {
+            identify();
+            e.fid = fid;
+            assert(reader->externalMethod(7, &ls) == kIOReturnSuccess && bits == kLockedState);
+            assert(bio(store, Action::Unlock) == expected);
+            assert(reader->externalMethod(7, &ls) == kIOReturnSuccess);
+            assert(bits == (expected ? kUnlockedSinceBoot : kLockedState));
+        };
+        auto &blob = gNvram.at(kBindingVariable);
+        const auto full = blob;
+        assert(full.size() == sizeof(BindingRecord));
+        const auto reads = gNvramReads, writes = gNvramWrites;
+        reboot(false);
+        assert(!bio(store, Action::Begin) && !bio(store, Action::Remove) && !bio(store, Action::Bind));
+        assert(reads == gNvramReads && writes == gNvramWrites);
+        reboot();
+        match(42, true);
+        match(51, true);
+        assert(gNvramReads == reads + 1 && gNvramWrites == writes);
+        e.fid = 42;
+        gFailNvramWrite = true;
+        assert(!bio(store, Action::Remove) && blob == full);
+        gFailNvramWrite = false;
+        assert(bio(store, Action::Remove) && blob != full);
+        assert(bio(store, Action::Remove) && gNvramWrites == writes + 1);
+        reboot();
+        match(42, false);
+        match(51, true);
+        password();
+        assert(bio(store, Action::Begin));
+        e.fid = 42;
+        gFailNvramWrite = true;
+        assert(!bio(store, Action::Bind));
+        gFailNvramWrite = false;
+        match(42, false);
+        reboot();
+        match(42, false);
+
+        auto rejected = [&] {
+            reboot();
+            match(42, false);
+            match(51, false);
+            blob = full;
+        };
+        blob = full;
+        blob.back() ^= 1;
+        rejected();
+        blob.pop_back();
+        rejected();
+        auto &secret = gFiles.at(kInstallationSecretPath).bytes;
+        secret[0] ^= 1;
+        rejected();
+        secret[0] ^= 1;
+        // Re-sign malformed records so the format checks run independently of the MAC check.
+        auto signedRecord = [&](auto edit) {
+            BindingRecord record;
+            memcpy(&record, full.data(), sizeof(record));
+            edit(record);
+            ByteSpan chunks[] = {
+                {reinterpret_cast<const uint8_t *>(kBindingVariable), sizeof(kBindingVariable)},
+                {reinterpret_cast<const uint8_t *>(&record), sizeof(record) - sizeof(record.mac)}
+            };
+            hmacSha256(secret.data(), secret.size(), chunks, 2, record.mac);
+            memcpy(blob.data(), &record, sizeof(record));
+            wipe(&record, sizeof(record));
+        };
+        signedRecord([](auto &r) { ++r.version; });
+        rejected();
+        signedRecord([](auto &r) { ++r.count; });
+        rejected();
+        signedRecord([](auto &r) { r.entries[9].fid = r.entries[0].fid; });
+        rejected();
+        signedRecord([](auto &r) { r.entries[9].uid = kMinUserUid - 1; });
+        rejected();
+        signedRecord([](auto &r) { r.entries[9].fid = 0; });
+        rejected();
+        signedRecord([](auto &r) {
+            for (auto &entry : r.entries)
+                if (entry.fid == 42) entry.uid = 502;
+        });
+        reboot();
+        match(42, false);
+        match(51, true);
+        for (e.fid = 42; e.fid < 51; ++e.fid) assert(bio(store, Action::Remove));
+        const auto last = blob;
+        gFailNvramWrite = true;
+        assert(!bio(store, Action::Remove) && gNvram.at(kBindingVariable) == last);
+        gFailNvramWrite = false;
+        match(51, true);
+        assert(bio(store, Action::Remove) && !gNvram.count(kBindingVariable));
+        reboot();
+        assert(!gNvram.count(kBindingVariable));
+        match(42, false);
+        match(51, false);
         reader->release();
         bags->release();
         login->release();
