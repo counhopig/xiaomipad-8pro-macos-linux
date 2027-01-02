@@ -465,7 +465,23 @@ inline DispatchOutput dispatchRequest(bool nativeEnabled, bool hasMesaEntitlemen
             res.status = Status::Ok;
             return res;
         case mesawire::kCmdGetBioDeviceList:
-            res.outLen = 0;
+            if (req.version != 1u || payloadLen != 0u) {
+                res.status = Status::BadArgument;
+                return res;
+            }
+            if (!outBuf || outCap < sizeof(mesawire::BioDeviceRecordV1)) {
+                res.status = Status::NoSpace;
+                return res;
+            }
+            // Return one built-in non-removable, connected, authorized Touch ID record (44 B).
+            memset(outBuf, 0, sizeof(mesawire::BioDeviceRecordV1));
+            mesawire::put32(outBuf + offsetof(mesawire::BioDeviceRecordV1, type),
+                            mesawire::kBioDeviceTypeBuiltin);
+            mesawire::put32(outBuf + offsetof(mesawire::BioDeviceRecordV1, groupType),
+                            mesawire::kBioDeviceGroupTypeBuiltin);
+            mesawire::put32(outBuf + offsetof(mesawire::BioDeviceRecordV1, flags),
+                            mesawire::kBioDeviceFlagsBuiltin);
+            res.outLen = sizeof(mesawire::BioDeviceRecordV1);
             res.status = Status::Ok;
             return res;
         case mesawire::kCmdIsSensorReady:

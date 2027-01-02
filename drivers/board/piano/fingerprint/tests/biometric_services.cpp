@@ -347,11 +347,79 @@ void testBmReadOnlyCommands() {
     assert(memcmp(outBuf + 9, state.lastMatchIdentity, kIdentityV1Size) == 0);
     assertTailClean(outBuf, 29, sizeof(outBuf));
 
-    // 0x52 GetBioDeviceList -> 0 B empty list in PR 1/2 read-only stand-in.
+    // 0x52 GetBioDeviceList -> 44-byte built-in non-removable internal sensor record.
+    uint8_t devOut[0x108] = {};
+    constexpr size_t kBioRecSize = sizeof(BioDeviceRecordV1);
+    static_assert(kBioRecSize == 44u);
+    uint8_t expectedRec[kBioRecSize] = {};
+    put32(expectedRec + offsetof(BioDeviceRecordV1, type), 1u);
+    put32(expectedRec + offsetof(BioDeviceRecordV1, groupType), 1u);
+    put32(expectedRec + offsetof(BioDeviceRecordV1, flags), 6u);
+
+    // Reject missing com.apple.private.applemesa.allow entitlement and disabled native flag.
     assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetBioDeviceList, 1, 0, nullptr, 0, inLen));
-    res = dispatchRequest(true, true, inBuf, inLen, inLen, nullptr, 0,
+    fillCanary(devOut, sizeof(devOut));
+    res = dispatchRequest(false, true, inBuf, inLen, inLen, devOut, sizeof(devOut),
                           kBaseNs, state, queue.get(), logger);
-    assert(res.status == Status::Ok && res.outLen == 0);
+    assert(res.status == Status::Offline && res.outLen == 0 && !res.dryRunLogged);
+    assertTailClean(devOut, 0, sizeof(devOut));
+
+    res = dispatchRequest(true, false, inBuf, inLen, inLen, devOut, sizeof(devOut),
+                          kBaseNs, state, queue.get(), logger);
+    assert(res.status == Status::NotPermitted && res.outLen == 0 && !res.dryRunLogged);
+    assertTailClean(devOut, 0, sizeof(devOut));
+
+    // Reject version != 1 (0, 2) without writing output.
+    for (uint16_t badVer : {uint16_t(0u), uint16_t(2u)}) {
+        assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetBioDeviceList, badVer, 0, nullptr, 0, inLen));
+        fillCanary(devOut, sizeof(devOut));
+        res = dispatchRequest(true, true, inBuf, inLen, inLen, devOut, sizeof(devOut),
+                              kBaseNs, state, queue.get(), logger);
+        assert(res.status == Status::BadArgument && res.outLen == 0 && !res.dryRunLogged);
+        assertTailClean(devOut, 0, sizeof(devOut));
+    }
+
+    // Reject non-empty input payload (including prefix-truncated oversized totalInLen).
+    payload[0] = 0u;
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetBioDeviceList, 1, 0, payload, 1, inLen));
+    fillCanary(devOut, sizeof(devOut));
+    res = dispatchRequest(true, true, inBuf, inLen, inLen, devOut, sizeof(devOut),
+                          kBaseNs, state, queue.get(), logger);
+    assert(res.status == Status::BadArgument && res.outLen == 0 && !res.dryRunLogged);
+    assertTailClean(devOut, 0, sizeof(devOut));
+
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetBioDeviceList, 1, 0, nullptr, 0, inLen));
+    fillCanary(devOut, sizeof(devOut));
+    res = dispatchRequest(true, true, inBuf, inLen, inLen + 4u, devOut, sizeof(devOut),
+                          kBaseNs, state, queue.get(), logger);
+    assert(res.status == Status::BadArgument && res.outLen == 0 && !res.dryRunLogged);
+    assertTailClean(devOut, 0, sizeof(devOut));
+
+    // Reject outCap < 44 (0, 43) and null output buffer without OOB writes.
+    assert(dispatchRequest(true, true, inBuf, inLen, inLen, nullptr, 0,
+                          kBaseNs, state, queue.get(), logger).status == Status::NoSpace);
+    assert(dispatchRequest(true, true, inBuf, inLen, inLen, nullptr, kBioRecSize,
+                          kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    for (size_t shortCap : {size_t(0u), size_t(43u)}) {
+        fillCanary(devOut, sizeof(devOut));
+        res = dispatchRequest(true, true, inBuf, inLen, inLen, devOut, shortCap,
+                              kBaseNs, state, queue.get(), logger);
+        assert(res.status == Status::NoSpace && res.outLen == 0 && !res.dryRunLogged);
+        assertTailClean(devOut, 0, sizeof(devOut));
+    }
+
+    // Valid calls with exact outCap == 44 and BiometricSupport's outCap == 264 (0x108).
+    for (size_t validCap : {kBioRecSize, sizeof(devOut)}) {
+        fillCanary(devOut, sizeof(devOut));
+        res = dispatchRequest(true, true, inBuf, inLen, inLen, devOut, validCap,
+                              kBaseNs, state, queue.get(), logger);
+        assert(res.status == Status::Ok && res.outLen == kBioRecSize && !res.dryRunLogged);
+        assert(memcmp(devOut, expectedRec, kBioRecSize) == 0);
+        assert(get32(devOut + 0x00) == 1u);
+        assert(get32(devOut + 0x14) == 1u);
+        assert(get32(devOut + 0x28) == 6u);
+        assertTailClean(devOut, kBioRecSize, sizeof(devOut));
+    }
 }
 
 void testHandshakeOpcodes() {

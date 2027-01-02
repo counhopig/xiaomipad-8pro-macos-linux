@@ -32,6 +32,14 @@ constexpr uint32_t kNoCatacombAllUsers = 0xffffffffu;
 constexpr uint16_t kLoggingCmdEnableBit = 0x0001u;
 constexpr uint16_t kLoggingStateNonSepMask = 0x0002u;
 
+// 0x52 GetBioDeviceList built-in internal sensor record constants (26C62).
+constexpr uint32_t kBioDeviceTypeBuiltin = 1u;
+constexpr uint32_t kBioDeviceGroupTypeBuiltin = 1u;
+constexpr uint32_t kBioDeviceFlagRemovable = 1u << 0;
+constexpr uint32_t kBioDeviceFlagConnected = 1u << 1;
+constexpr uint32_t kBioDeviceFlagAuthorized = 1u << 2;
+constexpr uint32_t kBioDeviceFlagsBuiltin = kBioDeviceFlagConnected | kBioDeviceFlagAuthorized; // 6: non-removable, connected, authorized
+
 constexpr uint32_t kMessageTypeVendor = 0xe3ff8000u;
 
 // 0xe3ff8002 match result v2->v1 layout translation constants.
@@ -248,6 +256,21 @@ struct __attribute__((packed)) CatacombStateV1 {
 static_assert(sizeof(CatacombStateV1) == 8, "CatacombStateV1 must be 8 bytes");
 static_assert(offsetof(CatacombStateV1, state) == 0x00, "CatacombStateV1.state offset");
 static_assert(offsetof(CatacombStateV1, userId) == 0x04, "CatacombStateV1.userId offset");
+
+// Packed 44-byte (0x2c) device entry returned by opcode 0x52 (GetBioDeviceList).
+struct __attribute__((packed)) BioDeviceRecordV1 {
+    uint32_t type;
+    uint8_t uuid[kUuidSize];
+    uint32_t groupType;
+    uint8_t groupUuid[kUuidSize];
+    uint32_t flags;
+};
+static_assert(sizeof(BioDeviceRecordV1) == 0x2c, "BioDeviceRecordV1 must be 44 bytes");
+static_assert(offsetof(BioDeviceRecordV1, type) == 0x00, "BioDeviceRecordV1.type offset");
+static_assert(offsetof(BioDeviceRecordV1, uuid) == 0x04, "BioDeviceRecordV1.uuid offset");
+static_assert(offsetof(BioDeviceRecordV1, groupType) == 0x14, "BioDeviceRecordV1.groupType offset");
+static_assert(offsetof(BioDeviceRecordV1, groupUuid) == 0x18, "BioDeviceRecordV1.groupUuid offset");
+static_assert(offsetof(BioDeviceRecordV1, flags) == 0x28, "BioDeviceRecordV1.flags offset");
 
 // Outer sizes (28/36/68/76 B) and the 8-byte v1->v2 gap at +0x1c are fixed on
 // the 26C62 driver boundary; inner bytes are SEP-opaque pass-through payloads.
