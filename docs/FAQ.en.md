@@ -83,6 +83,8 @@ On fresh installs and at each boot, including ESP-only upgrades, piano sets five
 
 Inspect both files with `plutil -p`, quoting paths with spaces. In `/Library/Managed Preferences/com.apple.SoftwareUpdate.plist`, piano adds `AutomaticCheckEnabled` to the five keys. On macOS 27.3 (`26C62`), CFPreferences reported all six as forced and false. Apple force-enrolls `autoCheckForUpdates` at boot and removes the ordinary `AutomaticCheckEnabled` default. Consequently, `softwareupdate --schedule` may still report checking on even with downloads and installation disabled. Cold-boot enforcement still needs verification.
 
+At boot, piano sets the immutable flag (`uchg`) to prevent ManagedClient from deleting the file. Check it with `ls -lO "/Library/Managed Preferences/com.apple.SoftwareUpdate.plist"`. Piano recognizes its XML by exact bytes, including whitespace. An identical copy is treated as piano’s own. Opt out before deploying a replacement policy.
+
 To opt out, run `sudo touch /var/db/piano-allow-macos-updates` and reboot. This removes piano’s unchanged managed file and stops reapplying defaults. Custom policies remain intact. Previous values are not restored. Adjust Software Update settings yourself. To reapply piano’s policy, run `sudo rm /var/db/piano-allow-macos-updates` and reboot.
 
 PianoStatus compares its build version from root `VERSION` with the highest eligible version in both changelogs on main. Ties favor installed-version coverage, entry count and then language preference. Checks normally run daily or on demand. A restart is optional when an update target exists.

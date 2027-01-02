@@ -160,6 +160,37 @@ def run(listed, applied=None, overrides=(), gui_overrides=(), running=(), loaded
         )
 
 
+requires_ruby = unittest.skipUnless(shutil.which('ruby'), 'requires host Ruby with Fiddle for Darwin file flag simulation')
+
+
+def managed_script(owner='Process.euid'):
+    source = SCRIPT.read_text()
+    script = source[source.index('managed_policy() ('):source.index('[ ! -e /private/var/db/.AppleSetupDone ]')]
+    script = script.replace('/usr/bin/ruby', shutil.which('ruby') or 'false').replace('st.uid == 0', 'st.uid == ' + owner)
+    script = script.replace('tmp.chown(0, 0)', 'tmp.chown(Process.euid, Process.egid)')
+    # Exercise real file operations, substituting only Darwin APIs on the host.
+    publish = next(line for line in script.splitlines() if line.startswith('publish = '))
+    script = script.replace(publish, """publish = lambda do |src, dst, flags|
+  raise unless flags == 4
+  File.link(src, dst)
+  File.unlink(src)
+  0
+rescue Errno::EEXIST
+  -1
+end""")
+    lock = next(line for line in script.splitlines() if line.startswith('lock = '))
+    script = script.replace(lock, """lock = lambda do |fd, flags|
+  File.open('flags', 'a') { |log| log.puts "#{IO.for_fd(fd, autoclose: false).stat.ino} #{flags}" }
+  0
+end""")
+    getter = next(line for line in script.splitlines() if line.startswith('getattr = '))
+    return script.replace(getter, """getattr = lambda do |fd, attrs, result, size, options|
+  raise unless attrs.unpack('S2L5') == [5, 0, 0x40000, 0, 0, 0, 0] && size == 8 && options == 0
+  result.replace([8, File.exist?('allow-flags') ? 0x42 : 0x40].pack('L2'))
+  0
+end""")
+
+
 class SoftwareUpdate(unittest.TestCase):
     keys = ('SplatEnabled', 'AutomaticDownload', 'AutomaticallyInstallMacOSUpdates',
             'ConfigDataInstall', 'CriticalUpdateInstall')
@@ -199,7 +230,9 @@ else:
         script = script[script.index('disable_macos_updates()'):script.index('\ndisable_macos_updates\n') + 1]
         script = script.replace('/Library/Preferences/', str(self.root) + '/').replace('/private/var/db/', './')
         script = script.replace('/Library/Managed Preferences', str(self.managed.parent))
-        script = script.replace('/usr/sbin/chown 0:0', 'true')
+        script = managed_script() + script
+        self.flags = self.root / 'flags'
+        self.flags.touch()
         self.script = script.replace('/usr/bin/plutil', './tool').replace('/usr/bin/defaults', './tool')
 
     def boot(self):
@@ -218,6 +251,7 @@ else:
         self.assertEqual(self.boot(), [])
         self.assertEqual(self.plist.read_bytes(), before)
 
+    @requires_ruby
     def test_managed_policy_matches_seed_and_opt_out_removes_only_ours(self):
         self.boot()
         seed = runpy.run_path(str(SCRIPT.with_name('seed_settings.py')))
@@ -225,47 +259,147 @@ else:
         policy = self.managed.read_bytes()
         self.assertEqual(policy, files['Library/Managed Preferences/' + self.plist.name])
         self.assertEqual(self.managed.stat().st_mode & 0o777, 0o644)
+        inode = self.managed.stat().st_ino
+        self.assertEqual(self.flags.read_text(), f'{inode} 66\n')
+        (self.root / 'allow-flags').touch()
         before = self.managed.stat().st_mtime_ns
         self.assertEqual(self.boot(), [])
         self.assertEqual(self.managed.stat().st_mtime_ns, before)
         self.allow.touch()
         self.assertEqual(self.boot(), [])
         self.assertFalse(self.managed.exists())
+        self.assertEqual(self.flags.read_text(), f'{inode} 66\n{inode} 64\n')
+        (self.root / 'allow-flags').unlink()
         self.allow.unlink()
         self.boot()
         self.assertEqual(self.managed.read_bytes(), policy)
 
+    @requires_ruby
+    def test_seed_lock_and_unverified_metadata(self):
+        seed = runpy.run_path(str(SCRIPT.with_name('seed_settings.py')))
+        policy = next(data for name, data, *_ in seed['files']({}, {}) if name == seed['MANAGED_UPDATE'])
+        self.managed.parent.mkdir()
+        self.managed.write_bytes(policy)
+        inode = self.managed.stat().st_ino
+        for mode in (0o600, 0o664, 0o4644):
+            self.managed.chmod(mode)
+            self.boot()
+            self.allow.touch()
+            self.boot()
+            self.allow.unlink()
+            self.assertEqual(self.managed.stat().st_ino, inode)
+        self.managed.chmod(0o644)
+        alias = self.root / 'alias'
+        alias.hardlink_to(self.managed)
+        self.boot()
+        self.allow.touch()
+        self.boot()
+        alias.unlink()
+        original = self.script
+        self.script = original.replace('st.uid == Process.euid', 'st.uid == Process.euid + 1')
+        self.boot()
+        self.allow.unlink()
+        self.boot()
+        self.assertEqual(self.flags.read_text(), '')
+        self.assertEqual(self.managed.stat().st_ino, inode)
+        self.script = original
+        self.boot()
+        self.assertEqual(self.flags.read_text(), f'{inode} 66\n')
+
+    @requires_ruby
+    def test_upgrade_exact_legacy_seed(self):
+        self.managed.parent.mkdir()
+        keys = ('AutomaticCheckEnabled', *self.keys[1:], 'SplatEnabled')
+        entries = ''.join(f'<key>{key}</key><false/>' for key in keys)
+        legacy = f'<plist version="1.0"><dict><!-- piano -->{entries}</dict></plist>\n'.encode()
+        self.managed.write_bytes(legacy)
+        self.managed.chmod(0o644)
+        self.boot()
+        self.assertTrue(self.managed.read_bytes().startswith(b'<?xml'))
+        self.assertEqual(self.flags.read_text(), f'{self.managed.stat().st_ino} 66\n')
+        self.managed.write_bytes(legacy)
+        self.allow.touch()
+        self.boot()
+        self.assertFalse(self.managed.exists())
+
+    @requires_ruby
+    def test_unlock_failure_keeps_policy(self):
+        self.boot()
+        self.allow.touch()
+        (self.root / 'allow-flags').touch()
+        self.script = self.script.replace('lock.call(file.fileno, wanted)', '(-1)')
+        self.boot()
+        self.assertIn('Software Update policy', self.stderr)
+        self.assertTrue(self.managed.exists())
+
+    @requires_ruby
+    def test_in_place_edit_before_lock_restores_prior_flags(self):
+        self.boot()
+        inode = self.managed.stat().st_ino
+        original = self.managed.read_bytes()
+        edited = original.replace(b'<false/>', b'<true />', 1)
+        self.assertNotEqual(edited, original)
+        self.flags.write_text('')
+        hook = 'lock = lambda do |fd, flags|'
+        edit = 'File.binwrite(path, policy.sub("<false/>", "<true />")) if flags == 0x42'
+        self.script = self.script.replace(hook, hook + '\n  ' + edit)
+        self.boot()
+        self.assertEqual(self.managed.stat().st_ino, inode)
+        self.assertEqual(self.managed.read_bytes(), edited)
+        self.assertEqual(self.flags.read_text(), f'{inode} 66\n{inode} 64\n')
+        self.assertIn('Software Update policy', self.stderr)
+
+    @requires_ruby
+    def test_post_lock_read_error_restores_prior_flags(self):
+        self.script = self.script.replace('  file.rewind', "  raise IOError if File.size?('flags')\n  file.rewind")
+        self.boot()
+        inode = self.managed.stat().st_ino
+        self.assertEqual(self.flags.read_text(), f'{inode} 66\n{inode} 64\n')
+        self.assertIn('Software Update policy', self.stderr)
+
+    @requires_ruby
+    def test_replacement_before_lock_is_untouched(self):
+        self.script = self.script.replace('    unless wanted == flags',
+                                          '    File.rename(path, "owned"); File.write(path, "mdm")\n'
+                                          '    unless wanted == flags')
+        self.boot()
+        self.assertEqual(self.managed.read_bytes(), b'mdm')
+        inode = (self.root / 'owned').stat().st_ino
+        self.assertEqual(self.flags.read_text(), f'{inode} 66\n')
+
     def replace_after_comparison(self):
         self.boot()
         self.allow.touch()
+        (self.root / 'allow-flags').touch()
         replacement = self.root / 'mdm'
         replacement.write_bytes(plistlib.dumps({'Catalog': ['managed']}))
-        compare = self.root / 'compare'
-        compare.write_text('#!/bin/sh\n/usr/bin/cmp "$@" || exit $?\nmv mdm "Managed Preferences/' + self.plist.name + '"\n')
-        compare.chmod(0o755)
-        self.script = self.script.replace('/usr/bin/cmp', './compare')
+        self.script = self.script.replace('File.rename(path, saved)', 'File.rename("mdm", path); File.rename(path, saved)')
         return replacement.stat().st_ino
 
+    @requires_ruby
     def test_opt_out_preserves_replacement_after_comparison(self):
         identity = self.replace_after_comparison()
         self.assertEqual(self.boot(), [])
         self.assertEqual(self.managed.stat().st_ino, identity)
         self.assertEqual(plistlib.loads(self.managed.read_bytes()), {'Catalog': ['managed']})
+        self.assertNotIn(f'{identity} ', self.flags.read_text())
 
+    @requires_ruby
     def test_restore_never_clobbers_a_second_writer(self):
         identity = self.replace_after_comparison()
         (self.root / 'second').write_bytes(b'newer')
-        self.script = self.script.replace('link $saved, $path', 'rename "second", $path or die $!; link $saved, $path')
+        self.script = self.script.replace('raise "policy retained', 'File.rename("second", path); raise "policy retained')
         self.assertEqual(self.boot(), [])
         self.assertEqual(self.managed.read_bytes(), b'newer')
         saved, = self.managed.parent.glob('.piano.*/policy')
         self.assertEqual(saved.stat().st_ino, identity)
         self.assertIn(str(saved), self.stderr)
 
+    @requires_ruby
     def test_comparison_error_logged_and_boot_continues(self):
         self.boot()
         self.allow.touch()
-        self.script = self.script.replace('/usr/bin/cmp', 'sh -c "exit 2"')
+        self.script = self.script.replace('file.rewind', 'raise IOError')
         self.assertEqual(self.boot(), [])
         self.assertIn('Software Update policy', self.stderr)
         self.assertTrue(self.managed.exists())
@@ -286,17 +420,20 @@ else:
         self.assertIn('Software Update policy', self.stderr)
         self.assertTrue(self.managed.is_dir())
 
+    @requires_ruby
     def test_preserve_custom_policy_and_neighbors(self):
         self.managed.parent.mkdir()
         pages = self.managed.with_name('com.apple.SetupAssistant.managed.plist')
         user = self.managed.parent / 'admin' / self.plist.name
         user.parent.mkdir()
-        custom = plistlib.dumps(dict.fromkeys((*self.keys, 'AutomaticCheckEnabled'), False))
+        custom = plistlib.dumps(dict.fromkeys(('AutomaticCheckEnabled', *self.keys[1:], 'SplatEnabled'), False),
+                                sort_keys=False)
         for path in (pages, user, self.managed):
             path.write_bytes(custom)
         self.boot()
         self.allow.touch()
         self.assertEqual(self.boot(), [])
+        self.assertEqual(self.flags.read_text(), '')
         for path in (pages, user, self.managed):
             self.assertEqual(path.read_bytes(), custom)
 
@@ -426,7 +563,7 @@ else:
                 self.check_boot(plistlib.dumps({'Other': True}), error=error)
 
 
-@unittest.skipUnless(shutil.which('ruby'), 'requires host Ruby with Fiddle for Darwin file flag simulation')
+@requires_ruby
 class SetupPolicy(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -435,26 +572,23 @@ class SetupPolicy(unittest.TestCase):
         self.pages = self.root / 'com.apple.SetupAssistant.managed.plist'
 
     def install(self, fail=None, before_lock='', before_open='', owner='Process.euid'):
-        script = SCRIPT.read_text().split('install_setup_pages() (', 1)[1].split('\n)\n', 1)[0]
-        script = script.replace('/Library/Managed Preferences', str(self.root))
-        script = script.replace('/usr/bin/ruby', shutil.which('ruby')).replace('st.uid == 0', 'st.uid == ' + owner)
-        # Simulate RENAME_EXCL with a no-clobber link. Exercise Fiddle and the
-        # actual verified descriptor by substituting fchmod(0444) for fchflags.
-        publish = next(line for line in script.splitlines() if line.startswith('publish = '))
-        script = script.replace(publish, 'publish = ->(src, dst, flags) { raise unless flags == 4; '
-                                         'File.link(src, dst); File.unlink(src); 0 }')
-        script = script.replace("['fchflags']", "['fchmod']").replace('UF_IMMUTABLE = 0x02', 'UF_IMMUTABLE = 0444')
+        script = managed_script(owner).replace('/Library/Managed Preferences', str(self.root)) + 'install_setup_pages\n'
+        flags = self.root / 'flags'
+        flags.write_text('')
         script = script.replace('File.open(path,', before_open + '\nFile.open(path,')
-        script = script.replace("  raise SystemCallError.new('fchflags'", before_lock + "\n  raise SystemCallError.new('fchflags'")
+        script = script.replace("    unless wanted == flags", before_lock + "\n    unless wanted == flags")
         if fail == 'write':
             script = script.replace('tmp.write(policy)', 'tmp.write("partial")')
         if fail == 'concurrent':
             script = script.replace('original = tmp.stat', 'original = tmp.stat\n      File.write(path, "winner")')
         if fail == 'lock':
-            script = script.replace('lock.call(file.fileno, UF_IMMUTABLE)', 'lock.call(-1, UF_IMMUTABLE)')
+            script = script.replace('lock.call(file.fileno, wanted)', '(-1)')
         result = subprocess.run(['sh', '-uc', script], capture_output=True, text=True, cwd=self.root)
         self.assertEqual(bool(result.returncode), bool(fail), result.stderr)
         self.assertEqual(list(self.root.glob('*.plist.*')), [])
+        self.lock_log = flags.read_text()
+        if fail:
+            self.assertEqual(self.lock_log, '')
 
     def test_setup_install_retries(self):
         self.install(fail='write')
@@ -465,12 +599,13 @@ class SetupPolicy(unittest.TestCase):
         self.assertEqual(self.pages.stat().st_mode & 0o777, 0o644)
         self.install()
         self.assertEqual(self.pages.stat().st_ino, inode)
-        self.assertEqual(self.pages.stat().st_mode & 0o777, 0o444)
+        self.assertEqual(self.lock_log, f'{inode} 66\n')
+        self.assertEqual(self.pages.stat().st_mode & 0o777, 0o644)
 
     def test_concurrent_creator_wins_without_replacement(self):
         self.install(fail='concurrent')
         self.assertEqual(self.pages.read_bytes(), b'winner')
-        self.assertTrue(self.pages.stat().st_mode & 0o200)
+        self.assertEqual(self.lock_log, '')
 
     def test_swap_before_fchflags_only_locks_the_verified_descriptor(self):
         self.install(before_lock='File.rename(path, "owned"); File.write(path, "foreign")')
@@ -478,11 +613,11 @@ class SetupPolicy(unittest.TestCase):
         self.assertTrue(self.pages.stat().st_mode & 0o200)
         owned = self.root / 'owned'
         self.assertEqual(plistlib.loads(owned.read_bytes()), {'SkipSetupItems': ['All']})
-        self.assertEqual(owned.stat().st_mode & 0o777, 0o444)
+        self.assertEqual(self.lock_log, f'{owned.stat().st_ino} 66\n')
 
     def test_swap_before_open_does_not_lock_a_byte_identical_replacement(self):
         self.install(before_open='File.rename(path, "owned"); File.write(path, policy); File.chmod(0644, path)')
-        self.assertTrue(self.pages.stat().st_mode & 0o200)
+        self.assertEqual(self.lock_log, '')
         self.assertTrue((self.root / 'owned').stat().st_mode & 0o200)
 
     def test_preserves_other_policies_links_and_unverified_owners(self):
@@ -490,19 +625,22 @@ class SetupPolicy(unittest.TestCase):
         self.pages.write_bytes(other)
         self.pages.chmod(0o644)
         self.install()
+        self.assertEqual(self.lock_log, '')
         self.assertEqual(self.pages.read_bytes(), other)
         self.assertEqual(self.pages.stat().st_mode & 0o777, 0o644)
         self.pages.unlink()
         self.install(fail='lock')
         self.install(owner='Process.euid + 1')
-        self.assertTrue(self.pages.stat().st_mode & 0o200)
+        self.assertEqual(self.lock_log, '')
         alias = self.root / 'alias'
         alias.hardlink_to(self.pages)
         self.install()
+        self.assertEqual(self.lock_log, '')
         self.assertTrue(alias.stat().st_mode & 0o200)
         self.pages.unlink()
         self.pages.symlink_to(alias)
         self.install()
+        self.assertEqual(self.lock_log, '')
         self.assertTrue(self.pages.is_symlink() and alias.stat().st_mode & 0o200)
 
 

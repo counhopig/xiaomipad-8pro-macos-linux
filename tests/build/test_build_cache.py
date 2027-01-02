@@ -1098,7 +1098,14 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             for directory, expected in [('Library/Preferences/', keys), (managed, keys | {'AutomaticCheckEnabled'})]:
                 entry = tar.getmember(directory + 'com.apple.SoftwareUpdate.plist')
                 self.assertEqual((entry.mode, entry.uid, entry.gid), (0o644, 0, 0))
-                values = plistlib.loads(tar.extractfile(entry).read())
+                raw = tar.extractfile(entry).read()
+                values = plistlib.loads(raw)
+                if directory == managed:
+                    # plistlib supplies the XML1 declaration and Apple DTD. Only our blank line differs.
+                    canonical = plistlib.dumps(values, sort_keys=False)
+                    self.assertNotEqual(raw, canonical)
+                    self.assertNotIn(b'<!--', raw)
+                    self.assertEqual(raw, canonical.replace(b'<dict>\n', b'<dict>\n\n'))
                 self.assertEqual(set(values), expected)
                 self.assertTrue(all(value is False for value in values.values()))
 
