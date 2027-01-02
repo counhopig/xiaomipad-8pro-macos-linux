@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
-# REQ-011 · Wi-Fi / SSH ESP OTA contract
+# Wi-Fi / SSH ESP OTA contract
 
 [中文](WIFI-OTA-DESIGN.md) · [Build guide](BUILD.en.md) · [Architecture](ARCHITECTURE.en.md)
 

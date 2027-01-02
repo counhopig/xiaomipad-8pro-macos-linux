@@ -60,7 +60,7 @@ python3 tools/installer-build --inputs "$INSTALLER_INPUTS" --output "$INSTALLER_
 
 第二步亦可用 `tools/build installer` 转交 `--prebuilt-sums`。仅直接调用时可设正数 `--session-seconds`（默认 900，主机恢复时限）。校验固定内核和 DTB、v2 结构、AVB 填充、initrd 摘要、XZ 与嵌套归档清单。内容校验不能证明来源或分发权。审核每项声明、许可和提供对应源码的义务。
 
-发布构建校验 `DIST` 中的六个文件并以只读方式嵌入 `/opt/installer/prebuilt/`。平板使用前按 `/opt/installer/prebuilt.sha256` 和发布身份重新校验。常规 `bundle` 构建安装器不传该参数。缺省时平板按精确版本获取发布记录并核对 API 提供的校验文件摘要。两条路径都核验清单和归档身份。安装环境仍需 GitHub 元数据、规范三段版本标签、匹配 URL 以及镜像和安装清单各自的 API 摘要，不能假定离线可用。
+发布构建校验 `DIST` 中的六个文件并以只读方式嵌入 `/opt/installer/prebuilt/`。平板使用前按 `/opt/installer/prebuilt.sha256` 和发布身份重新校验。常规 `bundle` 构建安装器不传该参数。缺省时平板按精确版本获取发布记录并核对 API 提供的校验文件摘要。两条路径都核验清单和归档身份。内置组件无效即停止。主机取得镜像后，[内置校验通过的全新安装](INSTALL.md#在平板上安装)即使联网也跳过 GitHub 和 ESP 安装器，仍需联网获取 Apple 恢复文件与解密材料。续装和升级可能需要 GitHub。下载菜单安装器仍需 GitHub 元数据、规范三段版本标签、匹配 URL 以及镜像和安装清单各自的 API 摘要，不能假定离线可用。
 
 合并改变提交时须基于最终提交重建八项。核对标签、版本、完整提交、唯一文件名、URL、摘要及四个启动部件，再复测全新私有组装和正式发布后的平板路径。安装器自动发现仅列出稳定版。PianoStatus 直接读取主分支的双语更新日志，发布时须协调资产与版本公告。
 
@@ -99,7 +99,7 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --persisten
 
 默认配方自动登录默认账户（见 [FAQ](FAQ.md#默认账户和密码是什么)）并跳过系统设置助理，开机直接进入桌面。指定自己的账户设置或其他文件可传入 `--recipe /path/to/private.toml`。输出含账户数据，以及本地组装的 Apple 和原厂组件，请保存在本地。构建仅生成主机文件，不操作平板。
 
-仅 `piano` 个人版 `tools/build desktop` 可加 `--fingerprint-helpers`，选装 `piano-fp-cli` 等用户态工具。公开模式、`bundle` 和其他目标均拒绝该选项。此选项不控制 `PianoFingerprint` 内核扩展或 MiPPS 密钥选择。
+仅 `piano` 个人版 `tools/build desktop` 可加 `--fingerprint-helpers`，选装 `piano-fp-cli` 等用户态工具。公开模式、`bundle` 和其他目标均拒绝该选项。此选项不控制 `PianoFingerprint` 内核扩展或 MiPPS 密钥选择。暂存不启用认证。[手动安装所需的 16 个文件](FAQ.md#为什么-piano-的系统设置里没有触控-id)不能用私有 Data 四文件快照替代。
 
 ## 从 ESP 加载桌面
 
@@ -157,8 +157,6 @@ Android OTA 后，先核对当前槽位和已安装的 HyperOS 版本，再尝�
 请按[安装器模块清单](../pins/README.md)在最终 `installer.img` 上重新统计路径，核验依赖与符号导入。
 
 `tools/installer-build` 将提交时间和 2026-01-01 UTC 中较晚者写为 `/etc/installer-board` 的 `CLOCK_FLOOR`。无提交时间时取后者。镜像用 `clk_ignore_unused pd_ignore_unused regulator_ignore_unused` 保持显示交接期间的时钟、电源域和供电。启动与时钟校验见[架构](ARCHITECTURE.md#ram-安装器)。
-
-`tools/installer-build` 将完整提交号的前 12 位十六进制写入 `/etc/installer-board`，`/init` 导出 `PROJECT_REVISION`。运行时先用非空环境值，再取 `ROOT.parent` 下 `release-identity.json` 的 `commit`（12–40 位十六进制，取前 12 位转小写），最后才调用 `git`。正确打包后平板无需 Git 仓库即可离线解析短提交号。项目 `VERSION`、短提交号、完整提交号和 Apple 构建号 `26C62` 分别核对。在线安装仍需下载发布资产和 Apple 文件。
 
 ### 在 Linux 上取得 Apple SDK
 
@@ -306,6 +304,8 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 ## 版本标识
 
 版本来自根目录 `VERSION` 和构建时的 Git 提交。见[查看版本](FAQ.md#怎么看版本)。另用 `sw_vers -buildVersion` 核对 Apple 构建号（26C62）。正式版请核对 `CFBundleVersion`、`CFBundleShortVersionString`、项目模块兼容版本和项目内依赖版本均与当前检出的根目录 `VERSION` 文件一致。只有预发布版需要映射为 XNU 阶段后缀。
+
+`tools/installer-build` 将完整提交号的前 12 位十六进制写入 `/etc/installer-board`，`/init` 导出 `PROJECT_REVISION`。运行时先用非空环境值，再取 `ROOT.parent` 下 `release-identity.json` 的 `commit`（12–40 位十六进制，取前 12 位转小写），最后才调用 `git`。正确打包后平板无需 Git 仓库即可离线解析短提交号。
 
 `boot-products/current` → `boot-products/<build-id>/`. REVISION, JSON VERSION, BUILD-MANIFEST.json, format-2 install.json. SHA256SUMS 可选。验证只覆盖列出的文件，不证明 install.json 自身、额外文件或来源。
 

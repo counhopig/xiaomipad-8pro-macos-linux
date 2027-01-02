@@ -13,9 +13,10 @@
 - 内核集合及信任缓存由本地构建组装，允许项目驱动和图形组件；支持 ad-hoc 签名的 arm64 程序。保留 AMFI 参数不等于恢复原厂信任链，也不表示所有 AMFI 检查都被关闭。
 - 无自定义配方的新 Data 默认 admin/admin 自动登录。构建前配置私有账户和登录选项，或首次登录后立即运行 `passwd` 并单独检查自动登录。保护配方和种子。启动更新保留账户。平板安装器即使选自定义账户也会开启自动登录。仅改密码不会关闭自动登录。
 - 无 Secure Enclave。AppleCredentialManager 使用软件模式（`acm_fastsim=1`）。AppleKeyStore 通过未封印的 ESP 身份包装蓝牙及用户密钥包。丢失 `IDENTITY.BIN` 或 Data 文件可能使配对和钥匙串失效。不提供硬件证明、硬件通行密钥、防重放或硬件隔离。
-- [Goodix 指纹](docs/FAQ.md)的 Route B 默认关闭，仅适用于机主本地图形会话的 `sudo`，保留密码回退，不能解锁屏幕，也没有 SEP 保护。个人桌面构建的 `--fingerprint-helpers` 只暂存助手，不启用认证或录入指纹。`piano-fp-cli doctor` 只查元数据，`validate-assets.pl --report` 离线检查同机同固件的 16 个文件，两者均不能证明实时匹配成功。
-- 原生 Touch ID（Route C）默认关闭。只有同时指定 `piano-fp=1 piano-fp-native=1` 才会发布 `/arm-io/mesa` 并启用内核接口。本阶段不含登录代理或 ACM 桥接。密码解锁始终可用。仓库和公开预构建版本均不含 Goodix 厂商固件、模型或可信应用（TA）。
+- [Goodix 指纹](docs/FAQ.md)的 Route B 默认关闭，仅适用于机主本地图形会话的 `sudo`，保留密码回退，不能解锁屏幕，也没有 SEP 保护。个人桌面构建的 `--fingerprint-helpers` 只暂存助手，不启用认证或录入指纹。`piano-fp-cli doctor` 只查元数据，`validate-assets.pl --report` 离线检查同机同固件的 16 个文件，两者均不能证明实时匹配成功。[平板四文件快照](docs/INSTALL.md#在平板上安装)不能通过这项手动检查。
+- 原生 Touch ID（Route C）默认关闭。只有同时指定 `piano-fp=1 piano-fp-native=1` 才会发布 `/arm-io/mesa` 并启用内核接口。本阶段不含登录代理或 ACM 桥接。密码解锁始终可用。仓库和公开预构建版本均不含 Goodix 厂商固件、模型或可信应用（TA）。机主图形会话已锁定、代理正在上报且绑定有效时，可[显式匹配一次](userland/fingerprint/README.md#trust-and-limits)向 AKS 提交收据。不会自动扫描或解除图形锁屏，普通 verify 和 sudo 均不能触发。系统设置集成仍待验证。
 - 已注册会话的用户用非空密码解锁后，有 30 秒时间完成一次内核观察到的指纹录入和保存。Route C 将最多十组 UID 与指纹 ID 绑定存入 `/options` NVRAM，用 `InstallationSecret` 作密钥进行 HMAC-SHA256 认证。每次启动后首次匹配时固定认证器 ID，提交删除或覆盖操作前即撤销已有绑定，即使操作失败也不会恢复。覆盖已绑定的 ID 会使密码授权失效。更换指纹时须先删除，再用密码解锁并重新录入。授权过期、会话变更或绑定表已满时，TA 保存成功的指纹仍可用于 Route B。原生解锁须另行确认 ABI 2 的 `bindingStatus` 为 `PianoFpBindingBound`。重启后首次解锁仍须输入 macOS 密码。软件认证不提供 SEP 或防回滚保护。关闭 Route C 期间更改模板可能留下过期绑定。root 可写的元数据不能授权录入。特权进程可在此窗口内发起录入。
+- `sm8750-keystore-fp-bindings` 变量依赖 Data 软件回放，重启持久性待实机验证。在 Route C 开启时删除录入，卸载会保留状态。`metadata.v1` 与 `metadata.v1.generation` 必须成对保留。迁移后代际记录缺失或不匹配即拒绝操作，此检查独立于 NVRAM 认证。
 - 独占设备的 root 客户端须在最终匹配后 10 秒内提交指纹 ID 和挑战值。内核核对 Goodix QTEE 响应和挑战值，仅允许同一控制器和密码建立的同一会话消费一次收据。Goodix 匹配结果没有 Apple SEP 签名，macOS 也没有 KeyMint HMAC 验证器。此机制依赖软件内核、特权客户端和 QTEE。AKS 只解锁绑定的会话，令牌状态最多保留 30 秒。锁定、密码解锁、注销（卸载会话密钥包）或重启会立即清除令牌。令牌过期不会重新锁屏。
 - 软件 SecureToken（`aks_fv_*`）要求 `com.apple.keystore.filevault` 授权（与 `handle_filevault` 一致，不要求 root，以便用户会话的 `coreautha` 查询 selector 85），控制台验证另需域选择；verifier blob 经设备 MAC 校验后在 selector 85 中报告卷所有权标志位（`1 << 12`）。当已校验的 `aks_fv_verify_user_opts`（selector 75）携带 16 字节 ACM 句柄时，内核在锁外经 `performCommandV3`（`callerPid = -2`）向软件模式 `AppleCredentialManager` 记录上下文作用域口令（type 1）与 FileVault/SecureToken（type 10，BootPolicy）凭据；校验、令牌、输出缓冲或 ACM 失败均闭环拒绝，绝不接受未验证或非法长度句柄。密码派生使用 100,000 轮 PBKDF2-HMAC-SHA512，访问令牌绑定与软件密钥包包装各自独立。未加密 APFS 使用公开占位包装，无硬件尝试限速。
 - Apple 账户已可登录，但不支持「查找我的 Mac」、FileVault 或 iCloud 高级数据保护。软件密钥包和 SecureToken 无法提供 SEP 支持的 LocalPolicy 和设备所有者凭据。没有持久硬件 NVRAM 控制器，预留的 `macos_nvram` 也不提供此能力。`piano-persist.sh` 仅从 Data 回放部分变量。App Store 下载与 iCloud 同步待验。
@@ -28,10 +29,11 @@
 - 企业 Wi-Fi IOC 3 核对平台签名 `com.apple.eapolclient`、`com.apple.wlan.authentication` 与关联代次。从 64 字节 MSK 提取的 32 字节 PMK 临时副本在交接后清除。一个待发 PMK 可等待特权单客户端套接字，入队失败可重试，传输成功或重置才清除。预期消费者是 supplicant。
 - 持久 NativeUfs 仅写核实过的 macos APFS 存储。System 只读，RAM 启动时 Data 也可能可写。主机更新还可能写 ESP、boot_a 与 A 槽 GPT 属性。
 - 主机 `tools/install install` 新装和重装只预览。RAM 安装器有独立写盘权限。机主在平板最终确认页长按 2 秒即开始写入，新装清除 Android 用户数据，重装清除 macOS 数据。先在设备外保存个人文件和独立可恢复的原厂备份。跨构建并排替换及已有系统换钩子的 UEFI 试启动交给主机。详见[安装与恢复](docs/INSTALL.md)。
-- 在线安装依赖 GitHub Releases/API、Apple 恢复文件及解密材料。PianoStatus 从 `main` 直接读取双语更新日志用于提示版本和展示说明，不执行安装。
+- 主机取得镜像后，平板全新安装通过内置六文件校验即跳过 GitHub 和菜单安装器，仍需联网获取 Apple 恢复文件和解密材料。未内置时须从 GitHub 下载，内置包损坏即停，续装或升级可能需要 GitHub。PianoStatus 从 `main` 直接读取双语更新日志用于提示版本和展示说明，不执行安装。
+- 新装默认设置和每次启动（含仅升级 ESP 后）都会关闭 macOS 自动检查、下载和安装，包括系统数据与关键安全更新。可按 [FAQ](docs/FAQ.md#怎么检查和安装更新) 检查设置或用 `/var/db/piano-allow-macos-updates` 退出后续强制设置，旧值不会自动恢复。App Store 安装独立处理，不支持手动 macOS OTA。
 - [实验性 Wi-Fi OTA](docs/WIFI-OTA-DESIGN.md) 仅支持只读 SSH 诊断（`write_provider=unsupported`、`can_stage=false`、`trial=NULL`），不能暂存更新、写入 ESP 或启动 NEXT。
 - [安装器校时](docs/ARCHITECTURE.md#ram-安装器)只读 PMIC RTC，修改 RAM 系统时间。仅在低于 `CLOCK_FLOOR` 或上次未确认时，首次 HTTPS HEAD 暂缓证书时间检查。两次请求均验证 CA 链、主机名和日期范围并拒绝重定向。设时后须通过全新默认 TLS 握手和 60 秒误差检查。失败时不标记网络就绪，保留 `/run/installer/clock-unconfirmed` 并在条件允许时按单调时钟补偿回滚。此例外不适用于下载。
-- `EFI/DARWIN/firmware/current/COMPLETE` 记录 17 项机主文件的长度与 SHA-256，供后续一致性检查。可写 ESP 上的清单无法证明来源。仅使用本机原厂分区的文件，后续 OTA 仍受路径、结构和长度限制。保密 `/run/installer-setup.log`。
+- `EFI/DARWIN/firmware/current/COMPLETE` 记录 17 项机主文件的长度与 SHA-256，供后续一致性检查。可写 ESP 上的清单无法证明来源。仅使用本机原厂分区的文件，后续 OTA 仍受路径、结构和长度限制。保密 `/run/installer-setup.log`。可选 Goodix 采集由机主在本机另行只读提取原厂 ROM 与 `persist` 中的文件，仅用于新建 Data。`/private/var/piano` 与下级 `fingerprint` 目录（`0711`）和四个文件（`0600`）均属 root，不进入 ESP、Project 或公开产物。
 
 桌面、安装包和带种子的启动默认启用 NCM 与内核控制台，裸启动不同。USB shell 和 HID 注入默认关闭，开发模式开启二者，桌面或安装包加入 `piano-bt-probe` 和 `piano-abi-probe`。boot 仅打包输入。shell 无认证，仅连接可信主机。
 
@@ -39,7 +41,7 @@
 
 如可用，请走[私密报告](https://github.com/counhopig/xiaomipad-8pro-macos-linux/security/advisories/new)，提供版本、影响与脱敏的最小复现。无响应期限承诺。公开复现不带密钥。严禁打开、读取、复制、粘贴、散列、收集、提交或上传 MiPPS 私有头文件。
 
-代理和评审仅用隔离的无密钥输入。机主私有构建可能自动读取本地密钥并计算摘要。Goodix 仅报脱敏状态。禁止收集、上传或分享 TA、初始化载荷、校准文件、指纹模板或数据库及原始诊断。
+代理和评审仅用隔离的无密钥输入。机主私有构建可能自动读取本地密钥并计算摘要。Goodix 仅报脱敏状态。评审与代理不得采集私有输入。任何人均不得上传或分享 TA、原始模型、元数据、初始化载荷、校准文件、指纹模板或数据库及原始诊断。
 
 机主可在本机核验自己的备份和原厂固件，包括必要的摘要校验。仅分享脱敏的最少几行，移除 SSID、地址、序列号、身份、路径、账户和凭据。报告、评审和发布均不得包含完整日志、诊断归档、备份、固件、校准、Apple 载荷或含密钥产物。只有 [Option A 六个文件与独立安装镜像及清单](docs/BUILD.md#option-a-公开组件)经来源、许可、声明及源码提供复核后才可作为发布候选。
 
