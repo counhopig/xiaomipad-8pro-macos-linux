@@ -111,10 +111,11 @@ static int access_share(struct Sm8750GunyahEvent *e)
 
 static const struct block_route *block_routes(void)
 {
-    static struct gh_blk primary, seed;
+    static struct gh_blk primary, seed, data;
     static const struct block_route routes[] = {
         {1, "piano-gh-linux", &primary},
         {guest_seed_slot, "piano-gh-seed", &seed},
+        {guest_data_slot, "piano-gh-data", &data},
         {0}
     };
     return routes;
@@ -131,7 +132,7 @@ static int prepare_trees(uint8_t *out, off_t n, struct named_boot boot)
     boot.end = boot.initrd + (uint64_t)n;
     boot.slots = hvc | (net_fd >= 0) << 2;
     if (share_root.fd >= 0) boot.slots |= 1u << guest_share_slot;
-    enum { slots = guest_share_slot + 1 };
+    enum { slots = guest_data_slot + 1 };
     _Static_assert(slots <= 32, "slot mask width");
     for (const struct block_route *r = block_routes(); r->disk; ++r) {
         if (r->slot >= slots) return 0;
@@ -433,10 +434,38 @@ static int boot(int image, int archive)
     return !ok;
 }
 
-static int launch_image(int image, const char *path)
+// Compare the actual open files, including hard links, before opening the VM.
+static int attach_data(const char *path, int image, int archive)
+{
+    const struct block_route *routes = block_routes();
+    int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return report("open --data-disk", errno);
+    struct stat data, other;
+    int rc = 0;
+    if (fstat(fd, &data)) rc = report("stat --data-disk", errno);
+    else if (!S_ISREG(data.st_mode) || data.st_size <= 0 || data.st_size > (1LL << 40) ||
+             data.st_size % SECTOR)
+        rc = report("expected regular --data-disk file, 512-byte aligned, 512 B to 1 TiB", EINVAL);
+    const int inputs[] = {image, archive,
+                          routes[0].disk->config.sectors ? routes[0].disk->fd : -1,
+                          routes[1].disk->config.sectors ? routes[1].disk->fd : -1};
+    for (unsigned i = 0; !rc && i < sizeof inputs / sizeof inputs[0]; ++i) {
+        if (inputs[i] < 0) continue;
+        if (fstat(inputs[i], &other)) rc = report("stat --data-disk peer", errno);
+        else if (data.st_dev == other.st_dev && data.st_ino == other.st_ino)
+            rc = report("--data-disk aliases Image, initramfs, root or seed", EINVAL);
+    }
+    if (rc) close(fd);
+    else attach_block(&routes[2], fd, data.st_size / SECTOR, true);
+    return rc;
+}
+
+static int launch_image(int image, const char *path, const char *data)
 {
     int archive = open(path, O_RDONLY | O_NONBLOCK);
-    int rc = archive < 0 ? report("open initramfs", errno) : boot(image, archive);
+    int rc = archive < 0 ? report("open initramfs", errno) : 0;
+    if (!rc && data) rc = attach_data(data, image, archive);
+    if (!rc) rc = boot(image, archive);
     if (archive >= 0) close(archive);
     return rc;
 }
@@ -479,7 +508,7 @@ static int attach_seed(const char *path)
 
 static int launch_guest(int argc, char **argv)
 {
-    const char *path = NULL, *seed = NULL, *directory = NULL;
+    const char *path = NULL, *seed = NULL, *data = NULL, *directory = NULL;
     bool writable = false;
     if (argc >= 3 && !strcmp(argv[1], "--net-fd")) {
         if (!net_endpoint(argv[2])) return 2;
@@ -514,6 +543,8 @@ static int launch_guest(int argc, char **argv)
                 return 2;
             }
             directory = argv[i];
+        } else if (!data && i + 1 < argc && !strcmp(argv[i], "--data-disk") && *argv[i + 1]) {
+            data = argv[++i];
         } else if (!seed && i + 1 < argc && !strcmp(argv[i], "--seed-ro")) {
             seed = argv[++i];
         } else if (i + 1 < argc && (!strcmp(argv[i], "--disk") || !strcmp(argv[i], "--disk-rw"))) {
@@ -527,7 +558,7 @@ static int launch_guest(int argc, char **argv)
     }
     if (i != argc || (seed && !writable)) {
         report("Usage: gh-linux [--net-fd N] Image initramfs [--mem-mb N] [--cpus 1|2|4] [--console|--raw-console] "
-               "[--disk FILE | --disk-rw FILE [--seed-ro FILE]] [--share-ro DIR] (or --net-fd N last)",
+               "[--disk FILE | --disk-rw FILE [--seed-ro FILE]] [--data-disk FILE] [--share-ro DIR] (or --net-fd N last)",
                EINVAL);
         return 2;
     }
@@ -554,7 +585,7 @@ static int launch_guest(int argc, char **argv)
     }
     if (!rc) {
         int image = open(argv[1], O_RDONLY | O_NONBLOCK);
-        rc = image < 0 ? report("open Image", errno) : launch_image(image, argv[2]);
+        rc = image < 0 ? report("open Image", errno) : launch_image(image, argv[2], data);
         if (image >= 0) close(image);
     }
     if (share_root.fd >= 0) {

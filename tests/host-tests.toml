@@ -2950,6 +2950,33 @@ for slot in 0 1 2 3 4; do
     test "$(fdtget -tu rm.dtb "$slot_bell" label)" = "$((10+slot))"
     test "$(fdtget rm.dtb "$slot_bell" generate)" = "/hypervisor/bell-$((10+slot))"
 done
+test "$(fdtget -l linux.dtb / | grep -c ^virtio_mmio@)" = 5
+test "$(fdtget -l rm.dtb /gunyah-vm-config/vdevices | grep -c ^bell-)" = 5
+truncate -s 1024 data.img
+ln -s data.img data-link
+truncate -s 513 data-bad
+timeout 3 ./named Image initrd data-unaligned data-bad
+for path in missing writerless empty . oversized data-link; do
+    timeout 3 ./named Image initrd data-bad "$path"
+done
+for mode in twice missing; do timeout 3 ./named Image initrd "data-$mode" data.img; done
+cp Image aligned-image
+cp initrd aligned-initrd
+truncate -s 512 aligned-image aligned-initrd
+for path in root-alias disk.img aligned-image aligned-initrd; do
+    timeout 3 ./named aligned-image aligned-initrd data-alias "$path"
+done
+for mode in run all; do
+    timeout 3 ./named Image initrd "data-$mode" data.img
+    test "$(fdtget -tx linux.dtb /virtio_mmio@a005000 reg)" = "0 a005000 0 1000"
+    test "$(fdtget -tu linux.dtb /virtio_mmio@a005000 interrupts)" = "0 21 1"
+    test "$(fdtget -tu rm.dtb /gunyah-vm-config/vdevices/bell-15 interrupts)" = "0 21 1"
+    test "$(fdtget -tu rm.dtb /gunyah-vm-config/vdevices/bell-15 label)" = "15"
+    count=2
+    if test "$mode" = all; then count=6; fi
+    test "$(fdtget -l linux.dtb / | grep -c ^virtio_mmio@)" = "$count"
+    test "$(fdtget -l rm.dtb /gunyah-vm-config/vdevices | grep -c ^bell-)" = "$count"
+done
 ln -sf disk.img seed-link
 for path in root-alias rw.img seed-link missing writerless empty initrd . oversized; do
     timeout 3 ./named Image initrd seed-bad "$path"

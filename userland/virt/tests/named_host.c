@@ -107,7 +107,7 @@ static ssize_t test_random(void *p, size_t size, unsigned flags)
     return (ssize_t)n;
 }
 
-static int opened[5], files;
+static int opened[6], files;
 static int write_calls, sync_calls;
 static int disk_open(const char *path, int flags)
 {
@@ -119,7 +119,7 @@ static int disk_open(const char *path, int flags)
     // Force an impossible span after CLI validation, before boot probes RAM.
     if (IS("mem-length")) ram_bytes = SIZE_MAX;
     int fd = open(path, flags);
-    assert(files < 5);
+    assert(files < 6);
     opened[files++] = fd;
     return fd;
 }
@@ -140,9 +140,15 @@ static struct gh_blk *slot_disk(void)
     return block_routes()->disk;
 }
 
+static struct gh_blk *data_disk(void)
+{
+    return find_block(block_routes(), 0xa005000);
+}
+
 static int disk_sync(int fd)
 {
-    assert(fd == slot_disk()->fd && slot_disk()->writable);
+    assert((fd == slot_disk()->fd && slot_disk()->writable) ||
+           (data_disk() && fd == data_disk()->fd && data_disk()->writable));
     ++sync_calls;
     int retry = IS("blk-rw-flush-retry") || IS("blk-rw-through-retry");
     if (sync_calls == 1 && (retry || IS("blk-rw-flush-error") || IS("blk-rw-through-error") ||
@@ -162,6 +168,11 @@ static ssize_t disk_pwrite(int fd, const void *src, size_t bytes, off_t offset)
             errno = EIO;
             return -1;
         }
+        return pwrite(fd, src, bytes, offset);
+    }
+    if (data_disk()) {
+        assert(fd == data_disk()->fd && bytes == 512 && offset == 512);
+        ++write_calls;
         return pwrite(fd, src, bytes, offset);
     }
     size_t done = write_calls && IS("blk-rw-partial") ? 128 : 0;
@@ -344,6 +355,36 @@ static void dump(const char *name, const uint8_t *p)
     assert(f && fwrite(p, 1, unit, f) == unit && !fclose(f));
 }
 
+static unsigned expected_label;
+
+static void check_data(void)
+{
+    struct gh_blk *disk = data_disk();
+    assert(disk && disk->writable && disk->config.sectors == 2);
+    assert((fcntl(disk->fd, F_GETFL) & O_ACCMODE) == O_RDWR && fcntl(disk->fd, F_GETFD) == FD_CLOEXEC);
+    uint8_t header[16] = {8}, data[512], status = 0xff;
+    struct buffer b[] = {{header, 16, false}, {data, 20, true}, {&status, 1, true}};
+    const char id[20] = "piano-gh-data";
+    assert(block_request(disk, b, 3) == 21 && !status && !memcmp(data, id, 20));
+    disk->dev.accepted = BLK_FLUSH;
+    header[0] = header[8] = 1;
+    memset(data, 0x53, sizeof data);
+    b[1] = (struct buffer){data, 512, false};
+    assert(block_request(disk, b, 3) == 1 && !status && write_calls == 1 && !sync_calls);
+    header[0] = 0;
+    memset(data, 0, sizeof data);
+    b[1].write = true;
+    assert(block_request(disk, b, 3) == 513 && !status && last_read_fd == disk->fd);
+    for (unsigned i = 0; i < sizeof data; ++i) assert(data[i] == 0x53);
+    header[0] = 4;
+    header[8] = 0;
+    b[1] = b[2];
+    assert(block_request(disk, b, 2) == 1 && !status && sync_calls == 1);
+    expected_label = 15;
+    disk->dev.interrupt(&disk->dev);
+    assert(!expected_label);
+}
+
 static void check_seed(void)
 {
     struct gh_blk *seed = find_block(block_routes(), 0xa003000);
@@ -376,7 +417,8 @@ int IOConnectCallMethod(uint32_t connection, uint32_t selector, const uint64_t *
     assert(!memcmp(mapping + 56, "ARMd", 4) && !memcmp(mapping + initrd, "hello", 5));
     assert(!memcmp(p, "\x00\x00\xb1\xd2", 4) && !memcmp(p + 16, "\x04\x00\xb0\xd2\x80\x00\x1f\xd6", 8));
     if (IS("seed-start") || IS("seed-run")) check_seed();
-    if (IS("seed-start") || IS("seed-none") || net_fd >= 0 || IS("off") || IS("hvc-tx") || IS("blk-read") || IS("blk-both")) {
+    if (IS("data-all") || IS("data-run")) check_data();
+    if (IS("data-run") || IS("seed-start") || IS("seed-none") || net_fd >= 0 || IS("off") || IS("hvc-tx") || IS("blk-read") || IS("blk-both")) {
         dump("rm.dtb", p + unit);
         dump("linux.dtb", mapping + dt);
     }
@@ -384,7 +426,7 @@ int IOConnectCallMethod(uint32_t connection, uint32_t selector, const uint64_t *
     ++starts;
     *out = IS("cpus") ? 2 : IS("smp-count") ? 1 :
            IS("smp-four-count") ? 3 : IS("smp-four-extra") ? 5 : requested;
-    return IS("share-all") || IS("start") || IS("seed-start") || IS("seed-none");
+    return IS("data-all") || IS("share-all") || IS("start") || IS("seed-start") || IS("seed-none");
 }
 
 static int feed[2];
@@ -495,8 +537,6 @@ static void block_bell(struct device *d)
 enum { max_segment = 4 << 20, payload = 8192, avail = 4096, used = 5120, header = 7500, status = 7520 };
 struct block_desc { uint64_t at; uint32_t len; uint16_t flags, next; };
 static _Alignas(16) uint8_t mem[payload + max_segment + 512];
-
-static unsigned expected_label;
 
 static uint32_t dual_mmio(const struct block_route *routes, unsigned i, unsigned offset, int event, uint32_t value)
 {
@@ -1362,12 +1402,12 @@ int IOConnectTrap2(uint32_t connection, uint32_t index, uintptr_t first, uintptr
         return 0;
     }
     if (IS("share-run") || share_fault()) return share_event(e);
-    if (IS("seed-run")) {
+    if (IS("seed-run") || IS("data-run")) {
         assert(++runs <= 2);
         if (runs == 1) {
-            *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventRead, 0xa003010, 4, 0};
+            *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventRead, IS("data-run") ? 0xa005010 : 0xa003010, 4, 0};
         } else {
-            assert(e->value == 38);
+            assert(e->value == (IS("data-run") ? 518 : 38));
             *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventExit, 0, 0, kSm8750GunyahExitOff};
         }
         return 0;
@@ -1468,6 +1508,9 @@ static int checked_launch(int argc, char **argv, int blocked)
         }
         if (!strncmp(mode, "share-", 6) && !IS("share-all") && !IS("share-image"))
             assert(strstr(line, "--share-ro"));
+        if (IS("data-bad")) assert(strstr(line, "--data-disk"));
+        if (IS("data-unaligned")) assert(strstr(line, "--data-disk file, 512-byte aligned"));
+        if (IS("data-alias")) assert(strstr(line, "--data-disk aliases"));
         if (IS("bad") && !strcmp(argv[1], "missing")) assert(strstr(line, "open Image (0x2)"));
         if (IS("bad") && !strcmp(argv[2], "missing")) assert(strstr(line, "open initramfs (0x2)"));
         if (IS("bad") && !strcmp(argv[2], "initrd") && !strcmp(argv[1], "Image"))
@@ -1570,6 +1613,26 @@ int main(int argc, char **argv)
 {
     assert(argc == 4 || argc == 5);
     mode = argv[3];
+    if (!strncmp(mode, "data-", 5)) {
+        int before = fd_count(), all = IS("data-all"), sparse = IS("data-run");
+        char number[32];
+        if (all) {
+            assert(!socketpair(AF_UNIX, SOCK_DGRAM, 0, pair));
+            snprintf(number, sizeof number, "%d", pair[0]);
+        }
+        char *args[] = {argv[0], argv[1], argv[2], "--data-disk", argv[4], "--disk-rw", "rw.img",
+                        "--seed-ro", "disk.img", "--share-ro", "export", "--console", "--net-fd", number, NULL};
+        int count = all ? 14 : sparse ? 7 : 9;
+        if (IS("data-twice")) args[5] = "--data-disk";
+        if (IS("data-missing")) count = 4;
+        int syntax = IS("data-twice") || IS("data-missing");
+        assert(checked_launch(count, args, 0) == (syntax ? 2 : !sparse));
+        if (all) close(pair[1]);
+        assert(starts == (all || sparse) && creates == starts && stops == starts && closes == starts);
+        assert(runs == 2 * sparse && !data_disk() && fd_count() == before);
+        assert(sync_calls == (syntax ? 0 : starts ? 3 : 1));
+        return 0;
+    }
     if (!strncmp(mode, "share-", 6)) {
         int master = -1, slave = -1;
         if (share_fault()) {

@@ -79,7 +79,7 @@ static inline void tree_cells(struct tree *t, const char *name, const uint32_t *
 enum { guest_seed_bytes = 32, guest_utc_digits = 10 };
 #define GUEST_UTC_MIN 1704067200LL  // 2024-01-01 UTC
 #define GUEST_UTC_MAX 4102444800LL  // 2100-01-01 UTC
-enum { guest_seed_slot = 3, guest_share_slot = 4 };
+enum { guest_seed_slot = 3, guest_share_slot = 4, guest_data_slot = 5 };
 
 struct named_boot {
     uint64_t image, initrd, end;

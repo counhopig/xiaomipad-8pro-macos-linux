@@ -9,13 +9,19 @@ export LC_ALL=C
 umask 022
 die() { echo "alpine-vm: $*" >&2; exit 1; }
 usage() {
-    die 'use --busybox FILE --ssh-pubkey FILE --out NEW_DIR [--size-mib N] [--strict-blk-serial] [--docker [--docker-ssh-pubkey FILE]]
+    die 'use --busybox FILE --ssh-pubkey FILE --out NEW_DIR [--size-mib N] [--strict-blk-serial] [--data-disk] [--docker [--docker-ssh-pubkey FILE]]
     --rootfs-dir DIR or --minirootfs FILE --sha256 HEX --apk-cache FILE --apk-sha256 HEX'
 }
 tree= tarball= digest= cache= lock= bb= key= out= size=2048
-docker= docker_key= strict=
+docker= docker_key= strict= data=
 packages=()
 while (($#)); do
+    if [[ $1 == --data-disk ]]; then
+        [[ -z $data ]] || usage
+        data=+data
+        shift
+        continue
+    fi
     if [[ $1 == --strict-blk-serial ]]; then
         [[ -z $strict ]] || usage
         strict=yes
@@ -31,7 +37,7 @@ while (($#)); do
         shift
         continue
     fi
-    [[ -n ${2:-} && $2 != --docker && $2 != --strict-blk-serial ]] || usage
+    [[ -n ${2:-} && $2 != --docker && $2 != --strict-blk-serial && $2 != --data-disk ]] || usage
     case $1 in
         --rootfs-dir) tree=$2 ;;
         --minirootfs) tarball=$2 ;;
@@ -94,6 +100,14 @@ mkdir -p "$ram"/{dev,proc,sys,newroot,bin} "$r"
 install -m755 "$bb" "$ram/bin/busybox"
 install -m755 "$(dirname "$0")/init-switchroot" "$ram/init"
 # Opt in when building the matching root and initramfs for the chosen marker.
+if [[ $data ]]; then
+    strict=yes
+    target=mnt/data
+    if [[ $docker ]]; then target=var/lib/docker; fi
+    sed -i "s|@DATA_TARGET@|$target|" "$ram/init"
+else
+    sed -i '/^# BEGIN DATA$/,/^# END DATA$/d' "$ram/init"
+fi
 if [[ ! $strict ]]; then
     sed -i '/^# BEGIN STRICT$/,/^# END STRICT$/d' "$ram/init"
 fi
@@ -101,14 +115,14 @@ extra=()
 case ${PIANO_SEED_RO:-0} in
     0)
         if [[ $strict ]]; then
-            echo root >"$ram/piano,strict-blk-serial"
+            echo "root$data" >"$ram/piano,strict-blk-serial"
         else
             # Keep the original single-disk init byte for byte.
             sed -i '/^# BEGIN SEED$/,/^else # SINGLE DISK$/d; /^fi # END SEED$/d' "$ram/init"
         fi ;;
     1)
         extra=(stat ls)
-        if [[ $strict ]]; then echo root+seed >"$ram/piano,strict-blk-serial"; fi ;;
+        if [[ $strict ]]; then echo "root+seed$data" >"$ram/piano,strict-blk-serial"; fi ;;
     *) die 'invalid PIANO_SEED_RO' ;;
 esac
 case ${PIANO_SHARE_RO:-0} in
@@ -116,6 +130,7 @@ case ${PIANO_SHARE_RO:-0} in
     1) extra=(stat ls) ;;
     *) die 'invalid PIANO_SHARE_RO' ;;
 esac
+if [[ $data ]]; then extra=(stat ls); fi
 for cmd in "${extra[@]}" sh mount cat grep tr date readlink sleep sync poweroff switch_root; do
     ln -s busybox "$ram/bin/$cmd"
 done
@@ -157,6 +172,13 @@ if [[ ${PIANO_SEED_RO:-0} == 1 ]]; then
 fi
 if [[ ${PIANO_SHARE_RO:-0} == 1 ]]; then
     mkdir -m755 mnt/share || die 'existing /mnt/share'
+fi
+if [[ $data ]]; then
+    [[ $(realpath -m "$target") == "$r/$target" ]] || die "linked /$target"
+    mkdir -p "$target"
+    [[ $(stat -c '%u:%g' "$target") == 0:0 ]] || die "unsafe /$target"
+    entries=$(ls -A "$target" && echo .) || die "cannot inspect /$target"
+    [[ $entries == . ]] || die "nonempty /$target"
 fi
 mkdir -p dev proc sys run etc/{network,ssh,runlevels/{sysinit,boot,default,shutdown}}
 rm -f etc/ssh/ssh_host_*
@@ -237,7 +259,7 @@ net.ipv4.ip_forward=1
 net.bridge.bridge-nf-call-iptables=1
 net.bridge.bridge-nf-call-ip6tables=1
 CONFIG
-    # Keep /var/lib/docker on the guest ext4 root. Only guest admins use Docker.
+    # The data initramfs mounts /var/lib/docker before OpenRC. Only guest admins use Docker.
     # gh-nat --forward 2222:22 --forward 8080:8080 listens on host loopback.
     # Publish with docker run -p 10.0.2.15:8080:80 IMAGE inside the VM.
     cat >etc/docker/daemon.json <<'CONFIG'

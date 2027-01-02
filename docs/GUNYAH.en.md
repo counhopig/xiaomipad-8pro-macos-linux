@@ -38,7 +38,7 @@ Replace `--console` with `--raw-console` only when stdin and stdout share the sa
 
 - `--cpus` accepts 1, 2 or 4 (default 1). `--mem-mb` accepts even values from 512 through 2048 MiB (default 512). On `Create NoMemory`, wait for host memory pressure to ease or reduce `--mem-mb`.
 - `gh-linux` sets the device tree properties `/chosen/rng-seed` (32 random bytes) and `/chosen/piano,utc-seconds` (host Unix time) automatically. Early userspace sets the clock from a valid timestamp, by default mounts `/dev/vda` as writable ext4 and uses `switch_root` to hand PID 1 to Alpine’s `/sbin/init`. Read-only `--disk` cannot boot this image.
-- Pass `--strict-blk-serial` to `alpine-vm.sh` to require a writable `piano-gh-linux` disk regardless of probe order. With `PIANO_SEED_RO=1`, the initramfs also requires a read-only `piano-gh-seed` disk. The archive marker `/piano,strict-blk-serial` selects the layout independently of the chosen property. Missing disks time out after ten seconds. Unknown or duplicate serials, wrong modes, invalid markers and mount source mismatches stop boot. Omit the option to retain legacy discovery.
+- Pass `--strict-blk-serial` to `alpine-vm.sh` to require a writable `piano-gh-linux` disk regardless of probe order. With `PIANO_SEED_RO=1`, the initramfs also requires a read-only `piano-gh-seed` disk. The archive marker `/piano,strict-blk-serial` selects the layout independently of the chosen property. Missing disks time out after ten seconds. Unknown or duplicate serials, wrong modes, invalid markers and mount source mismatches stop boot. Omit both this option and `--data-disk` to retain legacy discovery.
 - For a project disk alone, prefix the Alpine build with `PIANO_SEED_RO=1`. Use the matching initramfs and root image and prepare `project.ext4` as shown below.
 - Append `--seed-ro project.ext4` once alongside `--disk-rw alpine.ext4`. Use a separate regular file (512 B to 1 TiB, multiple of 512 B, no symlink or root alias). With `/chosen/piano,seed-ro` set to the string `1`, early userspace identifies the writable root and read-only project by serial (`piano-gh-linux` and `piano-gh-seed`) and checks both modes. It mounts the project at `/mnt/project` with `ro,noload,nodev,nosuid,noexec`.
 - Append `--share-ro <host_dir>` once to export a controlled host directory over read-only `9P2000.L`. Use a guest image with `PIANO_SHARE_RO=1` support to mount tag `host` at `/mnt/share` when `/chosen/piano,share-ro` is the string `1`. Slot 4 (MMIO `0x0a004000`, SPI 20, RM bell 14) can coexist with `--seed-ro`. The host resolves the supplied path at startup. Keep the tree free of secrets, mount aliases and concurrent writers. Guest walks reject symlinks.
@@ -58,6 +58,27 @@ DOCKER_HOST=ssh://docker-ssh@127.0.0.1:2222 docker version
 ~~~
 
 To serve HTTP on the Mac’s loopback interface, add a second `--forward 8080:8080` before `--`. For a trusted arm64 image serving port 80, run `docker run -p 10.0.2.15:8080:80 IMAGE` as a guest administrator. This publishes on the guest’s DHCP address. Connect from macOS at `127.0.0.1:8080`.
+
+## Persistent data disk
+
+Add `--data-disk` to the `alpine-vm.sh` build above. It enables strict discovery automatically. With `--docker`, PID 1 mounts the disk at `/var/lib/docker` before handing control to Alpine and OpenRC starts Docker. Without Docker the mountpoint is `/mnt/data`. Use the matching root and initramfs together. A legacy initramfs may mistake the data disk for the root.
+
+On Linux, create a **new** image once in an empty directory.
+
+~~~sh
+mke2fs -t ext4 data.ext4 8G
+~~~
+
+Copy the unmounted image to macOS alongside the VM files. Use a separate writable regular file (512 B to 1 TiB, multiple of 512 B, no symlink or alias of the kernel, initramfs, root or seed).
+
+~~~sh
+./gh-nat --forward 2222:22 -- ./gh-linux Image initramfs-switchroot.gz \
+  --cpus 2 --mem-mb 2048 --console --disk-rw alpine.ext4 --data-disk data.ext4
+~~~
+
+The initramfs requires exactly one `piano-gh-data` with `ro=0` alongside the root and any required seed. It never formats the disk. A missing disk, duplicate serial, wrong mode, failed ext4 mount or incorrect source or flags stops boot. After a clean shutdown, reuse the same data file with a rebuilt matching pair to retain Docker images, containers and local volumes. Keep backups and use one VM at a time.
+
+Live SM8750 resource manager validation on `f51fb109` is pending for the six-device configuration with slot 5 (MMIO `0x0a005000`, SPI 21, TX doorbell 15).
 
 ## Stage 16 read-only share with a project disk
 

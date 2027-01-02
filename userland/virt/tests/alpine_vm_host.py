@@ -13,7 +13,8 @@ from subprocess import check_output, run
 from tempfile import TemporaryDirectory
 
 guest = Path(__file__).resolve().parents[1] / "guest"
-init = (guest / "init-switchroot").read_text()
+data_init = (guest / "init-switchroot").read_text().replace("@DATA_TARGET@", "var/lib/docker")
+init = re.sub(r"(?ms)^# BEGIN DATA\n.*?^# END DATA\n", "", data_init)
 legacy_init = re.sub(r"(?ms)^# BEGIN STRICT\n.*?^# END STRICT\n", "", init)
 parser = init.split("mount -t devtmpfs")[0] + 'read_utc && echo "$utc"'
 for value in (b"1704067200", b"1900000000", b"4102444800"):
@@ -35,7 +36,7 @@ with TemporaryDirectory() as tmp:
     Path("tools/busybox").write_text('#!/bin/sh\necho "$$ $*" >>trace\n')
     Path("tools/busybox").chmod(0o755)
     strict = Path("piano,strict-blk-serial")
-    script = init.replace("/" + strict.name, str(strict.resolve()))
+    script = data_init.replace("/" + strict.name, str(strict.resolve()))
     script = script.replace("/bin:/sbin:/usr/bin:/usr/sbin", "$PWD/tools")
     script = script.replace("/bin/busybox switch_root", "busybox switch_root")
     script = script.replace("-b ", "-f ").replace("[ -c ", "[ -e ")
@@ -44,6 +45,8 @@ with TemporaryDirectory() as tmp:
     assert not re.search(r"\b(mkfs|mke2fs|wipefs|dd)\b", script)
     # Prevent shells from implicitly execing the last command.
     script += "\nexit 44\n"
+    data_script = script
+    script = re.sub(r"(?ms)^# BEGIN DATA\n.*?^# END DATA\n", "", script)
     mocks = """
 echo "$$" >trace
 record() { echo "$*" >>trace; [ "$*" != "$error" ]; }
@@ -271,6 +274,54 @@ poweroff() { record poweroff "$@"; exit 42; }
     strict.mkdir()
     before_mount("strict serial marker")
     strict.rmdir()
+    # Exercise the Docker data init before OpenRC can run, even with data first.
+    old_script, script = script, data_script
+    old_handoff = handoff
+    docker_dir = Path("newroot/var/lib/docker")
+    docker_dir.mkdir(parents=True)
+    before_mount("strict serial marker")
+    strict.write_bytes(b"root+seed\n")
+    before_mount("strict serial marker")
+    strict.write_bytes(b"root+seed+data\n")
+    assert boot("wait for required disk serials", waits=10)[:-2] == early + [set_time] + ["sleep 1"] * 10
+    for root, seed, data in (("vda", "vdb", "vdc"), ("vdc", "vdb", "vda")):
+        device(root, "piano-gh-linux", "0")
+        device(seed, "piano-gh-seed", "1")
+        device(data, "piano-gh-data", "0")
+        base_rows = (f"{tmp}/dev/{root} {tmp}/newroot ext4 rw,relatime 0 0\n"
+                     f"{tmp}/dev/{seed} {tmp}/newroot/mnt/project ext4 ro,nosuid,nodev,noexec 0 0\n")
+        row = f"{tmp}/dev/{data} {tmp}/newroot/var/lib/docker ext4 rw,relatime 0 0\n"
+        mounts.write_text(base_rows + row)
+        handoff = [f"mount -t ext4 -o rw /dev/{root} /newroot",
+                   f"mount -t ext4 -o ro,noload,nodev,nosuid,noexec /dev/{seed} /newroot/mnt/project",
+                   f"mount -t ext4 -o rw /dev/{data} /newroot/var/lib/docker", *legacy[1:]]
+        boot()
+    device("vdd", "piano-gh-data", "0")
+    before_mount("duplicate data")
+    shutil.rmtree("sys/block/vdd")
+    Path("dev/vdd").unlink()
+    device(data, "piano-gh-data", "1")
+    before_mount("data mode /dev/vda")
+    device(data, "piano-gh-data", "0")
+    assert boot("mount data", error=handoff[2])[-3] == handoff[2]
+    for bad, reason in (("", "data missing"), (row.replace(data, root), "data source"),
+                        (row.replace("ext4", "tmpfs"), "data source"), (row.replace("rw,", "ro,"), "data flags")):
+        mounts.write_text(base_rows + bad)
+        assert legacy[1] not in boot(reason)
+    strict.write_bytes(b"root+data\n")
+    before_mount("unexpected seed")
+    shutil.rmtree("sys/block/vdb")
+    mounts.write_text(base_rows.splitlines(keepends=True)[0] + row)
+    handoff.pop(1)
+    boot()
+    (docker_dir / "old").touch()
+    assert legacy[1] not in boot("data not empty")
+    script, handoff = old_script, old_handoff
+    shutil.rmtree("sys/block/vdc")
+    Path("dev/vdc").unlink()
+    device("vdb", "piano-gh-linux", "0")
+    device("vda", "piano-gh-seed", "1")
+    mounts.write_text(table)
     strict.write_bytes(b"root+seed\n")
     # Simulate a failed marker read even when tests run as root.
     assert boot("strict serial marker", error="read marker")[:-2] == early + [set_time]
@@ -375,6 +426,7 @@ with TemporaryDirectory() as tmp:
         assert result.returncode and message in result.stderr, result.stderr
         assert not Path("out").exists()
 
+    reject(["--data-disk"] * 2, b"use --busybox")
     reject(["--strict-blk-serial"] * 2, b"use --busybox")
     reject(tree, b"--ssh-pubkey")
     reject(tree + key, b"--ssh-pubkey")
@@ -557,6 +609,7 @@ echo "$*" >"$RECORD/apk"
     parent.rmdir()
     build()
     archive = gzip.decompress(ram.read_bytes())
+    assert hashlib.sha256(ram.read_bytes()).hexdigest() == "bf2356eff974008bc5636a2ec63cceff5e68c0e9279d582e9c0c9d43a0d151f4"
     share_init = check_output(["cpio", "-i", "--to-stdout", "init"], input=archive)
     assert share_init == re.sub(r"(?ms)^# BEGIN SEED.*?^else # SINGLE DISK\n|^fi # END SEED\n", "", legacy_init).encode()
     assert {"bin/stat", "bin/ls"} <= set(check_output(["cpio", "-it"], input=archive).decode().splitlines())
@@ -574,12 +627,14 @@ echo "$*" >"$RECORD/apk"
     parent.rmdir()
     build()
     archive = gzip.decompress(Path("out/initramfs-switchroot.gz").read_bytes())
+    assert hashlib.sha256(ram.read_bytes()).hexdigest() == "ef30a343971bb4e3b0f51dcf6ce8a1d53e09b39d690232d6cea5ed6251965be4"
     seed_init = check_output(["cpio", "-i", "--to-stdout", "init"], input=archive)
     assert hashlib.sha256(seed_init).hexdigest() == "deae795d311587d921035cc58373d07d0967e8e7e84de64948938fb0cf604e93"
     assert not inspect("stat /mnt/share")
     env["PIANO_SHARE_RO"] = "1"
     build()
     archive = gzip.decompress(ram.read_bytes())
+    assert hashlib.sha256(ram.read_bytes()).hexdigest() == "fa03bf52c5a9be22d563275d97557618fb345117d5c29d2c8e7233e528c2788b"
     assert check_output(["cpio", "-i", "--to-stdout", "init"], input=archive) == legacy_init.encode()
     del env["PIANO_SHARE_RO"]
     assert {"bin/stat", "bin/ls"} <= set(check_output(["cpio", "-it"], input=archive).decode().splitlines())
@@ -595,6 +650,17 @@ echo "$*" >"$RECORD/apk"
         packed = check_output(["cpio", "-i", "--to-stdout", "init"], input=archive)
         assert packed == re.sub(r"(?ms)^# BEGIN SHARE\n.*?^# END SHARE\n", "", init).encode()
         run(["sh", "-n"], input=packed, check=True)
+        expected = {"1": "dd0e8f8da951dc7437b23f42b73ea8e2a29e494fcd736e4bfc3c8924def72fac",
+                    "0": "48f505f9cb9f4a4d432db434ede9c572bff3171e2a6930447b63160873592a5f"}
+        assert hashlib.sha256(ram.read_bytes()).hexdigest() == expected[setting]
+    cmd.pop()
+    cmd.append("--data-disk")
+    env["PIANO_SEED_RO"] = "1"
+    build()
+    archive = gzip.decompress(ram.read_bytes())
+    assert check_output(["cpio", "-i", "--to-stdout", strict.name], input=archive) == b"root+seed+data\n"
+    assert b"target=/newroot/mnt/data" in check_output(["cpio", "-i", "--to-stdout", "init"], input=archive)
+    assert "Type: directory" in inspect("stat /mnt/data")
     cmd.pop()
     del env["PIANO_SEED_RO"]
     build()
@@ -739,6 +805,16 @@ docker() { printf '%s\n' "$@" >docker.args; echo "$info_mock"; return "$docker_r
     for setting in ("ipv4/ip_forward", "bridge/bridge-nf-call-iptables", "bridge/bridge-nf-call-ip6tables"):
         reject_fixture("proc/sys/net/" + setting, "0", setting)
     assert inspect("cat " + ssh + "/authorized_keys").strip() == public.decode()
+    shutil.rmtree("out")
+
+    Path("root/var/lib/docker").mkdir(parents=True)
+    run(build + ["--data-disk"], check=True, env=env)
+    archive = gzip.decompress(ram.read_bytes())
+    assert check_output(["cpio", "-i", "--to-stdout", strict.name], input=archive) == b"root+data\n"
+    packed = check_output(["cpio", "-i", "--to-stdout", "init"], input=archive)
+    assert packed == re.sub(r"(?ms)^# BEGIN SHARE\n.*?^# END SHARE\n", "", data_init).encode()
+    assert "Type: directory" in inspect("stat /var/lib/docker")
+    check_services()
     shutil.rmtree("out")
 
     build += docker_key
