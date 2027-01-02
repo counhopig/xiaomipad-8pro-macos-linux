@@ -765,7 +765,7 @@ class TabletInstaller(main.Installer):
         add('version', version_file, 'VERSION')
         self.manifest = dict(version, files=files, layout=self.args.layout, store_bytes=self.table.part(MACOS_NAME).size)
         self.verify_files(files)
-        esp_firmware.read_bundle(self)
+        self.update_firmware = esp_firmware.read_bundle(self)
 
     def update_files(self):
         # Fixed destinations only. An ESP manifest may never supply a path.
@@ -817,21 +817,99 @@ class TabletInstaller(main.Installer):
             self.local_bundle(dict(files=paths, version=version))
             need(self.manifest == manifest, 'Persisted update manifest differs')
 
+    def check_update_space(self, root, *, target=None):
+        # Mirror main._update_with_system's forward order. The tablet keeps
+        # the installed system and only resumes non-replacement transactions.
+        managed = [
+            ('payload', BOOT, 'EFI/DARWIN/BOOT.PREV.BIN'),
+            ('version', VERSION, None),
+            ('uni_xnu_efi', 'EFI/UniXNU/UniXNU.efi', 'EFI/UniXNU/UniXNU.prev.efi'),
+        ]
+        roles = self.update_files()
+        if 'ext4_dxe' in roles:
+            managed.append(('ext4_dxe', 'EFI/UniXNU/Ext4Dxe.efi', None))
+        fs = os.statvfs(root)
+        cluster = max(4096, fs.f_frsize or fs.f_bsize)
+
+        def allocated(length):
+            return (length + cluster - 1) // cluster * cluster
+
+        sizes = {role: allocated(self.file(role).stat().st_size) for role in roles}
+        used = peak = 0
+
+        def size(rel):
+            path = root / rel
+            return allocated(path.stat().st_size) if path.is_file() else 0
+
+        def replace_file(rel, incoming):
+            nonlocal used, peak
+            # put unlinks and cp truncates a stale temporary only at
+            # this step. The destination survives until the rename.
+            used += incoming - size(rel + '.NEW')
+            peak = max(peak, used)
+            used -= size(rel)
+
+        if target is not None:
+            # put creates setup/update before writing the first staged file.
+            used += cluster * sum(not (root / rel).is_dir() for rel in (DIR, STAGED))
+            peak = used
+            for role, name in roles.items():
+                replace_file(STAGED + '/' + name, sizes[role])
+            replace_file(UPDATE_TARGET, allocated(len(target)))
+            # Both tablet transaction states have fixed paths and hashes and fit in one cluster.
+            used += cluster
+            peak = max(peak, used)
+        else:
+            # A PREPARED resume rewrites the transaction before any rotation
+            # can free space. The existing record survives until rename.
+            peak = cluster
+
+        # publish keeps the old generation. Never rely on reclaiming a
+        # stale update.new or update.old, even on an interrupted update.
+        base = root / esp_firmware.BASE
+        current_tree = base / 'current'
+        pending = any(not (current_tree / rel).is_file() or main.digest(current_tree / rel) != sha
+                      for rel, _, sha in self.update_firmware)
+        firmware_bytes = 0
+        if pending:
+            directories = {parent for rel, _, _ in self.update_firmware for parent in Path(rel).parents}
+            firmware_bytes = cluster * (len(directories) + int(not base.is_dir()))
+            firmware_bytes += sum(allocated(path.stat().st_size) for _, path, _ in self.update_firmware)
+            used += firmware_bytes
+            peak = max(peak, used)
+
+        if target is not None and not any(size(prev) for _, _, prev in managed if prev):
+            # Preserve the original first-update budget alongside the new records.
+            peak = max(peak, sum(sizes.values()) + allocated(len(target)) + cluster + firmware_bytes
+                       + sum(sizes[role] for role, _, _ in managed)
+                       + sum(size(rel) for _, rel, prev in managed if prev))
+
+        for role, rel, prev in managed:
+            current = size(rel)
+            # Never count space released by a rotation that main skips.
+            if current and current == sizes[role] and main.digest(root / rel) == self.manifest['files'][role]['sha256']:
+                continue
+            if prev and (root / rel).is_file():
+                replace_file(prev, current)
+                if role == 'payload':
+                    replace_file(main.BOOT_PREV_ID, cluster)
+            replace_file(rel, sizes[role])
+        # ESP_COMMITTED needs UPDATE.TXN.NEW after publication, even on
+        # a resume where firmware and all managed files already match.
+        peak = max(peak, used + cluster)
+        need(shutil.disk_usage(root).free >= peak + 32 * MIB, 'Insufficient ESP space for resumable update')
+
     def stage_target(self):
         """Only publish PREPARED after a remount and full readback of this exact mkapfs result."""
         roles = self.update_files()
         with self.esp(True) as root:
             need(not (root / UPDATE_TXN).exists(), 'Unexpected update transaction')
-            # Retain space for .NEW and the previous loader and payload.
-            reserve = sum(self.file(role).stat().st_size for role in roles)
-            reserve += sum(self.file(role).stat().st_size for role in roles if role not in ('stage0', 'uefi_esp'))
-            reserve += sum((root / rel).stat().st_size for rel in (BOOT, 'EFI/UniXNU/UniXNU.efi')
-                           if (root / rel).is_file())
-            need(shutil.disk_usage(root).free >= reserve + 32 * MIB, 'Insufficient ESP space for resumable update')
+            metadata = dict(binding=self.update_binding(), manifest=self.manifest)
+            target = json.dumps(metadata, sort_keys=True).encode()
+            self.check_update_space(root, target=target)
             for role, name in roles.items():
                 put(root, STAGED + '/' + name, self.file(role))
-            metadata = dict(binding=self.update_binding(), manifest=self.manifest)
-            put(root, UPDATE_TARGET, json.dumps(metadata, sort_keys=True).encode())
+            put(root, UPDATE_TARGET, target)
         with self.esp() as root:
             self.read_target(root, resume=False)
 
@@ -839,6 +917,7 @@ class TabletInstaller(main.Installer):
         if self.resuming_update:
             with self.esp() as root:
                 self.read_target(root, resume=True)
+                self.check_update_space(root)
         else:
             self.events.step('download')
             with self.esp() as root:
