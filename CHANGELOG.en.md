@@ -5,6 +5,29 @@
 
 > `counhopig/xiaomipad-8pro-macos-linux` uses independent versioning starting at **`1.0.0`** for Xiaomi Pad 8 Pro (`piano`); section `0.11.0` and earlier are preserved verbatim from upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro.
 
+## 2.4.9
+
+2027-01-02 · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)
+
+- **Trackpad and keyboard** · The keyboard driver holds a pending single tap for 80 ms so a two-finger gesture can cancel it and prevent a stray `leftMouseDown`. (#298, fixes #295)
+- **Adreno GPU and Metal, wave 2** · `machdep.sm8750_gpu_memory` reports SMMU TLBI cuts by origin and span bucket, plus elapsed invalidation time. Metal packs texture uploads to distinct private backings into two slots. It batches retired command buffers under one pool lock, then closes buffer objects in FIFO order after unlocking. (#299, #300, #301)
+- **Charging** · SC8541 PPS voltage requests reserve 200 mV for rebound when the load drops. An independent latch retains the conservative voltage ceiling after high cable loss. Fault snapshots preserve `FaultMs` and `FaultIbusMa` across sessions. Hardware `VBUS_ERRORHI` protection remains active. (#302)
+- **Power diagnostics** · Read-only diagnostics expose `AdspMetadataSha256` and four `McaUsbCProbe` slots. If the queue is busy, each unsent slot gets up to two more offers at idle. USB attachment or contract generation changes trigger a fresh probe. Charging policy and hash checks are unchanged. (#303, #310)
+- **Boot and Fastboot** · `boot-switch next fastboot [--no-reboot]` schedules Fastboot with an orderly macOS restart by default. A strong definition of the private `_sm8750_prepare_fastboot()` KPI also restores Fastboot from `PianoStatus` in non-root Aqua sessions. (#304)
+- **Gunyah virtualization, stage 17** · `--docker-ssh-pubkey` enables a restricted `docker-ssh` account for `DOCKER_HOST=ssh://`. `--strict-blk-serial` makes `init-switchroot` identify virtio-blk disks by serial. Optional `--data-disk` mounts persistent ext4 storage in slot 5 before OpenRC and Docker start. Six-device validation on SM8750 RM hardware is pending. (#305, #306, #308)
+- **Installer** · On `Unfinished LP snapshot`, `stock-probe` and `probe-stock` inspect `/metadata/ota` and `-cow` headers read-only and report redacted `snapshot_diag` results. Installation remains blocked. (#307, #283 phase 1)
+- **Host builds** · @RikkaCode added experimental offline assembly of prebuilt bundles as a non-root user on `aarch64` Linux. Execution on a native ARM64 host is pending. (#292, #240)
+- **Documentation** · REQ-022 updated 17 Markdown files comprising 7 Chinese/English guide pairs (14 files) and 3 English subsystem READMEs (`boot-mailbox`, `adreno830`, `power`). (#309)
+
+**RC4 (`baa7760a`) results on `f51fb109`**
+
+- `boot-switch next fastboot` completed an orderly restart to Fastboot in 13.06 s end to end with no black screen.
+- `hardware-diag` reported `12/12 PASS` with `guard_healthy=true` at 180 s. There were 0 panics, 0 real SMMU faults and 0 GPU recoveries.
+- GPU wave 2 TLBI telemetry was active, and wired memory fell back to 79 MiB.
+- `PianoKeyboard` reported `mt=1` with taps enabled and 0 errors. Host replays verified the 80 ms tap deferral. Two-finger scrolling feel still needs an interactive trackpad test.
+- `PianoChargePump` reported `MiPpsKeys=10` and `HwFaultLatched=0`. Host sweeps over 40–250 mΩ verified the 200 mV margin. A full charger stress test from 95% to 100% under high voltage drop remains pending.
+- Across two rounds, all 8 `McaUsbCProbe` attempts returned `ok/0/280` (8/8), with 0 `send/ffffffff` results, `Supervised=1` and `UCSIError=0`.
+
 ## 2.4.8
 
 2027-01-01 · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)
