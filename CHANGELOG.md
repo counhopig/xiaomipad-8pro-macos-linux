@@ -5,6 +5,29 @@
 
 > 本仓采用独立版本号（自 **`1.0.0`** 起），记录 `counhopig/xiaomipad-8pro-macos-linux` 在小米平板 8 Pro（`piano`）上的演进；下方 `0.11.0` 及更早版本为上游 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 的历史记录（原样保留）。小米平板 8 Pro 的实际支持情况以[本仓硬件状态](README.md#硬件支持状态)为准。
 
+## 2.4.9
+
+2027-01-02 · 小米平板 8 Pro（`piano`）· macOS 27.3（`26C62`）
+
+- **触控板与键盘**　键盘驱动将待确认的单指轻点延迟 80 ms。期间若识别到双指手势，就取消轻点，避免滚动前误发 `leftMouseDown`。（#298，修复 #295）
+- **Adreno GPU 与 Metal 第二轮优化**　`machdep.sm8750_gpu_memory` 按来源和跨度区间统计 SMMU TLBI 切分，并记录失效操作耗时。Metal 用两个槽位合并上传底层私有存储不同的纹理。回收命令缓冲区时只取一次池锁，解锁后按先进先出顺序关闭缓冲对象。（#299、#300、#301）
+- **充电**　SC8541 的 PPS 电压请求为卸载回弹预留 200 mV 余量。确认线损过高后，独立锁存保守电压上限。故障快照跨会话保留 `FaultMs` 和 `FaultIbusMa`，硬件 `VBUS_ERRORHI` 保护继续生效。（#302）
+- **电源诊断**　新增只读的 `AdspMetadataSha256` 和四槽 `McaUsbCProbe`。队列繁忙时，每个未发送的槽位可在空闲时再提交最多两次。USB 连接状态或供电合约代次变化后自动重新探测。充电策略和哈希校验保持不变。（#303、#310）
+- **启动与 Fastboot**　`boot-switch next fastboot [--no-reboot]` 设置下次进入 Fastboot，默认由 macOS 正常重启。私有 KPI `_sm8750_prepare_fastboot()` 的强符号定义也恢复了非 root Aqua 会话中 `PianoStatus` 的 Fastboot 功能。（#304）
+- **Gunyah 虚拟化第 17 阶段**　`--docker-ssh-pubkey` 启用受限的 `docker-ssh` 账户，供 `DOCKER_HOST=ssh://` 使用。启用 `--strict-blk-serial` 后，`init-switchroot` 按序列号识别 virtio-blk 磁盘。可选的 `--data-disk` 在 OpenRC 和 Docker 启动前挂载槽位 5 的持久化 ext4 数据盘。六设备配置仍待 SM8750 RM 实机验证。（#305、#306、#308）
+- **安装器**　遇到 `Unfinished LP snapshot` 时，`stock-probe` 和 `probe-stock` 只读检查 `/metadata/ota` 和 `-cow` 头部，输出脱敏的 `snapshot_diag` 结果。安装仍会被阻止。（#307、#283 第一阶段）
+- **主机构建**　@RikkaCode 新增实验性支持，允许普通用户在 `aarch64` Linux 上离线组装预构建包。仍待原生 ARM64 主机运行验证。（#292、#240）
+- **文档**　REQ-022 更新了 17 个 Markdown 文件，包括 7 对中英文指南（14 个文件）和 3 份英文子系统 README（`boot-mailbox`、`adreno830`、`power`）。（#309）
+
+**RC4（`baa7760a`）在 `f51fb109` 上的实测结果**
+
+- `boot-switch next fastboot` 正常重启至 Fastboot，全程 13.06 秒，未出现黑屏。
+- `hardware-diag` 结果为 `12/12 PASS`，第 180 秒时 `guard_healthy=true`。内核崩溃、真实 SMMU 故障和 GPU 恢复均为 0 次。
+- GPU 第二波优化的 TLBI 遥测已生效，锁定内存回落至 79 MiB。
+- `PianoKeyboard` 显示 `mt=1`，轻点已启用，错误数为 0。主机回放验证了 80 ms 的轻点延迟，双指滚动手感仍待触控板交互实测。
+- `PianoChargePump` 显示 `MiPpsKeys=10`、`HwFaultLatched=0`。主机在 40–250 mΩ 范围内扫描验证了 200 mV 裕量，高压降下从 95% 充至 100% 的压力测试仍待接入充电器完成。
+- `McaUsbCProbe` 两轮共 8 次探测均返回 `ok/0/280`（8/8），`send/ffffffff` 出现 0 次，`Supervised=1`、`UCSIError=0`。
+
 ## 2.4.8
 
 2027-01-01 · 小米平板 8 Pro（`piano`）· macOS 27.3（`26C62`）

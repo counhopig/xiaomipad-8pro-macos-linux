@@ -64,7 +64,7 @@ Agents and reviewers must use isolated keyless inputs. Private owner builds may 
 
 ## Hardware Support Status
 
-**v2.4.8 reference device** · Xiaomi Pad 8 Pro (`piano`, 16 GB / 512 GB, BOE `gpio100=1`). CSOT, other capacities, Global hardware and Global ROMs each need separate testing.
+**v2.4.9 reference device** · Xiaomi Pad 8 Pro (`piano`, 16 GB / 512 GB, BOE `gpio100=1`). CSOT, other capacities, Global hardware and Global ROMs each need separate testing.
 
 | Subsystem | Status | Tested scope and limits |
 |---|---|---|
