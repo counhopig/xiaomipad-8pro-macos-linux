@@ -17,15 +17,16 @@ typedef struct {
 typedef struct {
     uint32_t version, owner, flags, count;
     FpRecord records[GF_MAX_FINGERS];
+    uint64_t generation;
 } FpDb;
 
 bool fp_db_valid(const FpDb *, uid_t);
 bool fp_db_owned_id(const FpDb *, uid_t, size_t, GfFinger *);
 bool fp_db_read(const char *, uid_t, FpDb *);
-bool fp_db_write(const char *, const FpDb *);
+bool fp_db_write(const char *, FpDb *);
 FpRecord *fp_db_find(FpDb *, GfFinger);
 void fp_db_remove(FpDb *, size_t);
-bool fp_db_reconcile(FpDb *, const GfFinger *, size_t);
+bool fp_db_matches(const FpDb *, const GfFinger *, size_t);
 
 #ifdef __cplusplus
 }
