@@ -72,17 +72,40 @@ def assemble(fd):
     end, table = headers(meta)
     files = {n for n in entries(fd) if re.fullmatch(r'gfpia\.b[0-9]+', n)}
     prefix = max(end, table[0][5]) if not table[0][2] else end
-    packed = next((i for i, ph in enumerate(table) if files and ph[1] & (7 << 24) == 2 << 24
+    # Qualcomm hash flags take precedence over the ELF type (QcomMdt.c).
+    hashes = [ph[1] & (7 << 24) == 2 << 24 for ph in table]
+    packed = next((i for i, ph in enumerate(table) if files and hashes[i]
                    and ph[5] and prefix + ph[5] == len(meta)), None)
     image = bytearray(meta[:prefix] if packed is not None else meta)
     embedded = len(image)
-    check(any(p[0] == 1 and p[5] and p[2] + p[5] > end for p in table))
     split, needs_piece = bool(files), False
-    previous = 0
-    for offset, size, i in sorted((p[2], p[5], i) for i, p in enumerate(table) if p[5]):
+    # PT_LOAD file ranges must be ordered in the original program table.
+    load_end = 0
+    loads = []
+    pieces = []
+    for i, (kind, _, offset, _, _, size, _, _) in enumerate(table):
+        if not size:
+            continue
         stop = offset + size
-        check(offset >= previous and (offset == 0 or offset >= end))
-        previous = stop
+        check(offset == 0 or offset >= end)
+        if kind == 1:
+            check(offset >= load_end)
+            load_end = stop
+            if not hashes[i]:
+                loads.append((offset, stop))
+        pieces.append((offset, size, i))
+    check(loads and loads[-1][1] > end)
+
+    # Sorted writes make every overlap a prefix checked below, even when
+    # PT_DYNAMIC precedes its load. Neither alias advances the file boundary.
+    previous = 0
+    for offset, size, i in sorted(pieces):
+        stop = offset + size
+        if not hashes[i] and table[i][0] in (2, 0x6474e552):  # PT_DYNAMIC, PT_GNU_RELRO
+            check(any(start <= offset and stop <= limit for start, limit in loads))
+        else:
+            check(offset >= previous)
+            previous = stop
         name = f'gfpia.b{i:02d}'
         piece = meta[prefix:] if i == packed else meta[offset:stop] if stop <= embedded else None
         needs_piece |= piece is None
