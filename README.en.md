@@ -180,6 +180,12 @@ This project is source-available and free for personal, noncommercial use, maint
 
 - **[Buy Me a Coffee](https://buy.stripe.com/5kQ14o0yt6eX7zk9z04F200)** (via Stripe checkout; accepts **WeChat Pay, Alipay, cards, and Apple Pay**, HK$25 per cup with adjustable quantity)
 
+### Supporters
+
+Thank you to the following supporters for voluntarily backing this project (for anonymity or name changes, please reach out via a GitHub issue or the community group):
+
+- 明夷
+
 ---
 
 ## License & Disclaimer
