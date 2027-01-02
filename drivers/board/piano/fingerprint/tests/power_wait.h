@@ -69,12 +69,15 @@ struct PianoFingerprint {
     } io_;
     struct {
         unsigned invalidations = 0;
+        bool ready = true;
+        uint32_t controller() const { return ready ? 1 : 0; }
         void invalidateController() { ++invalidations; }
     } qtee_;
     uint32_t generation_ = 0, rail_ = 0;
     int powerError_ = 0;
     bool powered_ = false, railVoted_ = false, sensorReady_ = false;
     bool systemOn_ = false, stopping_ = false, powerTransition_ = false;
+    bool sleepWake_ = false, sleepArmed_ = false;
     unsigned acks = 0;
     void acknowledgeSetPowerState() { assert(!session.held && !pins.held); ++acks; }
     bool restoreSensor(bool);
@@ -142,4 +145,39 @@ void testSleepDuringWait(bool busy) {
     assert(wait(1000) == kIOReturnSuccess && status.flags == PianoFpIrqChanged && status.count == 1);
     assert(sm8750irq::nowMs() == before + kPollIdlePeriodMs);
     idle();
+}
+
+void testFingerprintWake() {
+    using namespace sm8750irq::tlmm;
+    PianoFingerprint d;
+    d.sleepWake_ = true;
+    d.applyPower(true);
+    const auto gen = d.generation_;
+    d.io_.irq[3] = 1;
+    d.io_.writes.clear();
+    d.applyPower(false);
+    assert(d.sleepArmed_ && d.powered_ && d.sensorReady_ && d.railVoted_);
+    assert(d.io_.writes.size() == 2 && !d.io_.irq[3]);
+    assert((d.io_.irq[2] & kCfgOwned) == intrCfg(0, Trigger::rising, false));
+    d.io_.irq[3] = 1; // short pulse, already low at resume
+    d.applyPower(false); // duplicate notification must not discard it
+    d.applyPower(true);
+    assert(!d.sleepArmed_ && !d.io_.irq[3] && d.pins_.count == 1);
+    assert(!d.qtee_.invalidations && d.generation_ == gen);
+    d.applyPower(false);
+    d.applyPower(true); // another wake source, no new pulse
+    assert(d.pins_.count == 1 && d.generation_ == gen);
+
+    for (int missing = 0; missing < 4; ++missing) {
+        PianoFingerprint cold;
+        cold.applyPower(true);
+        cold.sleepWake_ = missing != 0;
+        if (missing == 1) cold.owner_ = nullptr;
+        if (missing == 2) cold.qtee_.ready = false;
+        if (missing == 3) cold.sensorReady_ = false;
+        cold.applyPower(false);
+        assert(!cold.sleepArmed_ && !cold.powered_ && !cold.railVoted_);
+        assert(cold.qtee_.invalidations == 1 && cold.generation_ == gen + 1);
+        if (cold.sleepWake_) assert(!(cold.io_.irq[2] & kCfgRawStatus));
+    }
 }

@@ -95,6 +95,10 @@ bool PianoFingerprint::start(IOService *provider) {
 bool PianoFingerprint::startHardware(IOService *provider) {
     if (!IOService::start(provider)) return false;
     mode_ = 1;
+    uint32_t sleep = 0, mask = 0, gpio = 0;
+    sleepWake_ = PE_parse_boot_argn("sm8750-sleep", &sleep, sizeof(sleep)) && sleep == 1 &&
+                 PE_parse_boot_argn("sm8750-sleep-wake", &mask, sizeof(mask)) && (mask & 0x20u) &&
+                 PE_parse_boot_argn("sm8750-sleep-fp-gpio", &gpio, sizeof(gpio)) && gpio == kIrqGpio;
     sessionLock_ = IOLockAlloc();
     pinsLock_ = IOLockAlloc();
     powerCall_ = thread_call_allocate(powerWorker, this);
@@ -185,8 +189,11 @@ bool PianoFingerprint::restoreSensor(bool pulse) {
 }
 
 void PianoFingerprint::parkSensor() {
+    sleepArmed_ = false;
     if (powered_) {
         pins_.disarm(io_);
+        // disarm masks the SPI but leaves RAW_STATUS set. Withdraw the sleep latch too.
+        if (sleepWake_) io_.writeIrq(kIntrCfg, io_.readIrq(kIntrCfg) & ~kCfgRawStatus);
         pins_.reset(io_, false);
         powered_ = sensorReady_ = false;
         pins_.level = 0;
@@ -204,8 +211,17 @@ void PianoFingerprint::parkSensor() {
 void PianoFingerprint::applyPower(bool on) {
     Lock pins(pinsLock_);
     systemOn_ = on;
-    if (!on || stopping_) parkSensor();
-    else if (owner_ && !sensorReady_) restoreSensor(true);
+    if (!on && !stopping_ && sleepWake_ && owner_ && powered_ && sensorReady_ && qtee_.controller()) {
+        if (!sleepArmed_) pins_.rearm(io_);
+        sleepArmed_ = true;
+    } else if (!on || stopping_) {
+        parkSensor();
+    } else if (sleepArmed_) {
+        pins_.sample(io_);
+        sleepArmed_ = false;
+    } else if (owner_ && !sensorReady_) {
+        restoreSensor(true);
+    }
     powerTransition_ = false;
     IOLockWakeup(pinsLock_, &pins_, false);
 }
