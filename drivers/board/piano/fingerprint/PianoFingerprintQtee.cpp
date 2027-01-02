@@ -114,8 +114,7 @@ void Qtee::probe() {
 
 bool Qtee::reserve(Region &region, uint32_t size, bool low) {
     if (region.inUse() || !size || size > PIANO_FP_IMAGE_MAX) return false;
-    // Only gfpia payloads need a sub-4 GiB PA. The kernel must own the
-    // allocation even there. Never remap an assumed-free physical address.
+    // Both address classes require descriptor-owned pages validated by safeRegion.
     const uint64_t mask = low ? 0xfffff000ULL : 0xfffffffff000ULL;
     auto *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task, IOOptionBits(kIODirectionInOut) | kIOMemoryPhysicallyContiguous, size, mask);
@@ -143,16 +142,31 @@ bool Qtee::preallocateTaBuffer(uint32_t bytes) {
     const bool ok = reserve(stagedTa_, wire::sharedBytes(bytes), false);
     reserve(stagedInvoke_, wire::kInvokeBytes, false);
     reserve(stagedGpfs_, wire::sharedBytes(wire::kGpfsBytes), false);
-    return ok;
+
+    // Prefer the original low slots' address class. GoodixCall sends an
+    // object ID, not a PA. Both mappingInfo and bridgeCreate carry 64-bit
+    // addresses, so we can also use the same wired RAM as the TA image.
+    constexpr auto payload = wire::sharedBytes(wire::goodixSpan(PIANO_FP_PAYLOAD_MAX));
+    const bool reserved = reserve(stagedPayload_, payload, true) || reserve(stagedPayload_, payload, false);
+    return ok && reserved;
 }
 
 bool Qtee::allocate(Region &region, uint32_t bytes, Usage usage) {
-    if (region.bridged && !region.pinned) return true;
+    if (region.bridged && !region.pinned) return usage == Usage::Shared && region.stagedKind != StagedKind::Payload;
     if (region.inUse() || !bytes || bytes > PIANO_FP_IMAGE_MAX) return false;
     const uint32_t size = wire::sharedBytes(bytes);
     Region *staged = nullptr;
     StagedKind kind = StagedKind::None;
-    if (usage == Usage::TaImage) {
+    if (usage == Usage::Payload) {
+        // A retained mapping or failed bridge deletion keeps the slot
+        // checked out even after the serialized send returns.
+        if (bytes > wire::goodixSpan(PIANO_FP_PAYLOAD_MAX)) {
+            lastResult_ = -EINVAL;
+            return false;
+        }
+        staged = &stagedPayload_;
+        kind = StagedKind::Payload;
+    } else if (usage == Usage::TaImage) {
         staged = &stagedTa_;
         kind = StagedKind::Ta;
     } else if (usage == Usage::Shared && size == wire::kInvokeBytes) {
@@ -167,7 +181,7 @@ bool Qtee::allocate(Region &region, uint32_t bytes, Usage usage) {
         *staged = {};
         region.size = size;
         region.stagedKind = kind;
-    } else if (!reserve(region, size, usage == Usage::Payload)) {
+    } else if (usage == Usage::Payload || !reserve(region, size, false)) {
         lastResult_ = -ENOMEM;
         return false;
     }
@@ -196,7 +210,11 @@ bool Qtee::allocate(Region &region, uint32_t bytes, Usage usage) {
 }
 
 void Qtee::destroy(Region &region) {
-    if (!region.inUse() || region.pinned || region.mapRefs || region.objectRefs) return;
+    if (!region.inUse() || region.mapRefs || region.objectRefs) return;
+    // A pinned payload with a known bridge can retry a rejected delete.
+    // Never retry an uncertain transaction or a failed listener withdrawal.
+    if (region.bridged && faulted_) return;
+    if (region.pinned && (!region.bridged || region.stagedKind != StagedKind::Payload)) return;
     if (region.bridged) {
         SmcResult result;
         {
@@ -220,6 +238,7 @@ void Qtee::destroy(Region &region) {
         case StagedKind::Ta: slot = &stagedTa_; break;
         case StagedKind::Invoke: slot = &stagedInvoke_; break;
         case StagedKind::Gpfs: slot = &stagedGpfs_; break;
+        case StagedKind::Payload: slot = &stagedPayload_; break;
         case StagedKind::None: break;
     }
     if (slot && !slot->inUse()) {
@@ -603,9 +622,14 @@ void Qtee::shutdown() {
 }
 
 void Qtee::releasePreallocatedTaBuffer() {
+    // One last attempt after shutdown. Without confirmed withdrawal the
+    // descriptor must stay wired until reboot, even when the driver goes away.
+    for (auto &r : regions_)
+        if (r.stagedKind == StagedKind::Payload && r.pinned) destroy(r);
     destroy(stagedTa_);
     destroy(stagedInvoke_);
     destroy(stagedGpfs_);
+    destroy(stagedPayload_);
 }
 
 } // namespace pianofp

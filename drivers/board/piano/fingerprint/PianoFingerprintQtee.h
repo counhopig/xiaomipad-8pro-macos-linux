@@ -27,7 +27,7 @@ public:
     uint32_t storageError() const { return storageError_; }
 
 private:
-    enum class StagedKind : uint8_t { None, Ta, Invoke, Gpfs };
+    enum class StagedKind : uint8_t { None, Ta, Invoke, Gpfs, Payload };
     struct Region {
         IOBufferMemoryDescriptor *memory;
         uint8_t *va;
@@ -44,7 +44,7 @@ private:
     };
 
     Region in_ = {}, out_ = {}, regions_[16] = {};
-    Region stagedTa_ = {}, stagedInvoke_ = {}, stagedGpfs_ = {};
+    Region stagedTa_ = {}, stagedInvoke_ = {}, stagedGpfs_ = {}, stagedPayload_ = {};
     Listener listeners_[3] = {
         {PianoFpListenerFs, wire::kFsId, wire::kFsCbo, wire::kFsBytes, nullptr, false},
         {PianoFpListenerGpfs, wire::kGpfsId, wire::kGpfsCbo, wire::kGpfsBytes, nullptr, false},
