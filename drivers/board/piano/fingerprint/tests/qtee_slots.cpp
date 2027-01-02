@@ -126,11 +126,20 @@ void IOFreeData(uint8_t *p, size_t n) {
 int copyin(uint64_t addr, void *p, size_t n) { memcpy(p, reinterpret_cast<void *>(addr), n); return 0; }
 int copyout(void *, uint64_t, size_t) { assert(false); return -1; }
 PianoFpQteeStatus Qtee::status() const { return {}; }
-bool scriptRefusal;
+bool scriptRefusal, scriptSuccess;
 uint32_t refusalCmdStatus;
 int32_t refusalValue = -1;
 uint8_t refusalSentinel[0x38];
 bool Qtee::run(const wire::Call &call) {
+    if (scriptSuccess) {
+        call.outLengths[0] = 0x80;
+        call.outLengths[1] = wire::kGoodixResponseBytes;
+        auto *resp = static_cast<uint8_t *>(call.buffers[5].out);
+        wire::put32(resp, 0u);
+        wire::put32(resp + 4, 0u);
+        regions_[0].va[0x20] = 0x5au;
+        return true;
+    }
     if (scriptRefusal) {
         call.outLengths[0] = 0x80;
         call.outLengths[1] = wire::kGoodixResponseBytes;
@@ -854,11 +863,46 @@ void testLow32Allocation() {
     assert(released == allocated && completed == completedBefore + 1);
 }
 
+void testSendKernel() {
+    budget = 4;
+    Qtee q;
+    assert(q.preallocateTaBuffer(0x20000));
+    q.controller_ = 1;
+    q.controllerReady_ = true;
+    uint8_t buf[0x6cu] = {};
+    PianoFpSendResponse resp = {};
+    // Reject null buffer, wrong size, and out-of-range localTimeMs.
+    assert(q.sendKernel(PianoFpCancel, nullptr, sizeof(buf), 10, resp, nullptr) == kIOReturnBadArgument);
+    assert(q.sendKernel(PianoFpCancel, buf, sizeof(buf) - 1u, 10, resp, nullptr) == kIOReturnBadArgument);
+    assert(q.sendKernel(PianoFpCancel, buf, sizeof(buf), 86400000ULL, resp, nullptr) == kIOReturnBadArgument);
+    q.controllerReady_ = false;
+    assert(q.sendKernel(PianoFpCancel, buf, sizeof(buf), 10, resp, nullptr) == kIOReturnNotReady);
+    // Valid kernel-buffer call bypasses copyin/copyout and reports refusal cleanly.
+    q.controllerReady_ = true;
+    scriptRefusal = true;
+    refusalCmdStatus = 1045u;
+    refusalValue = -7;
+    assert(q.sendKernel(PianoFpCancel, buf, sizeof(buf), 10, resp, nullptr) == kIOReturnSuccess);
+    assert(resp.commandStatus == 1045u && resp.refusalStatus == -7 && resp.payloadBytes == 0u);
+    scriptRefusal = false;
+    // Valid success path copies payload back without copyin/copyout and wipes bounce.
+    resp = {};
+    buf[0x20] = 0x11u;
+    scriptSuccess = true;
+    assert(q.sendKernel(PianoFpCancel, buf, sizeof(buf), 10, resp, nullptr) == kIOReturnSuccess);
+    scriptSuccess = false;
+    assert(resp.payloadBytes == sizeof(buf) && !resp.commandStatus && !resp.refusalStatus &&
+           buf[0x20] == 0x5au);
+    q.shutdown();
+    q.releasePreallocatedTaBuffer();
+}
+
 } // namespace pianofp
 
 int main() {
     pianofp::testSlots();
     pianofp::testDiagnostics();
     pianofp::testLow32Allocation();
+    pianofp::testSendKernel();
     puts("PianoFingerprint QTEE slot recycling: PASS");
 }

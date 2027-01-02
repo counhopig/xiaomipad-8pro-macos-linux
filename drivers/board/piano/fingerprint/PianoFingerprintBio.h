@@ -17,7 +17,11 @@ struct Bio {
     // unlock request. Monotonic time prevents clock changes from extending
     // the window. Clear the receipt on every attempt to prevent replay.
     static constexpr uint32_t kReceiptMs = 10000;
+    static constexpr bool receiptFresh(uint64_t issuedMs, uint64_t nowMs) {
+        return nowMs >= issuedMs && (nowMs - issuedMs) < kReceiptMs;
+    }
     void clear() { wire::wipe(this, sizeof(*this)); }
+    void nativeCancel() { clear(); }
 
     // The TA mutates an in/out buffer. Clear every field used as evidence before
     // submission, including on subsequent IRQ rounds with a recycled payload.
@@ -94,7 +98,7 @@ struct Bio {
     }
 
     bool consume(const PianoFpBioRequest &r, uint32_t gen, uint64_t nowMs, sm8750bio::Event &out) {
-        const bool ok = stage == Matched && generation == gen && nowMs - issued < kReceiptMs &&
+        const bool ok = stage == Matched && generation == gen && receiptFresh(issued, nowMs) &&
                         challenge == r.challenge && event.fid == r.fid && event.uid == r.uid;
         if (ok) {
             out = event;

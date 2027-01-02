@@ -49,8 +49,12 @@ inline void put64(void *out, uint64_t v) {
 }
 
 inline void wipe(void *out, uint32_t n) {
+    if (!out || !n) return;
     auto *p = static_cast<volatile uint8_t *>(out);
     while (n--) *p++ = 0;
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : : "r"(out) : "memory");
+#endif
 }
 template<class T> struct ScopedWipe {
     T &value;

@@ -28,7 +28,7 @@ struct PianoFingerprintUserClient {
     static int clientHasPrivilege(int, int) { return root ? kIOReturnSuccess : kIOReturnNotPrivileged; }
     int externalMethod(uint32_t, IOExternalMethodArguments *, void *, void *, void *);
 };
-namespace sm8750power { constexpr int kOn = 1, kAckNow = 0; }
+namespace sm8750power { constexpr int kOff = 0, kOn = 1, kAckNow = 0; }
 
 struct IOLock {
     bool held = false, signaled = false;
@@ -79,11 +79,32 @@ int rpmhWriteActive(const uint32_t *, const uint32_t *values, unsigned n) {
 
 #include "transport.h"
 
+struct AppleBiometricServices {
+    unsigned sleepCancels = 0;
+    uint64_t onSleepCancel() { return ++sleepCancels; }
+    void setSensorReady(uint64_t, bool) {}
+};
 struct PianoFingerprint {
+    enum class OwnerKind : uint8_t { None, RouteB, Native };
     IOLock session, pins;
     IOLock *sessionLock_ = &session, *pinsLock_ = &pins;
     PowerCall worker, *powerCall_ = &worker;
     PianoFingerprintUserClient client, *owner_ = &client;
+    OwnerKind ownerKind_ = OwnerKind::RouteB;
+    AppleBiometricServices *bioServices_ = nullptr;
+    bool nativeActive_ = false, nativeRunning_ = false, nativeCancelRequested_ = false, nativePaused_ = false;
+    uint64_t nativeEpoch_ = 0;
+    uint64_t removalEpoch_ = 0;
+    void releaseNative() {
+        IOLockLock(pinsLock_);
+        if (ownerKind_ == OwnerKind::Native) {
+            bio_.nativeCancel();
+            ownerKind_ = OwnerKind::None;
+            nativeActive_ = false;
+            parkSensor();
+        }
+        IOLockUnlock(pinsLock_);
+    }
     GoodixPins pins_;
     struct : MockPins {
         unsigned reads = 0;
@@ -109,6 +130,7 @@ struct PianoFingerprint {
     void acknowledgeSetPowerState() { assert(!session.held && !pins.held); ++acks; }
     bool restoreSensor(bool);
     void parkSensor();
+    void finishPower(AppleBiometricServices *services);
     void applyPower(bool);
     static void powerWorker(thread_call_param_t, thread_call_param_t);
     IOReturn setPowerState(unsigned long, IOService *);

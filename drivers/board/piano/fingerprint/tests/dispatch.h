@@ -101,6 +101,28 @@ void testDispatch() {
     assert(bindings == 2);
     q.op = 1;
     match();
+    // Native sleep/wake cancels active native op, wipes receipt, releases ownerKind_, and notifies services.
+    {
+        AppleBiometricServices svc;
+        d.bioServices_ = &svc;
+        d.ownerKind_ = PianoFingerprint::OwnerKind::Native;
+        d.nativeActive_ = true;
+        d.nativeCancelRequested_ = false;
+        const uint64_t epochBefore = d.nativeEpoch_;
+        d.setPowerState(sm8750power::kOff, nullptr);
+        assert(d.bio_.stage == Bio::Idle && d.nativeCancelRequested_ &&
+               d.nativeEpoch_ == epochBefore + 1u &&
+               d.ownerKind_ == PianoFingerprint::OwnerKind::None && !d.nativeActive_);
+        d.nativeCancelRequested_ = false;
+        d.bio_.stage = Bio::Matched;
+        d.setPowerState(sm8750power::kOn, nullptr);
+        assert(d.bio_.stage == Bio::Idle && d.nativeCancelRequested_ &&
+               d.nativeEpoch_ == epochBefore + 2u);
+        d.bioServices_ = nullptr;
+        d.ownerKind_ = PianoFingerprint::OwnerKind::RouteB;
+        d.owner_ = &client;
+    }
+    match();
     d.releaseClient(&client);
     assert(d.bio_.stage == Bio::Idle && arm() == kIOReturnOffline);
 }

@@ -477,12 +477,13 @@ void testHandshakeOpcodes() {
     assert(!state.cancelCount && !state.noCatacombGlobal && !state.displayOn &&
            !state.systemSleeping && !state.loggingState && logger.logged() == 0);
 
-    // 0x0c Cancel increments cancelCount and preserves pending notification tickets.
+    // 0x0c Cancel increments cancelCount, clears pending notification tickets, and requests bridge cancel.
     assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdCancel, 1, 0, nullptr, 0, inLen));
     auto res = dispatchRequest(true, true, inBuf, inLen, inLen, nullptr, 0,
                                kBaseNs, state, queue.get(), logger);
     assert(res.status == Status::Ok && res.outLen == 0 && !res.dryRunLogged);
-    assert(state.cancelCount == 1u && queue->count() == 1u);
+    assert(state.cancelCount == 1u && queue->count() == 0u &&
+           res.bridgeAction == BridgeAction::CancelRelease);
 
     // 0x14 DisplayStatusChanged reads header inValue (+0x06) with 0 B payload.
     for (const auto &tc : {std::pair<uint16_t, bool>{0u, false}, {1u, true}, {2u, true}, {0u, false}}) {
@@ -773,10 +774,36 @@ void testEnrollPrepOpcodes() {
            get32(outBuf + 0x18) == 0x77777777u && get32(outBuf + 0x1c) == 0x88888888u);
     assertTailClean(outBuf, sizeof(ProtectedConfigPairV1), sizeof(outBuf));
 
-    // 0x41 GetFreeIdentityCount: v1 (>=4 B) and v2 (>=24 B) return kMaxIdentityCount - enrolled.
+    // 0x41 GetFreeIdentityCount: v1 (>=4 B) and v2 (>=24 B, groupType at +0x04, groupUuid at +0x08).
+    memset(payload, 0, sizeof(payload));
+    put32(payload, 501u);
+    put32(payload + 4u, kBioDeviceGroupTypeBuiltin);
     for (uint16_t badVer : {uint16_t(0u), uint16_t(3u)}) {
         assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetFreeIdentityCount, badVer, 0,
                                payload, sizeof(FreeIdentityCountReqV2), inLen));
+        assert(dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, 4u,
+                               kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    }
+    // Reject transposed (old UUID-first) and non-builtin group descriptors.
+    {
+        uint8_t badGroup[sizeof(FreeIdentityCountReqV2)] = {};
+        put32(badGroup, 501u);
+        put32(badGroup + 0x14u, kBioDeviceGroupTypeBuiltin); // old wrong offset
+        assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetFreeIdentityCount, 2u, 0,
+                               badGroup, sizeof(badGroup), inLen));
+        assert(dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, 4u,
+                               kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+        memset(badGroup, 0, sizeof(badGroup));
+        put32(badGroup, 501u);
+        put32(badGroup + 4u, 2u); // external accessory group
+        assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetFreeIdentityCount, 2u, 0,
+                               badGroup, sizeof(badGroup), inLen));
+        assert(dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, 4u,
+                               kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+        put32(badGroup + 4u, kBioDeviceGroupTypeBuiltin);
+        badGroup[8u] = 1u; // non-null UUID
+        assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetFreeIdentityCount, 2u, 0,
+                               badGroup, sizeof(badGroup), inLen));
         assert(dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, 4u,
                                kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
     }
@@ -1000,14 +1027,14 @@ void testDryRunLoggerAndMalformedFrames() {
                            kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
     assert(logger.logged() == 0 && logger.suppressed() == 0);
 
-    // Prefix-only read of a large unimplemented command preserves exact total payload size.
+    // Prefix-only read of a residual unimplemented command preserves exact total payload size.
     uint8_t secretPayload[16] = {0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe};
-    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdEnrollMode, 2, 0x0033,
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetIdentityRecords, 1, 0x0033,
                            secretPayload, sizeof(secretPayload), inLen));
     auto res = dispatchRequest(true, true, inBuf, inLen, 8u + 3224u, outBuf, 128,
                                kBaseNs, state, queue.get(), logger);
     assert(res.status == Status::Unsupported && res.dryRunLogged);
-    assert(res.dryRun.command == kCmdEnrollMode && res.dryRun.version == 2 &&
+    assert(res.dryRun.command == kCmdGetIdentityRecords && res.dryRun.version == 1 &&
            res.dryRun.inValue == 0x0033 && res.dryRun.inLen == 3224u && res.dryRun.outCap == 128u);
     assert(logger.logged() == 1u && logger.suppressed() == 0u);
 
@@ -1017,9 +1044,10 @@ void testDryRunLoggerAndMalformedFrames() {
     assert(res.status == Status::Unsupported && !res.dryRunLogged);
     assert(logger.logged() == 1u && logger.suppressed() == 0u);
 
-    // Fill logger to kMaxDryRunLogs (64) and verify bounded suppression thereafter.
+    // Residual opcodes remain dry-run logged for live capture.
+    size_t unimplCount = 1u;
     for (uint16_t cmd = 0x02u; cmd < kCmdBiometricCommandCount; ++cmd) {
-        if (cmd == kCmdEnrollMode) continue;
+        if (cmd == kCmdGetIdentityRecords) continue;
         // Skip implemented opcodes.
         if (cmd == kCmdGetCmdProtocolVersion || cmd == kCmdRequestMaxIdentityCount ||
             cmd == kCmdGetProvisioningState || cmd == kCmdGetSensorCalibrationStatus ||
@@ -1034,17 +1062,34 @@ void testDryRunLoggerAndMalformedFrames() {
             cmd == kCmdSetLoggingDataCommand || cmd == kCmdGetProtectedConfig ||
             cmd == kCmdGetCatacombId || cmd == kCmdGetCatacombHash ||
             cmd == kCmdGetFreeIdentityCount || cmd == kCmdGetCatacombGroupState ||
-            cmd == kCmdGetBioDeviceInfo) {
+            cmd == kCmdGetBioDeviceInfo || cmd == kCmdEnrollMode ||
+            cmd == kCmdEnrollContinue || cmd == kCmdRemoveTemplate ||
+            cmd == kCmdMatchMode || cmd == kCmdSetProtectedConfig ||
+            cmd == kCmdDropUnlockToken || cmd == kCmdPrepareSaveCatacomb ||
+            cmd == kCmdCompleteSaveCatacomb || cmd == kCmdConfirmSaveCatacomb ||
+            cmd == kCmdGetIdentitiesList || cmd == kCmdSetSystemProtectedConfig ||
+            cmd == kCmdRemoveUserData) {
             continue;
         }
         assert(encodeBmRequest(inBuf, sizeof(inBuf), cmd, 1, 0, nullptr, 0, inLen));
         res = dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, 0,
                               kBaseNs, state, queue.get(), logger);
-        assert(res.status == Status::Unsupported);
+        assert(res.status == Status::Unsupported && res.dryRunLogged);
+        ++unimplCount;
     }
-    assert(logger.logged() == kMaxDryRunLogs);
-    assert(logger.suppressed() > 0u);
+    assert(logger.logged() == unimplCount);
+    assert(logger.hasSeen(kCmdLoadCatacomb));
+    assert(logger.hasSeen(kCmdSaveBioLockoutRecord));
+    assert(logger.hasSeen(kCmdLoadBioLockoutRecord));
     assert(logger.hasSeen(kCmdGetLoggingDataCommand));
+
+    // Verify bounded cap kMaxDryRunLogs (64) on DryRunLogger directly.
+    logger.reset();
+    for (uint16_t cmd = 0x01u; cmd < kCmdBiometricCommandCount; ++cmd) {
+        DryRunEntry e = {};
+        (void)logger.record(true, cmd, 1u, 0u, 0u, 0u, e);
+    }
+    assert(logger.logged() == kMaxDryRunLogs && logger.suppressed() > 0u);
 }
 
 } // namespace

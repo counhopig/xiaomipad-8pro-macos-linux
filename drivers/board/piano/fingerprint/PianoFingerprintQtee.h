@@ -117,7 +117,12 @@ public:
     void probe();
     void init();
     IOReturn load(const PianoFpLoadRequest &, PianoFpLoadResponse &);
+    IOReturn loadKernel(const uint8_t *image, uint32_t bytes, PianoFpLoadResponse &);
     IOReturn send(const PianoFpSendRequestData &, PianoFpSendResponse &, Bio *);
+    IOReturn sendKernel(uint32_t command, uint8_t *payload, uint32_t payloadBytes,
+                        uint64_t localTimeMs, PianoFpSendResponse &out, Bio *bio);
+    IOReturn loadNativeAssets(uint64_t localTimeMs, uint32_t &chipOut);
+    const char *storageRoot() const { return storageRoot_; }
     void invalidateController() { controllerReady_ = false; }
     void shutdown();
     PianoFpQteeStatus status() const;
@@ -189,6 +194,11 @@ private:
     void reap();
     void destroy(Region &);
     bool run(const wire::Call &);
+    IOReturn loadFromBuffer(const uint8_t *kernelImage, uint64_t userImageAddr,
+                            uint32_t imageBytes, PianoFpLoadResponse &out);
+    IOReturn sendBounce(uint32_t command, uint8_t *bounce, uint32_t payloadBytes,
+                        uint64_t localTimeMs, PianoFpSendResponse &out, Bio *bio,
+                        bool &copyBack);
     int32_t dispatch(const wire::Message &);
     bool handleListener(Listener &);
     bool registerListener(Listener &);

@@ -1589,6 +1589,30 @@ public:
     IOReturn armBioUnlock(sm8750bio::Event &event, UserBagStore &store)
     {
         if (!fNative) return kIOReturnNotPermitted;
+        if (event.action == sm8750bio::Action::QueryState) {
+            event.uid = 0;
+            event.session = 0;
+            event.authenticator = 0;
+            IOLockLock(fLock);
+            const auto now = mach_continuous_time();
+            // Both pending and elapsed grace suppress grants. Leave the transition,
+            // session invalidation and announcement to the normal lock paths.
+            bool unlocked = false;
+            const bool ok = fBeenUnlocked && fSessionUid && store.queryUser(fSessionUid, true, unlocked);
+            if (ok) {
+                event.uid = fSessionUid;
+                event.session = fSession;
+                uint64_t flags = 0;
+                if (!fLocked && !fDeadline) {
+                    flags |= sm8750bio::kStateUnlocked;
+                    if (fEnrollDeadline && now < fEnrollDeadline)
+                        flags |= sm8750bio::kStateEnrollActive;
+                }
+                event.authenticator = flags;
+            }
+            IOLockUnlock(fLock);
+            return ok ? kIOReturnSuccess : kIOReturnNotPermitted;
+        }
         IOLockLock(fBioLock);
         if (!fLoaded) fLoaded = fPersistence.access(fBindings, false);
         IOLockLock(fLock);

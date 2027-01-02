@@ -421,7 +421,7 @@ int main()
             e.action = action;
             return s->callPlatformFunction("pianoAksBioUnlocked", true, &e, nullptr, nullptr, nullptr) == kIOReturnSuccess;
         };
-        assert(!bio(service, Action::Begin));
+        assert(!bio(service, Action::Begin) && !bio(service, Action::QueryState));
         gBootArgs = "piano-fp=1 piano-fp-native=1";
         auto *store = new AppleKeyStore;
         assert(store->init());
@@ -457,17 +457,42 @@ int main()
             assert((device.armBioUnlock(attempt, users) == kIOReturnSuccess) == (uid == 500));
             assert(callbacks == 1); // lazy read
             if (uid == 500) {
+                // Read-only QueryState tracks unlock, enroll window, lock, and grace-period expiry
+                // without loading or mutating NVRAM bindings.
+                Event qs{Action::QueryState, 0, 0, 0, 0};
+                assert(device.armBioUnlock(qs, users) == kIOReturnSuccess);
+                assert(qs.uid == uid && qs.session == device.session());
+                assert(qs.authenticator == (kStateUnlocked | kStateEnrollActive));
+                assert(callbacks == 1); // unchanged: QueryState did not trigger NVRAM access
                 attempt.action = Action::Bind;
                 attempt.fid = 7;
                 assert(device.armBioUnlock(attempt, users) == kIOReturnSuccess);
                 assert(callbacks == 2); // bind write
                 assert(device.state().locked); // write completion preserved the concurrent lock
+                qs = {Action::QueryState, 0, 0, 0, 0};
+                assert(device.armBioUnlock(qs, users) == kIOReturnSuccess);
+                assert(qs.uid == uid && qs.authenticator == 0); // locked
                 gNvramHook = {};
                 assert(device.session());
                 device.destroy();
                 assert(device.init(store, installation) && !device.session());
+                qs = {Action::QueryState, 0, 0, 0, 0};
+                assert(device.armBioUnlock(qs, users) == kIOReturnNotPermitted && !qs.uid && !qs.authenticator);
                 assert(device.opens(uid, reinterpret_cast<const uint8_t *>("secret"), 6, hash));
                 assert(device.unlock(true, uid, device.session()) == kIOReturnSuccess);
+                qs = {Action::QueryState, 0, 0, 0, 0};
+                assert(device.armBioUnlock(qs, users) == kIOReturnSuccess);
+                assert(qs.authenticator == (kStateUnlocked | kStateEnrollActive));
+                device.lock(false, 10); // grace period pending: neither unlocked nor enroll-active
+                qs = {Action::QueryState, 0, 0, 0, 0};
+                assert(device.armBioUnlock(qs, users) == kIOReturnSuccess && qs.authenticator == 0);
+                const auto before = device.session();
+                gContinuousTime += 11 * NSEC_PER_SEC;
+                for (unsigned i = 0; i < 2; ++i) {
+                    assert(device.armBioUnlock(qs, users) == kIOReturnSuccess && !qs.authenticator);
+                    assert(qs.session == before && device.session() == before && qs.uid == uid);
+                }
+                assert(device.state().locked && device.session() == before + 1);
                 attempt.action = Action::Begin;
                 assert(device.armBioUnlock(attempt, users) == kIOReturnSuccess);
                 attempt.action = Action::Bind;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Fake only the QTEE transport beneath production send and copyin/copyout.
 using sm8750irq::nowMs;
+inline uint64_t continuousMs() { return nowMs(); }
 void thread_call_enter1_delayed(uint64_t &expiry, void *, uint64_t deadline) { expiry = deadline; }
 auto IOMallocData(size_t n) { return new uint8_t[n]; }
 void IOFreeData(uint8_t *p, size_t n) {
@@ -48,6 +49,8 @@ struct Qtee {
         }
         return true;
     }
+    int sendBounce(uint32_t, uint8_t *, uint32_t, uint64_t, PianoFpSendResponse &, Bio *, bool &);
+    int sendKernel(uint32_t, uint8_t *, uint32_t, uint64_t, PianoFpSendResponse &, Bio *);
     int send(const PianoFpSendRequestData &, PianoFpSendResponse &, Bio *);
 };
 #include <FingerprintSend.inc>

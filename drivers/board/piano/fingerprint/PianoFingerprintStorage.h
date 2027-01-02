@@ -12,6 +12,7 @@ namespace pianofp {
 class Storage {
 public:
     int bind(const char *path);
+    int bindAssets(const char *path);
     void clear();
     int open(const listener::Path &, uint32_t flags, uint32_t &fd);
     int read(uint32_t fd, uint8_t *, uint32_t count, uint32_t &done);
@@ -23,6 +24,8 @@ public:
     int stat(uint32_t fd, listener::Stat &);
     int flush(uint32_t fd);
     int readPath(const listener::Path &, int32_t offset, uint8_t *, uint32_t count, uint32_t &done);
+    int assetSize(const listener::Path &, uint32_t maxBytes, uint32_t &sizeOut);
+    int readAsset(const listener::Path &, uint8_t *, uint32_t maxBytes, uint32_t &done);
     int writePath(const listener::Path &, int32_t offset, const uint8_t *, uint32_t count, bool backup, uint32_t &done);
 
 private:
@@ -32,8 +35,9 @@ private:
     File files_[listener::kMaxFds] = {};
 
     File *file(uint32_t fd);
+    int bindInternal(const char *path, bool privateLeaf);
     int parent(const listener::Path &, vnode_t &dir, const char *&leaf);
-    int openFile(const listener::Path &, int flags, vnode_t &);
+    int openFile(const listener::Path &, int flags, vnode_t &, bool privateFile = false);
     int tempFile(const listener::Path &, listener::Path &temp, vnode_t &);
     int backupFile(const listener::Path &);
 };

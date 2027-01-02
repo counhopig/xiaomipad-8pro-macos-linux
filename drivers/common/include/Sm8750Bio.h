@@ -28,7 +28,10 @@ inline bool native(const char *args) {
 }
 
 // Synchronous kernel-only messages. No user pointer or caller-supplied session.
-enum class Action { Begin, Bind, Remove, Unlock };
+// QueryState is strictly read-only and returns kState* flags in Event::authenticator.
+enum class Action { Begin, Bind, Remove, Unlock, QueryState };
+inline constexpr uint64_t kStateUnlocked = 1ULL << 0;
+inline constexpr uint64_t kStateEnrollActive = 1ULL << 1;
 struct Event {
     Action action;
     uint32_t uid, fid;

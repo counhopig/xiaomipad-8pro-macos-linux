@@ -171,7 +171,7 @@ void finishLookup(nameidata &nd) {
 
 } // namespace
 
-int Storage::bind(const char *path) {
+int Storage::bindInternal(const char *path, bool privateLeaf) {
     if (root_) return 0;
     vnode_t dir = nullptr;
     const char *stage = "parent";
@@ -186,13 +186,17 @@ int Storage::bind(const char *path) {
     stage = "parent-check";
     error = checkVnode(dir, true);
     constexpr size_t start = sizeof("/private/var/piano/") - 1;
-    if (!error) { stage = "walk"; error = walk(dir, path + start, path + strlen(path), true); }
+    if (!error) { stage = "walk"; error = walk(dir, path + start, path + strlen(path), privateLeaf); }
     if (!error) { stage = "ref"; error = vnode_ref(dir); }
     if (!error) { root_ = dir; rootVid_ = vnode_vid(dir); }
     else logStorageBind(stage, error);
     vnode_put(dir);
     return wireError(error);
 }
+
+int Storage::bind(const char *path) { return bindInternal(path, true); }
+
+int Storage::bindAssets(const char *path) { return bindInternal(path, false); }
 
 void Storage::clear() {
     for (uint32_t fd = 1; fd <= listener::kMaxFds; ++fd)
@@ -219,7 +223,7 @@ int Storage::parent(const Path &path, vnode_t &dir, const char *&leaf) {
     return error;
 }
 
-int Storage::openFile(const Path &path, int flags, vnode_t &vp) {
+int Storage::openFile(const Path &path, int flags, vnode_t &vp, bool privateFile) {
     vp = nullptr;
     vnode_t dir = nullptr;
     const char *leaf;
@@ -228,7 +232,7 @@ int Storage::openFile(const Path &path, int flags, vnode_t &vp) {
     vnode_t found = nullptr;
     error = lookupLeaf(dir, leaf, found);
     if (!error) {
-        error = vnode_mount(found) == vnode_mount(dir) ? checkVnode(found, false) : EXDEV;
+        error = vnode_mount(found) == vnode_mount(dir) ? checkVnode(found, false, privateFile) : EXDEV;
         vnode_put(found);
     } else if (error == ENOENT && (flags & O_CREAT)) {
         error = 0;
@@ -241,7 +245,7 @@ int Storage::openFile(const Path &path, int flags, vnode_t &vp) {
         error = vn_open(&nd, openFlags, 0600);
         if (!error) {
             vp = nd.ni_vp;
-            error = vnode_mount(vp) == vnode_mount(dir) ? checkVnode(vp, false) : EXDEV;
+            error = vnode_mount(vp) == vnode_mount(dir) ? checkVnode(vp, false, privateFile) : EXDEV;
             if (!error && (flags & O_TRUNC)) {
                 vnode_attr va = {};
                 VATTR_INIT(&va);
@@ -421,6 +425,40 @@ int Storage::readPath(const Path &path, int32_t offset, uint8_t *to, uint32_t co
     if (error) return wireError(error);
     const int ioError = transfer(vp, UIO_READ, to, count, uint32_t(offset), done);
     const int closeError = vnode_close(vp, FREAD, context());
+    return wireError(ioError ? ioError : closeError);
+}
+
+int Storage::assetSize(const Path &path, uint32_t maxBytes, uint32_t &sizeOut) {
+    sizeOut = 0;
+    if (!maxBytes) return wireError(EINVAL);
+    vnode_t vp = nullptr;
+    const int error = openFile(path, FREAD, vp, true);
+    if (error) return wireError(error);
+    uint64_t size = 0;
+    int ioError = fileSize(vp, size);
+    if (!ioError && (!size || size > maxBytes)) ioError = size ? EFBIG : EINVAL;
+    if (!ioError) sizeOut = uint32_t(size);
+    const int closeError = vnode_close(vp, FREAD, context());
+    return wireError(ioError ? ioError : closeError);
+}
+
+int Storage::readAsset(const Path &path, uint8_t *to, uint32_t maxBytes, uint32_t &done) {
+    done = 0;
+    if (!to || !maxBytes) return wireError(EINVAL);
+    vnode_t vp = nullptr;
+    // Asset files under /private/var/piano/fingerprint must be root-owned 0600 regular files.
+    const int error = openFile(path, FREAD, vp, true);
+    if (error) return wireError(error);
+    uint64_t size = 0;
+    int ioError = fileSize(vp, size);
+    if (!ioError && (!size || size > maxBytes)) ioError = size ? EFBIG : EINVAL;
+    if (!ioError) ioError = transfer(vp, UIO_READ, to, uint32_t(size), 0, done);
+    if (!ioError && done != uint32_t(size)) ioError = EIO;
+    const int closeError = vnode_close(vp, FREAD, context());
+    if (ioError || closeError) {
+        wire::wipe(to, maxBytes);
+        done = 0;
+    }
     return wireError(ioError ? ioError : closeError);
 }
 

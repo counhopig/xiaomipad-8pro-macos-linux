@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: mccding/Snapdragon8Elite-Hackintosh PR #18 e28f14af drivers/PianoFingerprint/PianoFingerprintQtee.cpp
 #include "PianoFingerprintQtee.h"
+#include "PianoBiometricNative.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
@@ -34,8 +36,8 @@ public:
 using wire::SmcResult;
 
 uint64_t nowMs() {
-    uint64_t ns;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
     return ns / 1000000;
 }
 
@@ -761,11 +763,16 @@ void Qtee::init() {
     }
 }
 
-IOReturn Qtee::load(const PianoFpLoadRequest &req, PianoFpLoadResponse &out) {
+IOReturn Qtee::loadFromBuffer(const uint8_t *kernelImage, uint64_t userImageAddr,
+                              uint32_t imageBytes, PianoFpLoadResponse &out) {
     if (!ready()) return kIOReturnNotReady;
-    if (req.imageAddress > UINT64_MAX - req.imageBytes || req.reserved || req.imageBytes > PIANO_FP_IMAGE_MAX ||
-        (req.imageBytes && (req.imageBytes < 64 || !req.imageAddress)) ||
-        (!req.imageBytes && req.imageAddress)) return kIOReturnBadArgument;
+    const bool hasKernel = kernelImage != nullptr;
+    const bool hasUser = userImageAddr != 0;
+    if ((hasKernel && hasUser) || imageBytes > PIANO_FP_IMAGE_MAX ||
+        (imageBytes && (imageBytes < 64 || (!hasKernel && !hasUser))) ||
+        (!imageBytes && (hasKernel || hasUser))) {
+        return kIOReturnBadArgument;
+    }
 
     wire::Buffer buf;
     uint32_t object = 0;
@@ -778,17 +785,22 @@ IOReturn Qtee::load(const PianoFpLoadRequest &req, PianoFpLoadResponse &out) {
             if (!faulted_) lastScm_ = lastResult_ = 0;
         }
         bool ok = !faulted_ && run(wire::ta(loader_, buf, nullptr, object));
-        if (!ok && !lastScm_ && !faulted_ && (lastResult_ == 0x17 || lastResult_ == 2) && req.imageBytes) {
-            auto *region = makeObject(req.imageBytes, Usage::TaImage);
+        if (!ok && !lastScm_ && !faulted_ && (lastResult_ == 0x17 || lastResult_ == 2) && imageBytes) {
+            auto *region = makeObject(imageBytes, Usage::TaImage);
             if (region) {
-                if (copyin(req.imageAddress, region->va, req.imageBytes)) {
+                if (hasKernel) {
+                    memcpy(region->va, kernelImage, imageBytes);
+                } else if (copyin(userImageAddr, region->va, imageBytes)) {
                     ret = kIOReturnVMError;
-                } else if (!wire::validTaImage(region->va, req.imageBytes)) {
-                    ret = kIOReturnBadArgument;
-                } else {
-                    sync(region->va, region->size);
-                    ok = run(wire::ta(loader_, buf, &region->object, object));
-                    out.newlyLoaded = ok && secureObject(object);
+                }
+                if (ret == kIOReturnSuccess) {
+                    if (!wire::validTaImage(region->va, imageBytes)) {
+                        ret = kIOReturnBadArgument;
+                    } else {
+                        sync(region->va, region->size);
+                        ok = run(wire::ta(loader_, buf, &region->object, object));
+                        out.newlyLoaded = ok && secureObject(object);
+                    }
                 }
                 region->retired = true;
                 reap();
@@ -809,6 +821,84 @@ IOReturn Qtee::load(const PianoFpLoadRequest &req, PianoFpLoadResponse &out) {
     return ret;
 }
 
+IOReturn Qtee::load(const PianoFpLoadRequest &req, PianoFpLoadResponse &out) {
+    if (req.imageAddress > UINT64_MAX - req.imageBytes || req.reserved) return kIOReturnBadArgument;
+    return loadFromBuffer(nullptr, req.imageAddress, req.imageBytes, out);
+}
+
+IOReturn Qtee::loadKernel(const uint8_t *image, uint32_t bytes, PianoFpLoadResponse &out) {
+    return loadFromBuffer(image, 0, bytes, out);
+}
+
+IOReturn Qtee::sendBounce(uint32_t command, uint8_t *bounce, uint32_t payloadBytes,
+                          uint64_t localTimeMs, PianoFpSendResponse &out, Bio *bio,
+                          bool &copyBack) {
+    copyBack = false;
+    IOReturn ret = kIOReturnSuccess;
+    if (!wire::validGoodixPayload(command, bounce, payloadBytes)) {
+        ret = kIOReturnBadArgument;
+    } else if (bio && !bio->prepare(command, bounce, storageRoot_, Bio::aks)) {
+        ret = kIOReturnNotPermitted;
+    } else if (auto *region = makeObject(wire::goodixSpan(payloadBytes), Usage::Payload)) {
+        memcpy(region->va, bounce, payloadBytes);
+        wire::GoodixCall call(sequence_++, localTimeMs, command, payloadBytes, region->object);
+        sync(region->va, region->size);
+        if (run(call.send(controller_))) {
+            if (call.lengths[1] != wire::kGoodixResponseBytes) {
+                lastResult_ = -EPROTO;
+            } else {
+                out.responseBytes = call.lengths[1];
+                out.commandStatus = wire::get32(call.response);
+                out.refusalStatus = int32_t(wire::get32(call.response + 4));
+                memcpy(out.remaining, call.response + 8, sizeof(out.remaining));
+                if (out.refusalStatus) {
+                    logRefusal(command, payloadBytes, call.lengths[0], out.responseBytes,
+                               out.commandStatus, out.refusalStatus);
+                } else {
+                    sync(region->va, region->size);
+                    memcpy(bounce, region->va, payloadBytes);
+                    // Match GF_STALE before advancing capture or committing a save.
+                    if (bio && bounce[0]) bio->clear();
+                    else if (bio && command == PianoFpServiceIrq)
+                        bio->irq(bounce, nowMs(), out.commandStatus);
+                    copyBack = true;
+                }
+            }
+        }
+        region->retired = true;
+        reap();
+    }
+    return ret;
+}
+
+IOReturn Qtee::sendKernel(uint32_t command, uint8_t *payload, uint32_t payloadBytes,
+                          uint64_t localTimeMs, PianoFpSendResponse &out, Bio *bio) {
+    if (!controller()) return kIOReturnNotReady;
+    if (!payload || localTimeMs >= 86400000 ||
+        !payloadBytes || payloadBytes != wire::goodixPayloadSize(command)) return kIOReturnBadArgument;
+
+    lastScm_ = lastResult_ = 0;
+    auto *bounce = static_cast<uint8_t *>(IOMallocData(payloadBytes));
+    if (!bounce) {
+        lastResult_ = -ENOMEM;
+        out.qtee = status();
+        return kIOReturnNoMemory;
+    }
+    memcpy(bounce, payload, payloadBytes);
+    bool copyBack = false;
+    const IOReturn ret = sendBounce(command, bounce, payloadBytes, localTimeMs, out, bio, copyBack);
+    if (ret == kIOReturnSuccess && copyBack) {
+        memcpy(payload, bounce, payloadBytes);
+        out.payloadBytes = payloadBytes;
+        if (bio && !bounce[0] && command == PianoFpDbSave && !out.commandStatus)
+            out.bindingStatus = PianoFpBindingUnbound;
+    }
+    wire::wipe(bounce, payloadBytes);
+    IOFreeData(bounce, payloadBytes);
+    out.qtee = status();
+    return ret;
+}
+
 IOReturn Qtee::send(const PianoFpSendRequestData &req, PianoFpSendResponse &out, Bio *bio) {
     if (!controller()) return kIOReturnNotReady;
     if (req.payloadInAddress > UINT64_MAX - req.payloadBytes || req.payloadOutAddress > UINT64_MAX - req.payloadBytes ||
@@ -823,50 +913,150 @@ IOReturn Qtee::send(const PianoFpSendRequestData &req, PianoFpSendResponse &out,
         return kIOReturnNoMemory;
     }
     IOReturn ret = kIOReturnSuccess;
+    bool copyBack = false;
     if (copyin(req.payloadInAddress, bounce, req.payloadBytes)) {
         ret = kIOReturnVMError;
-    } else if (!wire::validGoodixPayload(req.command, bounce, req.payloadBytes)) {
-        ret = kIOReturnBadArgument;
-    } else if (bio && !bio->prepare(req.command, bounce, storageRoot_, Bio::aks)) {
-        ret = kIOReturnNotPermitted;
-    } else if (auto *region = makeObject(wire::goodixSpan(req.payloadBytes), Usage::Payload)) {
-        memcpy(region->va, bounce, req.payloadBytes);
-        wire::GoodixCall call(sequence_++, req.localTimeMs, req.command, req.payloadBytes, region->object);
-        sync(region->va, region->size);
-        if (run(call.send(controller_))) {
-            if (call.lengths[1] != wire::kGoodixResponseBytes) {
-                lastResult_ = -EPROTO;
-            } else {
-                out.responseBytes = call.lengths[1];
-                out.commandStatus = wire::get32(call.response);
-                out.refusalStatus = int32_t(wire::get32(call.response + 4));
-                memcpy(out.remaining, call.response + 8, sizeof(out.remaining));
-                if (out.refusalStatus) {
-                    logRefusal(req.command, req.payloadBytes, call.lengths[0], out.responseBytes,
-                               out.commandStatus, out.refusalStatus);
-                } else {
-                    sync(region->va, region->size);
-                    memcpy(bounce, region->va, req.payloadBytes);
-                    // Match GF_STALE before advancing capture or committing a save.
-                    if (bio && bounce[0]) bio->clear();
-                    else if (bio && req.command == PianoFpServiceIrq)
-                        bio->irq(bounce, nowMs(), out.commandStatus);
-                    if (copyout(bounce, req.payloadOutAddress, req.payloadBytes)) ret = kIOReturnVMError;
-                    else {
-                        out.payloadBytes = req.payloadBytes;
-                        if (bio && !bounce[0] && req.command == PianoFpDbSave && !out.commandStatus)
-                            out.bindingStatus = PianoFpBindingUnbound;
-                    }
-                }
+    } else {
+        ret = sendBounce(req.command, bounce, req.payloadBytes, req.localTimeMs, out, bio, copyBack);
+        if (ret == kIOReturnSuccess && copyBack) {
+            if (copyout(bounce, req.payloadOutAddress, req.payloadBytes)) ret = kIOReturnVMError;
+            else {
+                out.payloadBytes = req.payloadBytes;
+                if (bio && !bounce[0] && req.command == PianoFpDbSave && !out.commandStatus)
+                    out.bindingStatus = PianoFpBindingUnbound;
             }
         }
-        region->retired = true;
-        reap();
     }
     wire::wipe(bounce, req.payloadBytes);
     IOFreeData(bounce, req.payloadBytes);
     out.qtee = status();
     return ret;
+}
+
+IOReturn Qtee::loadNativeAssets(uint64_t localTimeMs, uint32_t &chipOut) {
+    chipOut = 0;
+    if (!ready()) return kIOReturnNotReady;
+    auto *assets = static_cast<Storage *>(IOMallocData(sizeof(Storage)));
+    if (!assets) return kIOReturnNoMemory;
+    memset(assets, 0, sizeof(Storage));
+    IOReturn rc = kIOReturnSuccess;
+    uint8_t *taBuf = nullptr;
+    uint8_t *aspBuf = nullptr;
+    uint8_t *palmBuf = nullptr;
+    uint8_t *pktBuf = nullptr;
+    uint32_t taLen = 0, aspLen = 0, palmLen = 0;
+    bool synthesized = false;
+    uint32_t modelTotal = 0;
+
+    if (assets->bindAssets("/private/var/piano/fingerprint") != 0) {
+        rc = kIOReturnNotFound;
+        goto done;
+    }
+    // Try lookup first; load gfpia.mdt only when AppLoader reports missing TA.
+    {
+        PianoFpLoadResponse loadResp = {};
+        rc = loadKernel(nullptr, 0, loadResp);
+        if (!loadResp.controller && !loadResp.qtee.scmStatus && !faulted_ &&
+            (loadResp.qtee.qteeResult == 0x17 || loadResp.qtee.qteeResult == 2)) {
+            listener::Path path = {};
+            strlcpy(path.bytes, "firmware/gfpia.mdt", sizeof(path.bytes));
+            int err = assets->assetSize(path, PIANO_FP_IMAGE_MAX, taLen);
+            if (err == kMissingError) {
+                strlcpy(path.bytes, "gfpia.mdt", sizeof(path.bytes));
+                err = assets->assetSize(path, PIANO_FP_IMAGE_MAX, taLen);
+            }
+            if (err != 0 || taLen < 64) { rc = kIOReturnNotFound; goto done; }
+            taBuf = static_cast<uint8_t *>(IOMallocData(taLen));
+            if (!taBuf) { rc = kIOReturnNoMemory; goto done; }
+            uint32_t readBytes = 0;
+            err = assets->readAsset(path, taBuf, taLen, readBytes);
+            if (err != 0 || readBytes != taLen) { rc = kIOReturnNotFound; goto done; }
+            loadResp = {};
+            rc = loadKernel(taBuf, taLen, loadResp);
+            wire::wipe(taBuf, taLen);
+            IOFreeData(taBuf, taLen);
+            taBuf = nullptr;
+            taLen = 0;
+        }
+        if (rc != kIOReturnSuccess || !loadResp.controller) {
+            if (rc == kIOReturnSuccess) rc = kIOReturnNotReady;
+            goto done;
+        }
+    }
+
+    pktBuf = static_cast<uint8_t *>(IOMallocData(PIANO_FP_PAYLOAD_MAX));
+    if (!pktBuf) { rc = kIOReturnNoMemory; goto done; }
+    for (size_t i = 0; i < native::kInitSpecCount; ++i) {
+        const auto &spec = native::kInitSpecs[i];
+        uint32_t pktLen = 0;
+        if (!synthesized) {
+            listener::Path path = {};
+            strlcpy(path.bytes, spec.path, sizeof(path.bytes));
+            const int err = assets->readAsset(path, pktBuf, spec.size, pktLen);
+            if (i == 0 && err == kMissingError) {
+                aspBuf = static_cast<uint8_t *>(IOMallocData(native::kRawModelMax));
+                palmBuf = static_cast<uint8_t *>(IOMallocData(native::kRawModelMax));
+                if (!aspBuf || !palmBuf) { rc = kIOReturnNoMemory; goto done; }
+                // Verify no partial legacy payload files exist before synthesizing.
+                for (size_t j = 1; j < native::kInitSpecCount; ++j) {
+                    listener::Path check = {};
+                    strlcpy(check.bytes, native::kInitSpecs[j].path, sizeof(check.bytes));
+                    uint32_t dummy = 0;
+                    if (assets->readAsset(check, pktBuf, native::kInitSpecs[j].size, dummy) != kMissingError) {
+                        rc = kIOReturnBadArgument;
+                        goto done;
+                    }
+                }
+                listener::Path aspPath = {}, palmPath = {};
+                strlcpy(aspPath.bytes, "cap-s-2.bin", sizeof(aspPath.bytes));
+                strlcpy(palmPath.bytes, "mistouch.bin", sizeof(palmPath.bytes));
+                if (assets->readAsset(aspPath, aspBuf, native::kRawModelMax, aspLen) != 0 ||
+                    assets->readAsset(palmPath, palmBuf, native::kRawModelMax, palmLen) != 0) {
+                    rc = kIOReturnNotFound;
+                    goto done;
+                }
+                if (!native::validRawModel(aspLen, false) || !native::validRawModel(palmLen, true)) {
+                    rc = kIOReturnBadArgument;
+                    goto done;
+                }
+                synthesized = true;
+            } else if (err != 0) {
+                rc = kIOReturnNotFound;
+                goto done;
+            }
+        }
+        if (synthesized) {
+            pktLen = spec.size;
+            native::synthesizeInitPayload(i, aspBuf, aspLen, palmBuf, palmLen, pktBuf, PIANO_FP_PAYLOAD_MAX);
+        }
+        const uint32_t rawSize = synthesized ? (i >= 5u ? palmLen : aspLen) : 0u;
+        if (!native::validateInitPayload(i, pktBuf, pktLen, modelTotal, rawSize)) {
+            rc = kIOReturnBadArgument;
+            goto done;
+        }
+        PianoFpSendResponse resp = {};
+        rc = sendKernel(spec.command, pktBuf, pktLen, localTimeMs, resp, nullptr);
+        if (rc != kIOReturnSuccess || resp.qtee.scmStatus || resp.qtee.qteeResult ||
+            resp.refusalStatus || resp.commandStatus || pktBuf[0]) {
+            if (rc == kIOReturnSuccess) rc = kIOReturnIOError;
+            goto done;
+        }
+        if (spec.command == PianoFpDetect) {
+            chipOut = pktBuf[0x70u];
+            if (chipOut != 0x31u) { rc = kIOReturnUnsupported; goto done; }
+        }
+        wire::wipe(pktBuf, spec.size);
+    }
+
+done:
+    if (taBuf) { wire::wipe(taBuf, taLen); IOFreeData(taBuf, taLen); }
+    if (aspBuf) { wire::wipe(aspBuf, native::kRawModelMax); IOFreeData(aspBuf, native::kRawModelMax); }
+    if (palmBuf) { wire::wipe(palmBuf, native::kRawModelMax); IOFreeData(palmBuf, native::kRawModelMax); }
+    if (pktBuf) { wire::wipe(pktBuf, PIANO_FP_PAYLOAD_MAX); IOFreeData(pktBuf, PIANO_FP_PAYLOAD_MAX); }
+    assets->clear();
+    wire::wipe(assets, sizeof(Storage));
+    IOFreeData(assets, sizeof(Storage));
+    return rc;
 }
 
 void Qtee::unload() {

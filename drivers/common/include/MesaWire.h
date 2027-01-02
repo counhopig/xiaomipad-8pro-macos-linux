@@ -26,14 +26,46 @@ constexpr uint32_t kMaxIdentityCount = 5u;
 constexpr size_t kMaxModuleSerialSize = 128u;
 constexpr size_t kUuidSize = 16u;
 constexpr size_t kIdentityV1Size = 20u;
+constexpr size_t kBioGroupV1Size = 20u;
+constexpr size_t kCatacombComponentV2Size = 24u;
+constexpr size_t kAuthDataSize = 40u;
+constexpr size_t kAcmContextMaxSize = 32u;
+constexpr size_t kMaxSelectedIdentitiesSize = 512u;
+constexpr size_t kMaxCatacombBlobSize = 4096u;
 constexpr size_t kCatacombHashSize = 32u;
+constexpr size_t kCatacombMacSize = 32u;
+constexpr uint32_t kCatacombBlobMagic = 0x43415450u; // "PTAC" little-endian
+constexpr uint32_t kCatacombBlobVersion = 1u;
 constexpr size_t kSetSysProtCfgTailSize = 40u;
 constexpr uint32_t kNoCatacombAllUsers = 0xffffffffu;
+constexpr uint32_t kProtectedConfigUnchanged = 0xffffffffu;
 constexpr uint16_t kLoggingCmdEnableBit = 0x0001u;
 constexpr uint16_t kLoggingStateNonSepMask = 0x0002u;
 constexpr size_t kCatacombGroupStateEntrySize = 0x1cu; // 28 B stride for opcode 0x50.
 constexpr size_t kBioDeviceInfoTransportSize = 16u;
 constexpr size_t kBioDeviceInfoSerialSize = 64u;
+constexpr size_t kEnrollProgressV1Size = 0xc80u;
+constexpr size_t kEnrollProgressV2Size = 0xc98u;
+constexpr size_t kEnrollProgressV2PrefixSize = 0xc60u;
+constexpr size_t kTemplateListV1Size = 0xc6au;
+constexpr size_t kTemplateListV2Size = 0xc99u;
+constexpr size_t kBioStatusV1BaseSize = 0x71u;
+constexpr size_t kBioStatusV2BaseSize = 0x89u;
+constexpr size_t kBioStatusMaxTailSize = 0x7cu;
+constexpr uint64_t kBioStatusFingerDown = 0x3fu;
+constexpr uint64_t kBioStatusFingerUp = 0x40u;
+constexpr uint64_t kBioStatusTemplateListUpdated = 0x49u;
+constexpr uint64_t kBioStatusEnrollProgressBase = 0x64u;
+constexpr uint32_t kMatchFlagUnlockGate = 0x109u;
+constexpr uint32_t kMatchFlagBypass = 0x2000u;
+constexpr uint16_t kLockStateLocked = 1u << 0;
+constexpr uint16_t kLockStatePasscodeLockout = 1u << 1;
+constexpr uint16_t kLockStateBioLockout = 1u << 2;
+constexpr uint16_t kLockStateUnlockTokenPresent = 1u << 3;
+constexpr uint16_t kLockStateBeforeFirstUnlock = 1u << 4;
+constexpr uint16_t kLockStatePasscodeValidated = 1u << 5;
+constexpr uint16_t kLockStateIdentLockout = 1u << 6;
+constexpr uint16_t kLockStateSyncTemplates = 1u << 7;
 
 // 0x52 GetBioDeviceList built-in internal sensor record constants (26C62).
 constexpr uint32_t kBioDeviceTypeBuiltin = 1u;
@@ -309,16 +341,147 @@ static_assert(sizeof(ProtectedConfigPairV1) == 0x20, "ProtectedConfigPairV1 must
 static_assert(offsetof(ProtectedConfigPairV1, setConfig) == 0x00, "ProtectedConfigPairV1.setConfig offset");
 static_assert(offsetof(ProtectedConfigPairV1, effectiveConfig) == 0x10, "ProtectedConfigPairV1.effectiveConfig offset");
 
+// Canonical 20-byte (0x14) biometric group descriptor shared across 0x03 v2,
+// 0x3d..0x3f v2, 0x41 v2, 0x52, and 0xe3ff8003 v2 (groupType precedes groupUuid).
+struct __attribute__((packed)) BioGroupV1 {
+    uint32_t groupType;
+    uint8_t groupUuid[kUuidSize];
+};
+static_assert(sizeof(BioGroupV1) == kBioGroupV1Size, "BioGroupV1 must be 20 bytes");
+static_assert(offsetof(BioGroupV1, groupType) == 0x00, "BioGroupV1.groupType offset");
+static_assert(offsetof(BioGroupV1, groupUuid) == 0x04, "BioGroupV1.groupUuid offset");
+
+struct __attribute__((packed)) IdentityV1 {
+    uint32_t userId;
+    uint8_t uuid[kUuidSize];
+};
+static_assert(sizeof(IdentityV1) == kIdentityV1Size, "IdentityV1 must be 20 bytes");
+static_assert(offsetof(IdentityV1, userId) == 0x00, "IdentityV1.userId offset");
+static_assert(offsetof(IdentityV1, uuid) == 0x04, "IdentityV1.uuid offset");
+
+struct __attribute__((packed)) CatacombComponentV2 {
+    uint32_t userId;
+    BioGroupV1 group;
+};
+static_assert(sizeof(CatacombComponentV2) == kCatacombComponentV2Size, "CatacombComponentV2 must be 24 bytes");
+static_assert(offsetof(CatacombComponentV2, userId) == 0x00, "CatacombComponentV2.userId offset");
+static_assert(offsetof(CatacombComponentV2, group) == 0x04, "CatacombComponentV2.group offset");
+
 // 24-byte (0x18) version-2 request payload for opcode 0x41 (GetFreeIdentityCount).
 struct __attribute__((packed)) FreeIdentityCountReqV2 {
     uint32_t userId;
-    uint8_t groupUuid[kUuidSize];
-    uint32_t groupType;
+    BioGroupV1 group;
 };
 static_assert(sizeof(FreeIdentityCountReqV2) == 0x18, "FreeIdentityCountReqV2 must be 24 bytes");
 static_assert(offsetof(FreeIdentityCountReqV2, userId) == 0x00, "FreeIdentityCountReqV2.userId offset");
-static_assert(offsetof(FreeIdentityCountReqV2, groupUuid) == 0x04, "FreeIdentityCountReqV2.groupUuid offset");
-static_assert(offsetof(FreeIdentityCountReqV2, groupType) == 0x14, "FreeIdentityCountReqV2.groupType offset");
+static_assert(offsetof(FreeIdentityCountReqV2, group) == 0x04, "FreeIdentityCountReqV2.group offset");
+static_assert(offsetof(FreeIdentityCountReqV2, group) + offsetof(BioGroupV1, groupType) == 0x04,
+              "FreeIdentityCountReqV2.group.groupType offset");
+static_assert(offsetof(FreeIdentityCountReqV2, group) + offsetof(BioGroupV1, groupUuid) == 0x08,
+              "FreeIdentityCountReqV2.group.groupUuid offset");
+
+struct __attribute__((packed)) EnrollReqV1 {
+    uint32_t reserved;
+    uint32_t userId;
+    uint8_t authData[kAuthDataSize];
+};
+static_assert(sizeof(EnrollReqV1) == 0x30, "EnrollReqV1 must be 48 bytes");
+static_assert(offsetof(EnrollReqV1, reserved) == 0x00, "EnrollReqV1.reserved offset");
+static_assert(offsetof(EnrollReqV1, userId) == 0x04, "EnrollReqV1.userId offset");
+static_assert(offsetof(EnrollReqV1, authData) == 0x08, "EnrollReqV1.authData offset");
+
+struct __attribute__((packed)) EnrollReqV2 {
+    uint32_t reserved;
+    uint32_t userId;
+    uint8_t authData[kAuthDataSize];
+    BioGroupV1 group;
+};
+static_assert(sizeof(EnrollReqV2) == 0x44, "EnrollReqV2 must be 68 bytes");
+static_assert(offsetof(EnrollReqV2, reserved) == 0x00, "EnrollReqV2.reserved offset");
+static_assert(offsetof(EnrollReqV2, userId) == 0x04, "EnrollReqV2.userId offset");
+static_assert(offsetof(EnrollReqV2, authData) == 0x08, "EnrollReqV2.authData offset");
+static_assert(offsetof(EnrollReqV2, group) == 0x30, "EnrollReqV2.group offset");
+
+struct __attribute__((packed)) MatchCredSetBodyV1 {
+    uint32_t acmCtxLen;
+    uint8_t acmContext[kAcmContextMaxSize];
+    uint8_t reserved[24];
+};
+static_assert(sizeof(MatchCredSetBodyV1) == 0x3c, "MatchCredSetBodyV1 must be 60 bytes");
+static_assert(offsetof(MatchCredSetBodyV1, acmCtxLen) == 0x00, "MatchCredSetBodyV1.acmCtxLen offset");
+static_assert(offsetof(MatchCredSetBodyV1, acmContext) == 0x04, "MatchCredSetBodyV1.acmContext offset");
+static_assert(offsetof(MatchCredSetBodyV1, reserved) == 0x24, "MatchCredSetBodyV1.reserved offset");
+
+struct __attribute__((packed)) MatchReqV1 {
+    uint32_t processedFlags;
+    uint32_t userId;
+    uint8_t body[0x3c];
+};
+static_assert(sizeof(MatchReqV1) == 0x44, "MatchReqV1 must be 68 bytes");
+static_assert(offsetof(MatchReqV1, processedFlags) == 0x00, "MatchReqV1.processedFlags offset");
+static_assert(offsetof(MatchReqV1, userId) == 0x04, "MatchReqV1.userId offset");
+static_assert(offsetof(MatchReqV1, body) == 0x08, "MatchReqV1.body offset");
+
+struct __attribute__((packed)) SetProtectedConfigReqV1 {
+    uint32_t userId;
+    ProtectedConfigV1 config;
+    uint8_t authData[kAuthDataSize];
+};
+static_assert(sizeof(SetProtectedConfigReqV1) == 0x3c, "SetProtectedConfigReqV1 must be 60 bytes");
+static_assert(offsetof(SetProtectedConfigReqV1, userId) == 0x00, "SetProtectedConfigReqV1.userId offset");
+static_assert(offsetof(SetProtectedConfigReqV1, config) == 0x04, "SetProtectedConfigReqV1.config offset");
+static_assert(offsetof(SetProtectedConfigReqV1, authData) == 0x14, "SetProtectedConfigReqV1.authData offset");
+
+struct __attribute__((packed)) EnrollResultV1 {
+    uint32_t userId;
+    uint8_t identityUuid[kUuidSize];
+};
+static_assert(sizeof(EnrollResultV1) == 0x14, "EnrollResultV1 must be 20 bytes");
+static_assert(offsetof(EnrollResultV1, userId) == 0x00, "EnrollResultV1.userId offset");
+static_assert(offsetof(EnrollResultV1, identityUuid) == 0x04, "EnrollResultV1.identityUuid offset");
+
+struct __attribute__((packed)) EnrollResultV2 {
+    uint32_t userId;
+    uint8_t identityUuid[kUuidSize];
+    BioGroupV1 group;
+};
+static_assert(sizeof(EnrollResultV2) == 0x28, "EnrollResultV2 must be 40 bytes");
+static_assert(offsetof(EnrollResultV2, userId) == 0x00, "EnrollResultV2.userId offset");
+static_assert(offsetof(EnrollResultV2, identityUuid) == 0x04, "EnrollResultV2.identityUuid offset");
+static_assert(offsetof(EnrollResultV2, group) == 0x14, "EnrollResultV2.group offset");
+
+// Authenticated sealed catacomb metadata container (0x3d..0x3f).
+struct __attribute__((packed)) CatacombEntryV1 {
+    uint32_t userId;
+    uint32_t fid;
+    uint8_t uuid[kUuidSize];
+    uint64_t createdNs;
+};
+static_assert(sizeof(CatacombEntryV1) == 0x20, "CatacombEntryV1 must be 32 bytes");
+static_assert(offsetof(CatacombEntryV1, userId) == 0x00, "CatacombEntryV1.userId offset");
+static_assert(offsetof(CatacombEntryV1, fid) == 0x04, "CatacombEntryV1.fid offset");
+static_assert(offsetof(CatacombEntryV1, uuid) == 0x08, "CatacombEntryV1.uuid offset");
+static_assert(offsetof(CatacombEntryV1, createdNs) == 0x18, "CatacombEntryV1.createdNs offset");
+
+struct __attribute__((packed)) CatacombBlobHeaderV1 {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t userId;
+    BioGroupV1 group;
+    uint64_t generation;
+    uint32_t entryCount;
+    uint32_t reserved;
+    uint8_t mac[kCatacombMacSize];
+};
+static_assert(sizeof(CatacombBlobHeaderV1) == 0x50, "CatacombBlobHeaderV1 must be 80 bytes");
+static_assert(offsetof(CatacombBlobHeaderV1, magic) == 0x00, "CatacombBlobHeaderV1.magic offset");
+static_assert(offsetof(CatacombBlobHeaderV1, version) == 0x04, "CatacombBlobHeaderV1.version offset");
+static_assert(offsetof(CatacombBlobHeaderV1, userId) == 0x08, "CatacombBlobHeaderV1.userId offset");
+static_assert(offsetof(CatacombBlobHeaderV1, group) == 0x0c, "CatacombBlobHeaderV1.group offset");
+static_assert(offsetof(CatacombBlobHeaderV1, generation) == 0x20, "CatacombBlobHeaderV1.generation offset");
+static_assert(offsetof(CatacombBlobHeaderV1, entryCount) == 0x28, "CatacombBlobHeaderV1.entryCount offset");
+static_assert(offsetof(CatacombBlobHeaderV1, reserved) == 0x2c, "CatacombBlobHeaderV1.reserved offset");
+static_assert(offsetof(CatacombBlobHeaderV1, mac) == 0x30, "CatacombBlobHeaderV1.mac offset");
 
 // Packed 44-byte (0x2c) device entry returned by opcode 0x52 (GetBioDeviceList).
 struct __attribute__((packed)) BioDeviceRecordV1 {
@@ -440,7 +603,21 @@ constexpr uint16_t mapCmcmCommand(uint8_t legacyCmd) {
          : uint16_t(0);
 }
 
-constexpr bool isValidBmOpcode(uint16_t command) {
+inline bool isZeroBytes(const uint8_t *p, size_t n) {
+    uint8_t acc = 0;
+    for (size_t i = 0; i < n; ++i) acc |= p[i];
+    return acc == 0;
+}
+
+inline bool isBuiltinGroup(const BioGroupV1 &g) {
+    return g.groupType == kBioDeviceGroupTypeBuiltin && isZeroBytes(g.groupUuid, kUuidSize);
+}
+
+inline bool isValidProtectedConfigValue(uint32_t v) {
+    return v == 0u || v == 1u || v == kProtectedConfigUnchanged;
+}
+
+inline bool isValidBmOpcode(uint16_t command) {
     return command >= kCmdGetCmdProtocolVersion && command < kCmdBiometricCommandCount;
 }
 

@@ -35,19 +35,33 @@ sed -n '/^constexpr uint32_t kPollIdlePeriodMs/,/^};/p
         /^void PianoFingerprint::releaseClient/,/^IOReturn PianoFingerprint::reset(/{ p; }
         /^IOReturn PianoFingerprint::reset(/,/^}/{ /^IOReturn PianoFingerprint::reset(/!p; }
         /^void PianoFingerprint::expireReceipt/,/^}/p
-        /^IOReturn PianoFingerprint::send(/,$p' \
+        /^IOReturn PianoFingerprint::send(/,/^IOReturn PianoFingerprint::acquireNative/{ /^IOReturn PianoFingerprint::acquireNative/!p; }' \
     drivers/board/piano/fingerprint/PianoFingerprint.cpp > "$OUT/FingerprintMethods.inc"
 # Exercise QTEE descriptor ownership with host IOKit and SCM stand-ins.
 fp=drivers/board/piano/fingerprint
 sed -n '/^namespace {/,/^} \/\/ namespace/p; /^IOReturn PianoFingerprintUserClient::externalMethod/,$p' \
     "$fp/PianoFingerprintUserClient.cpp" > "$OUT/FingerprintClient.inc"
-sed -n '/^IOReturn Qtee::send(/,/^}/p' "$fp/PianoFingerprintQtee.cpp" > "$OUT/FingerprintSend.inc"
+sed -n '/^IOReturn Qtee::sendBounce(/,/^}/p
+        /^IOReturn Qtee::sendKernel(/,/^}/p
+        /^IOReturn Qtee::send(/,/^}/p' "$fp/PianoFingerprintQtee.cpp" > "$OUT/FingerprintSend.inc"
+sed -n '/^IOReturn Qtee::loadNativeAssets(/,/^}/p' "$fp/PianoFingerprintQtee.cpp" > "$OUT/NativeAssets.inc"
 sed -n '/^class Qtee {/,/^};/{ s/^private:/public:/; p; }' "$fp/PianoFingerprintQtee.h" > "$OUT/Qtee.inc"
 sed -n '/^bool Qtee::reserve(/,/^void Qtee::releaseRemote(/{ /releaseRemote/!p; }
         /^void Qtee::reap()/,/^}/p
         /^void Qtee::shutdown()/,/^}/p
         /^void Qtee::releasePreallocatedTaBuffer()/,/^}/p' "$fp/PianoFingerprintQtee.cpp" >> "$OUT/Qtee.inc"
 sed -n '/^int32_t Qtee::dispatch(/,/^}/p' "$fp/PianoFingerprintQtee.cpp" > "$OUT/QteeDispatch.inc"
+sed -n '/^template<typename T>/,/^} \/\/ namespace/{ /^bool hasMesaEntitlement(/,/^}/d; /^uint64_t monotonicNs(/,/^}/d; /^} \/\/ namespace/d; p; }
+        /^bool AppleBiometricServices::enterBridge(/,/^IOReturn AppleBiometricServices::newUserClient/{ /^IOReturn AppleBiometricServices::newUserClient/!p; }
+        /^IOReturn AppleBiometricServices::removeIdentities(/,/^bool AppleBiometricServicesUserClient::initWithTask/{ /^bool AppleBiometricServicesUserClient::initWithTask/!p; }' \
+    "$fp/PianoBiometricServices.cpp" > "$OUT/BioServicesMethods.inc"
+sed -n '/^                biometric::NativeBridge bridge = {};/,/^                bioServices_ = bioSensor_/{ /bioServices_ = bioSensor_/!p; }' "$fp/PianoFingerprint.cpp" > "$OUT/FpBridge.inc"
+sed -n '/^void PianoFingerprint::stop(/,/^void PianoFingerprint::free/{ /^void PianoFingerprint::free/!p; }
+        /^void PianoFingerprint::applyPower(/,/^IOReturn PianoFingerprint::newUserClient(/{ /^IOReturn PianoFingerprint::newUserClient/!p; }
+        /^IOReturn PianoFingerprint::newUserClient(task_t task, void \*security, UInt32 type,$/,/^IOReturn PianoFingerprint::newUserClient(task_t task, void \*security, UInt32 type, IOUserClient/{ /^IOReturn PianoFingerprint::newUserClient(task_t task, void \*security, UInt32 type, IOUserClient/!p; }
+        /^void PianoFingerprint::expireReceipt(/,/^bool pianofp::Bio::aks/{ /^bool pianofp::Bio::aks/!p; }
+        /^IOReturn PianoFingerprint::acquireNative(/,$p' \
+    "$fp/PianoFingerprint.cpp" > "$OUT/FpNativeMethods.inc"
 python3 - <<'PY' kernel/patches/xnu-12377.121.6/local/vm-find-contiguous-radix-pages.patch "$OUT/RadixContig.inc"
 import sys
 from pathlib import Path
@@ -70,7 +84,7 @@ Path(sys.argv[2]).write_text('\n'.join(out) + '\n')
 PY
 export CPLUS_INCLUDE_PATH="$OUT${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
 for test in drivers/board/piano/fingerprint/tests/*.cpp; do
-    clang++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/include -Idrivers/common/irq "$test" -o "$OUT/t"
+    clang++ -std=c++20 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/include -Idrivers/common/irq "$test" -o "$OUT/t"
     "$OUT/t"
 done
 '''
