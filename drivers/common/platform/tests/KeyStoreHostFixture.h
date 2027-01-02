@@ -376,11 +376,37 @@ inline std::vector<MockAcmCall> gAcmCalls;
 inline IOReturn gAcmReturn = kIOReturnSuccess;
 inline size_t gAcmFailOnCall = 0;  // 0 = apply gAcmReturn to every call; N = fail only on Nth recorded call
 inline bool gAcmPresent = true;
+inline bool gPlatformPresent = true;
+
+class IOService;
+namespace sm8750power {
+enum : unsigned long { kOff = 0, kOn = 1, kStateCount = 2 };
+constexpr IOReturn kAckNow = 0;
+inline bool gJoinShouldSucceed = true;
+inline unsigned gJoinCalls = 0, gPmStopCalls = 0;
+inline IOReturn join(IOService *)
+{
+    ++gJoinCalls;
+    return gJoinShouldSucceed ? kIOReturnSuccess : kIOReturnError;
+}
+}
 
 class IOService : public OSObject {
 public:
     unsigned publications = 0, stops = 0;
     std::vector<std::pair<UInt32, int32_t>> messages;  // interest messages with a 4-byte argument
+    static IOService *getPlatform()
+    {
+        static IOService platform;
+        return gPlatformPresent ? &platform : nullptr;
+    }
+    IOService *getProvider() const
+    {
+        static IOService provider;
+        return gPlatformPresent ? &provider : nullptr;
+    }
+    void PMstop() { ++sm8750power::gPmStopCalls; }
+    virtual IOReturn setPowerState(unsigned long, IOService *) { return sm8750power::kAckNow; }
     static OSDictionary *serviceMatching(const char *name)
     {
         auto *d = new OSDictionary;
@@ -489,9 +515,15 @@ inline void SHA512_Update(SHA512_CTX *ctx, const void *data, size_t len)
     ctx->len += len;
 }
 inline thread_local size_t gSha512Finals = 0;
+inline std::function<void()> gOnSha512Final;
 inline void SHA512_Final(void *digest, SHA512_CTX *ctx)
 {
     ++gSha512Finals;
+    if (gOnSha512Final) {
+        auto hook = std::move(gOnSha512Final);
+        gOnSha512Final = nullptr;
+        hook();
+    }
     unsigned int outLen = 0;
     EVP_Digest(ctx->data, ctx->len, static_cast<unsigned char *>(digest), &outLen, EVP_sha512(), nullptr);
 }

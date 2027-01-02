@@ -31,6 +31,7 @@
 #ifndef PIANO_HOST_TEST
 #include <pexpert/pexpert.h>
 #include <sys/proc.h>
+#include "../include/Sm8750PowerContract.h"
 #endif
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -1473,9 +1474,9 @@ class DeviceLock {
 
     static uint64_t deadline(uint64_t now)
     {
-        uint64_t ticks;
+        uint64_t ticks = 0;
         nanoseconds_to_absolutetime(30ULL * NSEC_PER_SEC, &ticks);
-        return now + ticks;
+        return ticks > UINT64_MAX - now ? 0 : now + ticks;
     }
 
     bool bioUnlockActive(uint64_t now) const { return fBioDeadline && now < fBioDeadline; }
@@ -1543,6 +1544,7 @@ class DeviceLock {
     {
         if (!fDeadline || now < fDeadline)
             return false;
+        invalidateBio();
         fLocked = true;
         fDeadline = 0;
         return true;
@@ -1648,6 +1650,17 @@ public:
         wipe(&fBioDeadline, sizeof(fBioDeadline));
         wipe(&fPasswordUid, sizeof(fPasswordUid));
         wipe(fRecordDigest, sizeof(fRecordDigest));
+    }
+
+    bool native() const { return fNative; }
+
+    void clearBio()
+    {
+        if (!fNative || !fLock)
+            return;
+        IOLockLock(fLock);
+        invalidateBio();
+        IOLockUnlock(fLock);
     }
 
     uint64_t session()
@@ -1766,13 +1779,16 @@ public:
         return rc;
     }
 
-    // Pure credential verification for selector 42: enforces per-UID backoff without altering keybag lock state
-    // or minting any session/enrollment grant.
-    IOReturn verifyUserPassword(uint32_t uid, const uint8_t *password, size_t len, uint32_t opts)
+    // Pure credential verification for selector 42: enforces per-UID backoff without altering keybag lock state.
+    // In opt-in native mode, a genuine entitled non-empty ShadowHash match for the unlocked logged-in session UID
+    // refreshes the single-use 30 s enrollment window (fEnrollDeadline) and bumps fSession.
+    IOReturn verifyUserPassword(uint32_t uid, const uint8_t *password, size_t len, uint32_t opts,
+                                bool allowEnrollGrant)
     {
         (void)opts;
         if (!fVerifyThrottle.begin(uid))
             return mapVerifyPasswordError(kAksSepUnavailableError);
+        const uint64_t session = fNative ? this->session() : 0;
         ShadowHash hash{};
         const bool found = readShadowHash(uid, hash);
         if (!found) {
@@ -1799,6 +1815,14 @@ public:
         if (!matched) {
             IOLog("AppleKeyStore: password verify for uid %u refused: the password does not match\n", uid);
             return kAksAuthError;
+        }
+        if (fNative && allowEnrollGrant && len > 0 && uid >= kMinUserUid) {
+            IOLockLock(fLock);
+            if (session == fSession && !fLocked && !fDeadline && fBeenUnlocked && uid == fSessionUid) {
+                invalidateBio();
+                fEnrollDeadline = deadline(mach_continuous_time());
+            }
+            IOLockUnlock(fLock);
         }
         return kIOReturnSuccess;
     }
@@ -3268,7 +3292,8 @@ class AppleKeyStoreUserClient final : public IOUserClient {
 
     // _aks_verify_password (selector 42): scalars (handle[, flag1, packedPtr, packedLen[, flag2]]); no outputs.
     // Unpacks AppleKeyStore's 2-item LE 4-byte-aligned array (password, optional aux), wipes temporary buffers
-    // immediately, and keeps device/session lock state unchanged.
+    // immediately, and keeps device/session lock state unchanged (refreshing only the opt-in native enrollment
+    // window for an unlocked logged-in session UID on a genuine entitled non-empty match).
     IOReturn verifyPassword(IOExternalMethodArguments *args) const
     {
         const uint32_t count = args->scalarInputCount;
@@ -3318,7 +3343,7 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         if (!hasUid)
             return kAksError;
         const uint32_t opts = verifyPasswordOptions(flag1, flag2);
-        return fDevice->verifyUserPassword(uid, password.data, password.len, opts);
+        return fDevice->verifyUserPassword(uid, password.data, password.len, opts, hasCap(kCapDeviceVerify));
     }
 
     // aks_change_secret: bag, generation, flags byte, old and new password, KEK, further secret, [option flags];
@@ -3358,8 +3383,10 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         }
         wipe(oldSecret, secretBytes);
         IOFreeData(oldSecret, secretBytes);
-        if (rc == kIOReturnSuccess)
+        if (rc == kIOReturnSuccess) {
+            fDevice->clearBio();
             args->scalarOutput[0] = 0;
+        }
         return rc;
     }
 
@@ -4513,6 +4540,7 @@ class AppleKeyStore final : public IOService {
     DeviceLock fDevice;
     GracePeriodStore fGrace;
     InstallationSecret fSecret;
+    bool fPmJoined = false;
 
     void destroy()
     {
@@ -4565,7 +4593,20 @@ public:
             if (!wait || !p1 || p2 || p3 || p4) return kIOReturnBadArgument;
             return fDevice.armBioUnlock(*static_cast<sm8750bio::Event *>(p1), fStore);
         }
+        if (name && !strcmp(name, "pianoAksBioClear")) {
+            if (!wait || p1 || p2 || p3 || p4) return kIOReturnBadArgument;
+            if (!fDevice.native()) return kIOReturnNotPermitted;
+            fDevice.clearBio();
+            return kIOReturnSuccess;
+        }
         return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
+    }
+
+    IOReturn setPowerState(unsigned long state, IOService *) override
+    {
+        if (state == sm8750power::kOff)
+            fDevice.clearBio();
+        return sm8750power::kAckNow;
     }
 
     // libaks opens IOService:/IOResources/AppleKeyStore by path, which finds this object before start().
@@ -4589,12 +4630,30 @@ public:
             IOService::stop(provider);
             return false;
         }
+        if (fDevice.native() && IOService::getPlatform() && getProvider()) {
+            fPmJoined = sm8750power::join(this) == kIOReturnSuccess;
+            if (!fPmJoined)
+                PMstop();
+        }
         registerService();
         return true;
     }
 
+    void stop(IOService *provider) override
+    {
+        if (fPmJoined) {
+            fPmJoined = false;
+            PMstop();
+        }
+        IOService::stop(provider);
+    }
+
     void free() override
     {
+        if (fPmJoined) {
+            fPmJoined = false;
+            PMstop();
+        }
         destroy();
         IOService::free();
     }

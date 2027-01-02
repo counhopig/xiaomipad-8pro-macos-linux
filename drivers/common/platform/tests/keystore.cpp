@@ -3268,6 +3268,510 @@ int main()
         noVerifyPlain->release();
         stateReader->release();
         destroyService(verifySvc);
+
+        // 8. Opt-in native selector 42 enrollment-window refresh and revocation invariants.
+        {
+            using sm8750bio::Action;
+            using sm8750bio::Event;
+            const std::vector<uint8_t> userBase = sample("User");
+            const std::vector<uint8_t> uid501Marker = {0x53, '5', '0', '1'};
+            size_t markerPos = std::string::npos;
+            for (size_t i = 0; i + uid501Marker.size() <= userBase.size(); ++i) {
+                if (std::memcmp(userBase.data() + i, uid501Marker.data(), uid501Marker.size()) == 0) {
+                    assert(markerPos == std::string::npos);
+                    markerPos = i;
+                }
+            }
+            assert(markerPos != std::string::npos);
+            auto recordForUid = [&](uint32_t uid) {
+                std::vector<uint8_t> rec = userBase;
+                char digits[4];
+                std::snprintf(digits, sizeof(digits), "%03u", uid);
+                std::memcpy(rec.data() + markerPos + 1, digits, 3);
+                return rec;
+            };
+            auto installTwoUsers = [&] {
+                gFiles.clear();
+                gFiles[kUsers] = MockFile{{}, 0, 0755, true};
+                gFiles[kUsers + "/user501.plist"] = MockFile{recordForUid(501)};
+                gFiles[kUsers + "/user502.plist"] = MockFile{recordForUid(502)};
+                std::vector<uint8_t> secret(32, 0x2b);
+                gFiles[kInstallationSecretPath] = MockFile{secret, 0, 0600};
+            };
+            auto bioCall = [](AppleKeyStore *s, Event &ev) {
+                return s->callPlatformFunction("pianoAksBioUnlocked", true, &ev, nullptr, nullptr, nullptr) ==
+                       kIOReturnSuccess;
+            };
+            auto clearCall = [](AppleKeyStore *s) {
+                return s->callPlatformFunction("pianoAksBioClear", true, nullptr, nullptr, nullptr, nullptr);
+            };
+            auto makeNative = [&](const char *bootArgs, AppleKeyStore *&svc, IOUserClient *&lw, IOUserClient *&aksd,
+                                  IOUserClient *&verify, IOUserClient *&plain, IOUserClient *&reader) {
+                gNvram.erase(kBindingVariable);
+                gBootArgs = bootArgs;
+                gSessionUid = 501;
+                gPlatformPresent = true;
+                sm8750power::gJoinShouldSucceed = true;
+                svc = new AppleKeyStore;
+                assert(svc->init() && svc->start(nullptr));
+                gBootArgs = "";
+                lw = openAs(svc, loginwindow, 501);
+                aksd = openAs(svc, applekeystored, 0);
+                verify = openAs(svc, verifyOnlyTask, 501);
+                plain = openAs(svc, plainNonRoot, 501);
+                reader = openAs(svc, chronod, 501);
+                uint64_t staged = 0, regArgs[] = {1, 501};
+                IOExternalMethodArguments create{nullptr, 0, &staged, 1}, reg{regArgs, 2};
+                assert(aksd->externalMethod(2, &create) == kIOReturnSuccess && staged == 1);
+                assert(aksd->externalMethod(5, &reg) == kIOReturnSuccess);
+            };
+            auto teardownNative = [&](AppleKeyStore *svc, IOUserClient *lw, IOUserClient *aksd, IOUserClient *verify,
+                                      IOUserClient *plain, IOUserClient *reader) {
+                reader->release();
+                plain->release();
+                verify->release();
+                aksd->release();
+                lw->release();
+                destroyService(svc);
+                gNvram.erase(kBindingVariable);
+                gBootArgs = "";
+                gPlatformPresent = true;
+                sm8750power::gJoinShouldSucceed = true;
+            };
+
+            installTwoUsers();
+
+            // Non-native mode (single flag or no flags): never joins power tree, rejects pianoAksBioClear,
+            // and selector 42 never mints an enrollment grant.
+            for (const char *flags : {"", "piano-fp=1", "piano-fp-native=1"}) {
+                AppleKeyStore *svc = nullptr;
+                IOUserClient *lw = nullptr, *aksd = nullptr, *ver = nullptr, *pln = nullptr, *rdr = nullptr;
+                const unsigned joinsBefore = sm8750power::gJoinCalls;
+                const unsigned stopsBefore = sm8750power::gPmStopCalls;
+                makeNative(flags, svc, lw, aksd, ver, pln, rdr);
+                assert(sm8750power::gJoinCalls == joinsBefore);
+                assert(unlockDevice(lw, -3, "secret") == kIOReturnSuccess);
+                assert(callVerify4(ver, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                assert(clearCall(svc) == kIOReturnNotPermitted);
+                Event ev{Action::Begin, 0, 0, 0, 0};
+                assert(!bioCall(svc, ev));
+                assert(lockState(rdr, -3) == kUnlocked);
+                teardownNative(svc, lw, aksd, ver, pln, rdr);
+                assert(sm8750power::gPmStopCalls == stopsBefore);
+            }
+
+            // Failed power-tree join calls PMstop immediately and does not double-stop on teardown.
+            {
+                gNvram.erase(kBindingVariable);
+                gBootArgs = "piano-fp=1 piano-fp-native=1";
+                const unsigned joinsBefore = sm8750power::gJoinCalls;
+                const unsigned stopsBefore = sm8750power::gPmStopCalls;
+                sm8750power::gJoinShouldSucceed = false;
+                auto *svc = new AppleKeyStore;
+                assert(svc->init() && svc->start(nullptr));
+                assert(sm8750power::gJoinCalls == joinsBefore + 1);
+                assert(sm8750power::gPmStopCalls == stopsBefore + 1);
+                destroyService(svc);
+                assert(sm8750power::gPmStopCalls == stopsBefore + 1);
+                sm8750power::gJoinShouldSucceed = true;
+                gBootArgs = "";
+            }
+
+            // Missing platform/provider in native mode skips power-tree join and PMstop cleanly.
+            {
+                gNvram.erase(kBindingVariable);
+                gBootArgs = "piano-fp=1 piano-fp-native=1";
+                gPlatformPresent = false;
+                const unsigned joinsBefore = sm8750power::gJoinCalls;
+                const unsigned stopsBefore = sm8750power::gPmStopCalls;
+                auto *svc = new AppleKeyStore;
+                assert(svc->init() && svc->start(nullptr));
+                assert(sm8750power::gJoinCalls == joinsBefore);
+                destroyService(svc);
+                assert(sm8750power::gPmStopCalls == stopsBefore);
+                gPlatformPresent = true;
+                gBootArgs = "";
+            }
+
+            // Native mode: full refresh, negative-control, lock-state preservation, continuous expiry,
+            // and immediate revocation matrix.
+            {
+                AppleKeyStore *svc = nullptr;
+                IOUserClient *lw = nullptr, *aksd = nullptr, *ver = nullptr, *pln = nullptr, *rdr = nullptr;
+                const unsigned joinsBefore = sm8750power::gJoinCalls;
+                const unsigned stopsBefore = sm8750power::gPmStopCalls;
+                makeNative("piano-fp=1 piano-fp-native=1", svc, lw, aksd, ver, pln, rdr);
+                assert(sm8750power::gJoinCalls == joinsBefore + 1);
+
+                // Validate pianoAksBioClear argument checks.
+                uint32_t dummy = 0;
+                assert(svc->callPlatformFunction("pianoAksBioClear", false, nullptr, nullptr, nullptr, nullptr) ==
+                       kIOReturnBadArgument);
+                assert(svc->callPlatformFunction("pianoAksBioClear", true, &dummy, nullptr, nullptr, nullptr) ==
+                       kIOReturnBadArgument);
+                assert(svc->callPlatformFunction("pianoAksBioClear", true, nullptr, &dummy, nullptr, nullptr) ==
+                       kIOReturnBadArgument);
+                assert(svc->callPlatformFunction("pianoAksBioClear", true, nullptr, nullptr, &dummy, nullptr) ==
+                       kIOReturnBadArgument);
+                assert(svc->callPlatformFunction("pianoAksBioClear", true, nullptr, nullptr, nullptr, &dummy) ==
+                       kIOReturnBadArgument);
+
+                // BeforeFirstUnlock: selector 42 succeeds without unlocking or granting enrollment.
+                assert(lockState(rdr, -3) == kNeverUnlocked);
+                assert(callVerify4(ver, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                assert(lockState(rdr, -3) == kNeverUnlocked);
+                Event ev{Action::Begin, 0, 0, 0, 0};
+                assert(!bioCall(svc, ev));
+
+                // Initial password unlock (selector 9) establishes session 501, then window expires after 35 s.
+                assert(unlockDevice(lw, -3, "secret") == kIOReturnSuccess);
+                assert(lockState(rdr, -3) == kUnlocked);
+                advanceAwake(35 * NSEC_PER_SEC);
+                Event stale{Action::Begin, 0, 0, 0, 0};
+                assert(bioCall(svc, stale) && stale.uid == 501);
+                stale.action = Action::Bind;
+                stale.fid = 60;
+                assert(!bioCall(svc, stale));
+
+                // Locked state: selector 42 succeeds without unlocking or granting enrollment.
+                assert(lockDevice(lw, -3, true) == kIOReturnSuccess);
+                assert(lockState(rdr, -3) == kLocked);
+                assert(callVerify4(ver, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                assert(lockState(rdr, -3) == kLocked);
+                Event lockedEv{Action::Begin, 0, 0, 0, 0};
+                assert(bioCall(svc, lockedEv));
+                lockedEv.action = Action::Bind;
+                lockedEv.fid = 60;
+                assert(!bioCall(svc, lockedEv));
+
+                // Unlock back via password, let initial window expire, then test selector 42 refresh on -501, -3, -2
+                // and verify stale pre-verify Action::Begin is rejected because fSession was bumped.
+                assert(unlockDevice(lw, -3, "secret") == kIOReturnSuccess);
+                advanceAwake(35 * NSEC_PER_SEC);
+                Event preVerify{Action::Begin, 0, 0, 0, 0};
+                assert(bioCall(svc, preVerify) && preVerify.uid == 501);
+                uint32_t nextFid = 60;
+                for (int32_t h : {-501, -3, -2}) {
+                    advanceAwake(35 * NSEC_PER_SEC);
+                    assert(callVerify4(ver, u64h(h), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                    assert(lockState(rdr, -3) == kUnlocked);
+                    if (h == -501) {
+                        preVerify.action = Action::Bind;
+                        preVerify.fid = nextFid;
+                        assert(!bioCall(svc, preVerify));
+                    }
+                    // Single-use: first Bind succeeds, second Bind fails.
+                    ev = {Action::Begin, 0, 0, 0, 0};
+                    assert(bioCall(svc, ev) && ev.uid == 501);
+                    ev.action = Action::Bind;
+                    ev.fid = nextFid;
+                    assert(bioCall(svc, ev));
+                    assert(!bioCall(svc, ev));
+                    ev = {Action::Begin, 0, 0, 0, 0};
+                    assert(bioCall(svc, ev) && ev.uid == 501);
+                    ev.action = Action::Bind;
+                    ev.fid = nextFid + 1;
+                    assert(!bioCall(svc, ev));
+                    ++nextFid;
+                }
+
+                // Post-Touch ID unlock: fBioDeadline is active (no fEnrollDeadline); selector 42 clears bio token,
+                // keeps device unlocked, and refreshes fEnrollDeadline for UID 501.
+                assert(lockDevice(lw, -3, true) == kIOReturnSuccess);
+                ev = {Action::Begin, 0, 0, 0, 0};
+                assert(bioCall(svc, ev) && ev.uid == 501);
+                ev.action = Action::Unlock;
+                ev.fid = 60;
+                ev.authenticator = 0x55;
+                assert(bioCall(svc, ev));
+                constexpr LockState bioActiveState{20, 20, 7};
+                assert(lockState(rdr, -3) == bioActiveState);
+                ev = {Action::Begin, 0, 0, 0, 0};
+                assert(bioCall(svc, ev));
+                ev.action = Action::Bind;
+                ev.fid = 63;
+                assert(!bioCall(svc, ev));
+                assert(callVerify4(ver, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                assert(lockState(rdr, -3) == kUnlocked);
+                ev = {Action::Begin, 0, 0, 0, 0};
+                assert(bioCall(svc, ev));
+                ev.action = Action::Bind;
+                ev.fid = 63;
+                assert(bioCall(svc, ev));
+
+                // Cross-UID isolation: entitled valid match for UID 502 while fSessionUid == 501 must NOT refresh
+                // fEnrollDeadline or allow binding UID 502 (or UID 501).
+                advanceAwake(35 * NSEC_PER_SEC);
+                assert(callVerify4(ver, u64h(-502), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                assert(lockState(rdr, -3) == kUnlocked);
+                ev = {Action::Begin, 0, 0, 0, 0};
+                assert(bioCall(svc, ev) && ev.uid == 501);
+                ev.action = Action::Bind;
+                ev.fid = 64;
+                assert(!bioCall(svc, ev));
+                ev.uid = 502;
+                assert(!bioCall(svc, ev));
+
+                // Negative cases MUST NOT refresh or extend an existing fEnrollDeadline or bump fSession:
+                // run all negative cases including 5th-failure backoff rejection and check both sides of t0 + 30s.
+                assert(callVerify4(ver, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                Event grantEv{Action::Begin, 0, 0, 0, 0};
+                assert(bioCall(svc, grantEv) && grantEv.uid == 501);
+                advanceAwake(10 * NSEC_PER_SEC);
+                // Wrong password (4 failures: stay below backoff threshold first).
+                for (int attempt = 0; attempt < 4; ++attempt)
+                    assert(callVerify4(ver, u64h(-501), 0, badPacked.data(), badPacked.size()) == kAksAuthError);
+                // Missing UID.
+                assert(callVerify4(ver, u64h(-999), 0, validPacked.data(), validPacked.size()) == kAksAuthError);
+                // Unentitled caller (both plain and loginwindow without device.verify).
+                assert(callVerify4(pln, u64h(-501), 0, validPacked.data(), validPacked.size()) ==
+                       kIOReturnNotPermitted);
+                assert(callVerify4(lw, u64h(-501), 0, validPacked.data(), validPacked.size()) ==
+                       kIOReturnNotPermitted);
+                // Staging and small handles.
+                for (int32_t h : {1, 2, -1, -4, -7})
+                    assert(callVerify4(ver, u64h(h), 0, validPacked.data(), validPacked.size()) == kAksError);
+                // Cross-UID valid password must not extend UID 501's remaining window or bump fSession.
+                assert(callVerify4(ver, u64h(-502), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                // 5th wrong password triggers backoff; valid password during backoff is rejected and does not extend.
+                assert(callVerify4(ver, u64h(-501), 0, badPacked.data(), badPacked.size()) == kAksAuthError);
+                assert(callVerify4(ver, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnNotReady);
+                // Advance to t0 + 30s (absolute clock jumped 60s): none extended the deadline past t0 + 30s.
+                gAbsoluteTime += 60 * NSEC_PER_SEC;
+                gContinuousTime += 20 * NSEC_PER_SEC;
+                Event expiredGrant = grantEv;
+                expiredGrant.action = Action::Bind;
+                expiredGrant.fid = 64;
+                assert(!bioCall(svc, expiredGrant));
+
+                // Positive boundary check at t1 + 30s - 1 (absolute clock frozen) WITH all negative cases including
+                // 5th-failure backoff rejection: original grantEv still binds (none bumped fSession).
+                assert(callVerify4(ver, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                ev = {Action::Begin, 0, 0, 0, 0};
+                assert(bioCall(svc, ev) && ev.uid == 501);
+                advanceAwake(10 * NSEC_PER_SEC);
+                for (int attempt = 0; attempt < 4; ++attempt)
+                    assert(callVerify4(ver, u64h(-501), 0, badPacked.data(), badPacked.size()) == kAksAuthError);
+                assert(callVerify4(ver, u64h(-999), 0, validPacked.data(), validPacked.size()) == kAksAuthError);
+                assert(callVerify4(pln, u64h(-501), 0, validPacked.data(), validPacked.size()) ==
+                       kIOReturnNotPermitted);
+                assert(callVerify4(lw, u64h(-501), 0, validPacked.data(), validPacked.size()) ==
+                       kIOReturnNotPermitted);
+                for (int32_t h : {1, 2, -1, -4, -7})
+                    assert(callVerify4(ver, u64h(h), 0, validPacked.data(), validPacked.size()) == kAksError);
+                assert(callVerify4(ver, u64h(-502), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                assert(callVerify4(ver, u64h(-501), 0, badPacked.data(), badPacked.size()) == kAksAuthError);
+                assert(callVerify4(ver, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnNotReady);
+                gContinuousTime += 20 * NSEC_PER_SEC - 1;
+                ev.action = Action::Bind;
+                ev.fid = 64;
+                assert(bioCall(svc, ev));
+
+                // Empty password verification must neither extend/bump an active grant nor mint a new one.
+                const std::vector<uint8_t> emptyPacked = packVerify({}, {});
+                assert(callVerify4(ver, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                grantEv = {Action::Begin, 0, 0, 0, 0};
+                assert(bioCall(svc, grantEv) && grantEv.uid == 501);
+                gFiles[kUsers + "/user501.plist"] = MockFile{sample("Empty")};
+                advanceAwake(10 * NSEC_PER_SEC);
+                assert(callVerify4(ver, u64h(-501), 0, emptyPacked.data(), emptyPacked.size()) == kIOReturnSuccess);
+                gContinuousTime += 20 * NSEC_PER_SEC;
+                expiredGrant = grantEv;
+                expiredGrant.action = Action::Bind;
+                expiredGrant.fid = 65;
+                assert(!bioCall(svc, expiredGrant));
+                gFiles[kUsers + "/user501.plist"] = MockFile{recordForUid(501)};
+                assert(callVerify4(ver, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                grantEv = {Action::Begin, 0, 0, 0, 0};
+                assert(bioCall(svc, grantEv) && grantEv.uid == 501);
+                gFiles[kUsers + "/user501.plist"] = MockFile{sample("Empty")};
+                advanceAwake(10 * NSEC_PER_SEC);
+                assert(callVerify4(ver, u64h(-501), 0, emptyPacked.data(), emptyPacked.size()) == kIOReturnSuccess);
+                gContinuousTime += 20 * NSEC_PER_SEC - 1;
+                grantEv.action = Action::Bind;
+                grantEv.fid = 65;
+                assert(bioCall(svc, grantEv));
+                // Now with grant consumed, empty password must not mint a fresh grant.
+                assert(callVerify4(ver, u64h(-501), 0, emptyPacked.data(), emptyPacked.size()) == kIOReturnSuccess);
+                ev = {Action::Begin, 0, 0, 0, 0};
+                assert(bioCall(svc, ev) && ev.uid == 501);
+                ev.action = Action::Bind;
+                ev.fid = 66;
+                assert(!bioCall(svc, ev));
+                gFiles[kUsers + "/user501.plist"] = MockFile{recordForUid(501)};
+
+                auto bioTokenFlag = [&] {
+                    uint64_t h = u64h(-3), bits = 0;
+                    IOExternalMethodArguments ls{&h, 1, &bits, 1};
+                    assert(rdr->externalMethod(7, &ls) == kIOReturnSuccess);
+                    return (bits & kBioUnlockTokenFlag) != 0;
+                };
+                auto unlockViaBio = [&] {
+                    assert(lockDevice(lw, -3, true) == kIOReturnSuccess);
+                    Event ue{Action::Begin, 0, 0, 0, 0};
+                    assert(bioCall(svc, ue) && ue.uid == 501);
+                    ue.action = Action::Unlock;
+                    ue.fid = 60;
+                    ue.authenticator = 0x55;
+                    assert(bioCall(svc, ue));
+                    assert(lockState(rdr, -3) == bioActiveState && bioTokenFlag());
+                };
+
+                // Immediate clearing on lock, grace-period lock, sleep (kOff), explicit clear, password change, logout.
+                // 1) Immediate lock.
+                assert(callVerify4(ver, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                ev = {Action::Begin, 0, 0, 0, 0};
+                assert(bioCall(svc, ev));
+                assert(lockDevice(lw, -3, true) == kIOReturnSuccess);
+                assert(!bioTokenFlag());
+                ev.action = Action::Bind;
+                ev.fid = 66;
+                assert(!bioCall(svc, ev));
+                assert(unlockDevice(lw, -3, "secret") == kIOReturnSuccess);
+
+                // 2) Grace-period lock (still unlocked visibly, fDeadline != 0): clears bio token and grant, blocks
+                // refresh, and settles to locked with no bio token.
+                assert(setConfig(lw, -3, configDer({ConfigItem{"gp", 0x02, {60}}})) == kIOReturnSuccess);
+                unlockViaBio();
+                assert(lockDevice(lw, -3, false) == kIOReturnSuccess);
+                assert(lockState(rdr, -3) == kLocking && !bioTokenFlag());
+                assert(unlockDevice(lw, -3, "secret") == kIOReturnSuccess);
+                assert(callVerify4(ver, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                ev = {Action::Begin, 0, 0, 0, 0};
+                assert(bioCall(svc, ev));
+                assert(lockDevice(lw, -3, false) == kIOReturnSuccess);
+                assert(lockState(rdr, -3) == kLocking && !bioTokenFlag());
+                ev.action = Action::Bind;
+                ev.fid = 66;
+                assert(!bioCall(svc, ev));
+                assert(callVerify4(ver, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                assert(lockState(rdr, -3) == kLocking && !bioTokenFlag());
+                ev = {Action::Begin, 0, 0, 0, 0};
+                assert(bioCall(svc, ev));
+                ev.action = Action::Bind;
+                ev.fid = 66;
+                assert(!bioCall(svc, ev));
+                // Grace-period expiry settles to locked and keeps enrollment revoked.
+                gContinuousTime += 60 * NSEC_PER_SEC;
+                assert(lockState(rdr, -3) == kLocked && !bioTokenFlag());
+                assert(callVerify4(ver, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                assert(lockState(rdr, -3) == kLocked && !bioTokenFlag());
+                ev = {Action::Begin, 0, 0, 0, 0};
+                assert(bioCall(svc, ev));
+                ev.action = Action::Bind;
+                ev.fid = 66;
+                assert(!bioCall(svc, ev));
+                assert(unlockDevice(lw, -3, "secret") == kIOReturnSuccess);
+
+                // 3) Sleep (setPowerState(kOff)): clears bio token and grant immediately without altering lock state;
+                // kOn does not restore them.
+                unlockViaBio();
+                assert(svc->setPowerState(sm8750power::kOff, nullptr) == sm8750power::kAckNow);
+                assert(lockState(rdr, -3) == kUnlocked && !bioTokenFlag());
+                assert(callVerify4(ver, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                ev = {Action::Begin, 0, 0, 0, 0};
+                assert(bioCall(svc, ev));
+                assert(svc->setPowerState(sm8750power::kOff, nullptr) == sm8750power::kAckNow);
+                assert(lockState(rdr, -3) == kUnlocked && !bioTokenFlag());
+                assert(svc->setPowerState(sm8750power::kOn, nullptr) == sm8750power::kAckNow);
+                ev.action = Action::Bind;
+                ev.fid = 66;
+                assert(!bioCall(svc, ev));
+
+                // 4) Explicit drop/clear (pianoAksBioClear): clears bio token and grant without altering lock state.
+                unlockViaBio();
+                assert(clearCall(svc) == kIOReturnSuccess);
+                assert(lockState(rdr, -3) == kUnlocked && !bioTokenFlag());
+                assert(callVerify4(ver, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                ev = {Action::Begin, 0, 0, 0, 0};
+                assert(bioCall(svc, ev));
+                assert(clearCall(svc) == kIOReturnSuccess);
+                assert(lockState(rdr, -3) == kUnlocked && !bioTokenFlag());
+                ev.action = Action::Bind;
+                ev.fid = 66;
+                assert(!bioCall(svc, ev));
+
+                // 5) Password change (selector 15): failed change preserves grant; successful change clears bio token
+                // and grant.
+                unlockViaBio();
+                assert(changeSecret(lw, -3, "secret", "secret") == kIOReturnSuccess);
+                assert(lockState(rdr, -3) == kUnlocked && !bioTokenFlag());
+                assert(callVerify4(ver, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                ev = {Action::Begin, 0, 0, 0, 0};
+                assert(bioCall(svc, ev));
+                assert(changeSecret(lw, -3, "wrong-old", "wrong-new") == kIOReturnNotPermitted);
+                assert(changeSecret(lw, -3, "secret", "secret") == kIOReturnSuccess);
+                assert(!bioTokenFlag());
+                ev.action = Action::Bind;
+                ev.fid = 66;
+                assert(!bioCall(svc, ev));
+
+                // 6) Failed password change did NOT clear a valid grant (verify Bind still succeeds after failure).
+                assert(callVerify4(ver, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                ev = {Action::Begin, 0, 0, 0, 0};
+                assert(bioCall(svc, ev));
+                assert(changeSecret(lw, -3, "wrong-old", "wrong-new") == kIOReturnNotPermitted);
+                ev.action = Action::Bind;
+                ev.fid = 66;
+                assert(bioCall(svc, ev));
+
+                // 7) Concurrent revocation interleavings during in-flight selector 42 (after session snapshot and
+                // password verification start, before fLock acquisition) must NEVER leak fEnrollDeadline.
+                auto checkInterleaved = [&](const char *label, const LockState &wantState, auto revoke) {
+                    (void)label;
+                    advanceAwake(35 * NSEC_PER_SEC);
+                    bool fired = false;
+                    gOnSha512Final = [&] {
+                        fired = true;
+                        revoke();
+                    };
+                    assert(callVerify4(ver, u64h(-501), 0, validPacked.data(), validPacked.size()) ==
+                           kIOReturnSuccess);
+                    assert(fired && !gOnSha512Final);
+                    assert(lockState(rdr, -3) == wantState && !bioTokenFlag());
+                    Event post{Action::Begin, 0, 0, 0, 0};
+                    assert(bioCall(svc, post) && post.uid == 501);
+                    post.action = Action::Bind;
+                    post.fid = 67;
+                    assert(!bioCall(svc, post));
+                };
+                checkInterleaved("clear", kUnlocked, [&] { assert(clearCall(svc) == kIOReturnSuccess); });
+                checkInterleaved("sleep", kUnlocked, [&] {
+                    assert(svc->setPowerState(sm8750power::kOff, nullptr) == sm8750power::kAckNow);
+                    assert(svc->setPowerState(sm8750power::kOn, nullptr) == sm8750power::kAckNow);
+                });
+                checkInterleaved("pwchange", kUnlocked, [&] {
+                    assert(changeSecret(lw, -3, "secret", "secret") == kIOReturnSuccess);
+                });
+                checkInterleaved("remove", kUnlocked, [&] {
+                    Event rm{Action::Remove, 501, 63, 0, 0};
+                    assert(bioCall(svc, rm));
+                });
+                checkInterleaved("lock", kLocked, [&] { assert(lockDevice(lw, -3, true) == kIOReturnSuccess); });
+                assert(unlockDevice(lw, -3, "secret") == kIOReturnSuccess);
+
+                // 8) Logout (unloadBag of -501) and session re-register: clear session and block selector 42 from
+                // re-minting a grant until password unlock.
+                assert(callVerify4(ver, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                uint64_t bag501 = u64h(-501);
+                IOExternalMethodArguments unload501{&bag501, 1};
+                assert(aksd->externalMethod(4, &unload501) == kIOReturnSuccess);
+                ev = {Action::Begin, 0, 0, 0, 0};
+                assert(!bioCall(svc, ev));
+                assert(callVerify4(ver, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                assert(!bioCall(svc, ev));
+                uint64_t staged = 0, regArgs[] = {1, 501};
+                IOExternalMethodArguments create{nullptr, 0, &staged, 1}, reg{regArgs, 2};
+                assert(aksd->externalMethod(2, &create) == kIOReturnSuccess && staged == 1);
+                assert(aksd->externalMethod(5, &reg) == kIOReturnSuccess);
+                assert(callVerify4(ver, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                assert(!bioCall(svc, ev));
+
+                gOnSha512Final = nullptr;
+                teardownNative(svc, lw, aksd, ver, pln, rdr);
+                assert(sm8750power::gPmStopCalls == stopsBefore + 1);
+            }
+        }
     }
 
     secd501r->release();
