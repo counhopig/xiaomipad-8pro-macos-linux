@@ -85,14 +85,20 @@ struct Fixture {
         expected[0x44] = i;
         if (i == 0) expected[0x278] = 4;
         if (i >= 2 && i <= 7) {
-            const auto &raw = files.at(i < 5 ? "cap-s-2.bin" : "mistouch.bin");
+            // Build the complete inner 1111 request independently of the sender's slicing.
+            const bool palm = i >= 5;
+            const auto &raw = files.at(palm ? "mistouch.bin" : "cap-s-2.bin");
+            assert(raw.size() <= 0x124800);
+            std::vector<uint8_t> model(0x124ff4);
+            put(model.data() + 0x6c, palm ? 1 : 0);
+            std::memcpy(model.data() + 0x70, raw.data(), raw.size());
+            if (palm) put(model.data() + 0x124ff0, (raw.size() + 3) / 4);
+            else put(model.data() + 0x1248b8, raw.size());
             unsigned chunk = (i - 2) % 3;
-            for (size_t j = 0; j < 0x7cf9c; ++j) {
-                size_t pos = chunk * 0x7cf9c + j;
-                if (pos < raw.size()) expected[0x6c + j] = raw[pos];
-            }
+            size_t bytes = chunk == 2 ? 0x2b0bc : 0x7cf9c;
+            std::memcpy(expected.data() + 0x6c, model.data() + chunk * 0x7cf9c, bytes);
             put(expected.data() + 0x7d008, chunk);
-            put(expected.data() + 0x7d00c, ((raw.size() + 3) / 4) * 4);
+            put(expected.data() + 0x7d00c, model.size());
             put(expected.data() + 0x7d010, 1111);
         }
         if (i == 9) {
@@ -442,13 +448,20 @@ static void irq_bounds() {
 }
 
 static void synthesized_init() {
-    for (auto size : {4096u, 0x7cf9cu, 0xf9f38u, 0x100000u, 0x124800u, 0x124ff4u}) {
+    Fixture piano;
+    piano.raw_assets(308544, 298120);
+    piano.init();
+    assert(piano.engine.ready && piano.commands.size() == 11 && !piano.engine.init_step_valid);
+    // End exactly on each slice boundary, then cross it by one word.
+    constexpr unsigned first = 0x7cf9c - 0x70, second = 2 * 0x7cf9c - 0x70;
+    for (auto size : {4096u, first, first + 4, 0x7cf9cu, second, second + 4,
+                      0xf9f38u, 0x100000u, 0x124800u}) {
         Fixture f;
         f.raw_assets(size, size);
         f.init();
         assert(f.engine.ready && f.commands.size() == 11 && f.commands.back() == 1017);
     }
-    for (auto size : {4097u, 0x7cf9du, 0xf9f39u, 0x124ff3u}) {
+    for (auto size : {4097u, first + 1, 0x7cf9du, second + 1, 0xf9f39u, 0x1247ffu}) {
         Fixture f;
         f.raw_assets(0x124800, size);
         f.init();
@@ -459,7 +472,7 @@ static void synthesized_init() {
         assert(!f.engine.ready && f.commands.empty());
     };
     for (auto name : {"cap-s-2.bin", "mistouch.bin"}) {
-        for (auto size : {4095u, 0x124ff5u}) {
+        for (auto size : {4095u, 0x124801u, 0x124804u, 0x124ff4u, 0x124ff5u}) {
             Fixture f;
             f.raw_assets(4096, 4096);
             f.files[name].resize(size);
@@ -489,7 +502,7 @@ static void synthesized_init() {
     assert(gf_init(&failure.engine, nullptr, nullptr) == GF_DEVICE && !failure.engine.ready);
     assert(failure.engine.init_step_valid && failure.engine.init_step == 2 &&
            failure.engine.init_source == GF_INIT_SYNTH && failure.engine.init_chunk == 0 &&
-           failure.engine.init_model_bytes == 4096 && failure.engine.init_model_total == 4096 &&
+           failure.engine.init_model_bytes == 4096 && failure.engine.init_model_total == 0x124ff4 &&
            failure.engine.last_goodix == 1003);
     // Re-running gf_init() and failing before initialize() clears stale init step state.
     failure.controller = false;
@@ -510,7 +523,7 @@ static void synthesized_init() {
             uint32_t expected_bytes = step < 5 ? 0x4b540u : 0x48c88u;
             assert(f.engine.init_chunk == (step - 2) % 3 &&
                    f.engine.init_model_bytes == expected_bytes &&
-                   f.engine.init_model_total == expected_bytes);
+                   f.engine.init_model_total == 0x124ff4);
         } else {
             assert(f.engine.init_chunk == 0 && f.engine.init_model_bytes == 0 &&
                    f.engine.init_model_total == 0);
@@ -525,7 +538,7 @@ static void synthesized_init() {
            unaligned_palm.engine.init_source == GF_INIT_SYNTH &&
            unaligned_palm.engine.init_chunk == 0 &&
            unaligned_palm.engine.init_model_bytes == 4097 &&
-           unaligned_palm.engine.init_model_total == 4100);
+           unaligned_palm.engine.init_model_total == 0x124ff4);
     Fixture screen_on_fail;
     screen_on_fail.raw_assets(0x4b540, 0x48c88);
     screen_on_fail.failed_command = 1017;

@@ -4,10 +4,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+// Piano wire offsets in bytes, BigfootACA/xiaomi-piano-libfprint-gfpia
+// 7ecf141d, qcomtee/goodix-gfpia.md, "Model command 1113".
 enum {
-    COMMON = 0x6c, MODEL_CHUNK = 0x7cf9c, MODEL_MAX = 0x124ff4
+    COMMON = 0x6c, MODEL_CHUNK = 0x7cf9c, MODEL_BYTES = 0x124ff4,
+    MODEL_DATA = 0x70, ASP_BYTE_COUNT = 0x1248b8, PALM_WORD_COUNT = 0x124ff0,
+    RAW_MODEL_MAX = 0x124800 // tools/installer/fp_extract.py models()
 };
-_Static_assert(COMMON + MODEL_CHUNK == 0x7d008 && MODEL_MAX <= 3 * MODEL_CHUNK, "model layout");
+_Static_assert(COMMON + MODEL_CHUNK == 0x7d008 && MODEL_BYTES <= 3 * MODEL_CHUNK, "model layout");
+_Static_assert(COMMON + 4 == MODEL_DATA && MODEL_DATA + RAW_MODEL_MAX <= ASP_BYTE_COUNT &&
+               2 * MODEL_CHUNK <= ASP_BYTE_COUNT && ASP_BYTE_COUNT + 4 <= PALM_WORD_COUNT &&
+               PALM_WORD_COUNT + 4 == MODEL_BYTES, "model counts fit in the last slice");
 static const char db_path[] = "/data/vendor_de/0/fpdata";
 static const struct {
     uint32_t command, size, chunk;
@@ -146,7 +153,7 @@ typedef struct {
 } Asset;
 
 static bool valid_model_size(uint32_t size) {
-    return size >= 4096 && size <= MODEL_MAX && !(size & 3u);
+    return size >= 4096 && size <= MODEL_BYTES && !(size & 3u);
 }
 
 static void clear_init_diag(GfEngine *e) {
@@ -184,12 +191,12 @@ static GfResult read_models(GfEngine *e, Asset models[2]) {
     static const char *const names[] = {"cap-s-2.bin", "mistouch.bin"};
     for (unsigned i = 0; i < 2; ++i) {
         Asset *m = &models[i];
-        if (e->io.read_asset(e->io.ctx, names[i], MODEL_MAX, &m->data, &m->size) != GF_ASSET_OK) {
+        if (e->io.read_asset(e->io.ctx, names[i], RAW_MODEL_MAX, &m->data, &m->size) != GF_ASSET_OK) {
             e->last_command = PianoFpModel;
             set_init_diag(e, i ? 5 : 2, GF_INIT_SYNTH, 0, m->size, 0);
             return GF_IO;
         }
-        if (m->size < 4096 || m->size > MODEL_MAX || (i == 0 && (m->size & 3u))) {
+        if (m->size < 4096 || m->size > RAW_MODEL_MAX || (i == 0 && (m->size & 3u))) {
             e->last_command = PianoFpModel;
             set_init_diag(e, i ? 5 : 2, GF_INIT_SYNTH, 0, m->size, 0);
             return GF_PROTOCOL;
@@ -207,16 +214,26 @@ static uint8_t *synthesize(unsigned index, const Asset models[2]) {
         p[0x278] = 4;
         break;
     case PianoFpModel: {
-        const Asset *m = &models[index >= 5];
+        // 1113 carries slices of a fixed-size 1111 request. Project its fields
+        // directly into this packet so we never allocate a second model buffer.
+        bool palm = index >= 5;
+        const Asset *m = &models[palm];
         uint32_t chunk = initialization[index].chunk;
         uint32_t offset = chunk * MODEL_CHUNK;
-        if (offset < m->size) {
-            uint32_t n = m->size - offset;
-            memcpy(p + COMMON, m->data + offset, n < MODEL_CHUNK ? n : MODEL_CHUNK);
+        uint8_t *slice = p + COMMON;
+        if (!chunk) put32(slice + COMMON, palm ? 1 : 0);
+        uint32_t start = offset > MODEL_DATA ? offset : MODEL_DATA;
+        uint32_t end = MODEL_DATA + m->size;
+        if (end > offset + MODEL_CHUNK) end = offset + MODEL_CHUNK;
+        if (start < end)
+            memcpy(slice + (start - offset), m->data + (start - MODEL_DATA), end - start);
+        if (chunk == 2) {
+            // The zero fill completes Palm's last word and the final short slice.
+            if (palm) put32(slice + (PALM_WORD_COUNT - offset), (m->size + 3u) / 4u);
+            else put32(slice + (ASP_BYTE_COUNT - offset), m->size);
         }
         put32(p + 0x7d008, chunk);
-        // ASP is already aligned. Palm padding and unused chunks stay zero.
-        put32(p + 0x7d00c, (m->size + 3u) & ~3u);
+        put32(p + 0x7d00c, MODEL_BYTES);
         put32(p + 0x7d010, 1111);
         break;
     }

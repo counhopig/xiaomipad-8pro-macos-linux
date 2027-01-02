@@ -82,7 +82,7 @@ static GfResult scan_finger(GfEngine *e, unsigned ms, uint64_t challenge, GfCont
 
 static FpDb fixture;
 static uint64_t metadata_generation;
-#define now_ms() 0
+static uint64_t now_ms(void) { return 0; }
 #define authenticate(req) false
 #define fp_db_read(path, uid, db) (*(db) = fixture, true)
 #define metadata_error(reply) FP_FAILED
@@ -174,12 +174,12 @@ int main(void) {
     engine.init_step = 3;
     engine.init_chunk = 1;
     engine.init_model_bytes = 308544;
-    engine.init_model_total = 308544;
+    engine.init_model_total = 0x124ff4;
     engine.last_command = 1113;
     reply = (FpReply){0};
     assert(report_gf(GF_DEVICE, &reply) == FP_UNAVAILABLE);
     assert(!strcmp(reply.message,
-                   "Sensor error 3 (command 1113, init 3 synth asp c1 308544/308544, IOKit 0x00000000, SCM 0, QTEE 0, refusal 0, Goodix 1003)."));
+                   "Sensor error 3 (command 1113, init 3 synth asp c1 308544/1200116, IOKit 0x00000000, SCM 0, QTEE 0, refusal 0, Goodix 1003)."));
     engine.init_step = 6;
     engine.init_source = GF_INIT_LEGACY;
     engine.init_chunk = 1;
