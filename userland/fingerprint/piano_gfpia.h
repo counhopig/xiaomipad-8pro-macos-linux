@@ -43,6 +43,7 @@ typedef struct {
 } GfTransport;
 typedef struct {
     GfTransport io;
+    uint32_t binding_status; // Last enrollment only. GF_OK confirms TA persistence.
     uint32_t generation, controller, last_command, last_goodix, chip;
     int32_t last_io, last_scm, last_qtee, last_refusal;
     PianoFpIrqStatus irq;

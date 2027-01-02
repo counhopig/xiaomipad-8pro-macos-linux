@@ -43,6 +43,11 @@ private:
     pianofp::GoodixPins pins_;
     PinIo io_ = {};
     pianofp::Qtee qtee_;
+    pianofp::Bio bio_;
+    thread_call_t expiry_ = nullptr;
+    static void expireReceipt(thread_call_param_t, thread_call_param_t);
+    IORegistryEntry *mesa_ = nullptr;
+    IOReturn send(const PianoFpSendRequestData &, PianoFpSendResponse &);
     uint32_t mode_ = 0, rail_ = 0, generation_ = 0;
     int32_t powerError_ = 0;
     bool powered_ = false, sensorReady_ = false, railVoted_ = false, pmJoined_ = false;

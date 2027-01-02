@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "../PianoFingerprintMemory.h"
-#include "../PianoFingerprintWire.h"
+#include "../PianoFingerprintBio.h"
 #include <algorithm>
 #include <cassert>
 #include <cerrno>

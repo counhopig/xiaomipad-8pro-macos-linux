@@ -412,6 +412,146 @@ int main()
         destroyService(store);
     }
     installUsers(sample("User"));
+    {
+        using namespace sm8750bio;
+        Event e{};
+        auto bio = [&](AppleKeyStore *s, Action action) {
+            e.action = action;
+            return s->callPlatformFunction("pianoAksBioUnlocked", true, &e, nullptr, nullptr, nullptr) == kIOReturnSuccess;
+        };
+        assert(!bio(service, Action::Begin));
+        gBootArgs = "piano-fp=1 piano-fp-native=1";
+        auto *store = new AppleKeyStore;
+        assert(store->init());
+        // Use the same verified test password at both sides of the UID boundary.
+        ShadowHash hash{};
+        assert(readShadowHash(501, hash));
+        for (uint32_t uid : {499u, 500u}) {
+            DeviceLock device;
+            UserBagStore users;
+            int32_t handle = 0;
+            assert(device.init(store) && users.init());
+            assert(users.createBag(handle) == kIOReturnSuccess);
+            assert((users.setSystem(handle, uid, 0) == kIOReturnSuccess) == (uid == 500));
+            assert(device.opens(uid, reinterpret_cast<const uint8_t *>("secret"), 6, hash));
+            assert(device.unlock(true, uid, device.session()) == kIOReturnSuccess);
+            Event attempt{};
+            assert((device.armBioUnlock(attempt, users) == kIOReturnSuccess) == (uid == 500));
+            if (uid == 500) {
+                attempt.action = Action::Bind;
+                attempt.fid = 7;
+                assert(device.armBioUnlock(attempt, users) == kIOReturnSuccess);
+                assert(device.session());
+                device.destroy();
+                assert(device.init(store) && !device.session());
+                assert(device.opens(uid, reinterpret_cast<const uint8_t *>("secret"), 6, hash));
+                assert(device.unlock(true, uid, device.session()) == kIOReturnSuccess);
+                attempt.action = Action::Begin;
+                assert(device.armBioUnlock(attempt, users) == kIOReturnSuccess);
+                attempt.action = Action::Bind;
+                assert(device.armBioUnlock(attempt, users) == kIOReturnSuccess);
+            }
+            device.destroy();
+            users.destroy();
+        }
+        gBootArgs = "";
+        IOUserClient *login = openAs(store, loginwindow, 501);
+        IOUserClient *bags = openAs(store, applekeystored, 0);
+        IOUserClient *reader = openAs(store, userSecd, 501);
+        uint64_t staged = 0, params[] = {1, 501}, handle = static_cast<uint64_t>(-501);
+        IOExternalMethodArguments create{nullptr, 0, &staged, 1}, reg{params, 2}, bag{&handle, 1};
+        assert(bags->externalMethod(2, &create) == kIOReturnSuccess && staged == 1);
+        assert(bags->externalMethod(5, &reg) == kIOReturnSuccess);
+        assert(!bio(store, Action::Begin) && !bio(store, Action::Unlock));
+        auto password = [&] { assert(unlockDevice(login, -3, "secret") == kIOReturnSuccess); };
+        auto identify = [&] {
+            assert(lockDevice(login, -3, true) == kIOReturnSuccess);
+            assert(bags->externalMethod(13, &bag) == kIOReturnSuccess);
+            assert(bio(store, Action::Begin) && e.uid == 501);
+            e.fid = 42;
+            e.authenticator = 19;
+        };
+        password();
+        identify();
+        assert(!bio(store, Action::Unlock) && !bio(store, Action::Bind));
+        password();
+        assert(bio(store, Action::Begin));
+        advanceAwake(30 * NSEC_PER_SEC);
+        assert(!bio(store, Action::Bind));
+        password();
+        assert(bio(store, Action::Begin));
+        e.uid = 502;
+        assert(!bio(store, Action::Bind));
+        e.uid = 501;
+        assert(bio(store, Action::Bind) && !bio(store, Action::Bind));
+        assert(bio(store, Action::Begin));
+        e.fid = 43;
+        assert(!bio(store, Action::Bind));
+        identify();
+        ++e.uid;
+        assert(!bio(store, Action::Unlock));
+        --e.uid;
+        ++e.fid;
+        assert(!bio(store, Action::Unlock));
+        --e.fid;
+        assert(bio(store, Action::Unlock) && !bio(store, Action::Unlock));
+        constexpr LockState active{20, 20, 7};
+        assert(lockState(reader, -6) == active && lockState(reader, 0) == active);
+        uint8_t der[256]{};
+        IOExternalMethodArguments status{nullptr, 0, nullptr, 0, der, sizeof(der)};
+        std::map<std::string, int64_t> decoded;
+        assert(reader->externalMethod(17, &status) == kIOReturnSuccess);
+        assert(decodeDerState(der, status.structureOutputSize, decoded) && decoded["ss"] == 20 && decoded["sls"] == 7);
+        gProcessName = "other";
+        status.structureOutputSize = sizeof(der);
+        decoded.clear();
+        assert(reader->externalMethod(17, &status) == kIOReturnSuccess);
+        assert(decodeDerState(der, status.structureOutputSize, decoded) && decoded["ss"] == 4 && decoded["sls"] == 0);
+        gProcessName = "lastatus";
+        uint64_t bits = 0;
+        IOExternalMethodArguments ls{&handle, 1, &bits, 1};
+        assert(reader->externalMethod(7, &ls) == kIOReturnSuccess && bits == kUnlockedSinceBoot);
+        gContinuousTime += 30 * NSEC_PER_SEC - 1;
+        assert(lockState(reader, -3) == active);
+        ++gContinuousTime;
+        assert(lockState(reader, -3) == kUnlocked);
+        identify();
+        ++e.authenticator;
+        assert(!bio(store, Action::Unlock));
+        --e.authenticator;
+        assert(bio(store, Action::Unlock));
+        password();
+        assert(lockState(reader, -3) == kUnlocked);
+        identify();
+        assert(bio(store, Action::Unlock));
+        identify();
+        assert(lockState(reader, -3) == kLocked);
+        assert(bio(store, Action::Unlock));
+        assert(bags->externalMethod(4, &bag) == kIOReturnSuccess);
+        assert(!bio(store, Action::Begin) && lockState(reader, -3) == kUnlocked);
+        assert(bags->externalMethod(5, &reg) == kIOReturnSuccess);
+        assert(!bio(store, Action::Begin));
+        password();
+        assert(bio(store, Action::Begin));
+        assert(!bio(store, Action::Bind)); // duplicate, even with fresh authorization
+        assert(bio(store, Action::Remove));
+        assert(!bio(store, Action::Bind)); // pre-save revocation invalidates capture
+        identify();
+        assert(!bio(store, Action::Unlock));
+        password();
+        assert(bio(store, Action::Begin) && bio(store, Action::Bind));
+        identify();
+        assert(bio(store, Action::Unlock));
+        for (e.fid = 43; e.fid <= 52; ++e.fid) {
+            password();
+            assert(bio(store, Action::Begin));
+            assert(bio(store, Action::Bind) == (e.fid < 52));
+        }
+        reader->release();
+        bags->release();
+        login->release();
+        destroyService(store);
+    }
     // Opened by path before start().
     IOUserClient *lw = openAs(service, loginwindow, 501);
     IOUserClient *widgets = openAs(service, chronod, 501);

@@ -52,6 +52,10 @@ inline void wipe(void *out, uint32_t n) {
     auto *p = static_cast<volatile uint8_t *>(out);
     while (n--) *p++ = 0;
 }
+template<class T> struct ScopedWipe {
+    T &value;
+    ~ScopedWipe() { wipe(&value, sizeof(value)); }
+};
 template<class Byte> inline const Byte *terminator(const Byte *p, size_t limit) {
     for (size_t i = 0; i < limit; ++i) if (!p[i]) return p + i;
     return nullptr;

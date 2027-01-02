@@ -979,3 +979,9 @@ inline int cckem_decapsulate(const struct cckem_full_ctx *ctx, size_t ek_nbytes,
     return 0;
 }
 }  // extern "C"
+
+inline const char *gBootArgs = "";
+inline const char *PE_boot_args() { return gBootArgs; }
+inline int proc_selfpid() { return 1; }
+inline const char *gProcessName = "lastatus";
+inline void proc_name(int, char *name, size_t size) { snprintf(name, size, "%s", gProcessName); }

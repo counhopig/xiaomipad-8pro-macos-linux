@@ -17,7 +17,8 @@ constexpr StructureSizes kMethods[] = {
     {sizeof(PianoFpLoadRequest), sizeof(PianoFpLoadResponse)},
     {sizeof(PianoFpSendRequestData), sizeof(PianoFpSendResponse)},
     {sizeof(PianoFpStorageConfig), sizeof(PianoFpQteeStatus)},
-    {0, sizeof(PianoFpQteeStatus)}
+    {0, sizeof(PianoFpQteeStatus)},
+    {sizeof(PianoFpBioRequest), 0}
 };
 static_assert(sizeof(kMethods) / sizeof(*kMethods) == PianoFpSelectorCount);
 
@@ -67,17 +68,23 @@ IOReturn PianoFingerprintUserClient::externalMethod(uint32_t selector, IOExterna
         }))
         return kIOReturnNotPrivileged;
     if (selector >= PianoFpSelectorCount) return kIOReturnUnsupported;
-    const auto size = kMethods[selector];
+    auto size = kMethods[selector];
+    // Preserve the original response prefix for legacy Route B clients.
+    if (selector == PianoFpSendRequest && args && args->structureOutputSize < size.output)
+        size.output = offsetof(PianoFpSendResponse, bindingStatus);
     if (!args || args->scalarInputCount || args->scalarOutputCount || args->asyncWakePort ||
         args->structureInputDescriptor || args->structureOutputDescriptor ||
         args->structureInputSize != size.input || args->structureOutputSize < size.output ||
-        (size.input && !args->structureInput) || !args->structureOutput)
+        (size.input && !args->structureInput) ||
+        (size.output ? !args->structureOutput : args->structureOutputSize != 0))
         return kIOReturnBadArgument;
 
     // IOKit owns and sizes these inline kernel buffers. Use a naturally
     // aligned local copy of the fixed ABI structs before passing them on.
     alignas(8) uint8_t input[sizeof(PianoFpStorageConfig)] = {};
     alignas(8) uint8_t output[sizeof(PianoFpSendResponse)] = {};
+    pianofp::wire::ScopedWipe<decltype(input)> wipeInput{input};
+    pianofp::wire::ScopedWipe<decltype(output)> wipeOutput{output};
     static_assert(sizeof(output) >= sizeof(PianoFpInfo));
     if (size.input) memcpy(input, args->structureInput, size.input);
     const IOReturn result = service_->method(this, selector, input, output);
@@ -85,7 +92,7 @@ IOReturn PianoFingerprintUserClient::externalMethod(uint32_t selector, IOExterna
         args->structureOutputSize = 0;
         return result;
     }
-    memcpy(args->structureOutput, output, size.output);
+    if (size.output) memcpy(args->structureOutput, output, size.output);
     args->structureOutputSize = size.output;
     return kIOReturnSuccess;
 }

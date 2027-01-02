@@ -19,7 +19,7 @@ static_assert(sizeof(PianoFpInfo) == 64 && sizeof(PianoFpResetRequest) == 8);
 static_assert(sizeof(PianoFpIrqWaitRequest) == 8 && sizeof(PianoFpIrqStatus) == 16);
 static_assert(sizeof(PianoFpQteeStatus) == 24 && sizeof(PianoFpStorageConfig) == 264);
 static_assert(sizeof(PianoFpLoadRequest) == 16 && sizeof(PianoFpLoadResponse) == 32);
-static_assert(sizeof(PianoFpSendRequestData) == 32 && sizeof(PianoFpSendResponse) == 96);
+static_assert(sizeof(PianoFpSendRequestData) == 32 && sizeof(PianoFpSendResponse) == 100 && offsetof(PianoFpSendResponse, bindingStatus) == 96);
 
 struct Round {
     uint32_t mask, operation, step, remaining, status, fid;
@@ -149,7 +149,7 @@ struct Fixture {
         auto *p = reinterpret_cast<uint8_t *>(req.payloadOutAddress);
         if (!files.empty() && commands.size() < 10) check_packet(req, p);
         commands.push_back(req.command);
-        out = {{0, 0, 1, 3, 1, 0}, 0x40, req.payloadBytes, 0, 0, {}};
+        out = {{0, 0, 1, 3, 1, 0}, 0x40, req.payloadBytes, 0, 0, {}, 0};
         if (short_reply) --out.payloadBytes;
         if (req.command == failed_command) { out.commandStatus = 1234; return 0; }
         switch (req.command) {
@@ -166,6 +166,7 @@ struct Fixture {
             case 1012:
                 assert(req.payloadBytes == 0x78 && get(p + 0x70) == fid);
                 templates[0] = fid;
+                out.bindingStatus = PianoFpBindingUnbound;
                 break;
             case 1013:
                 assert(req.payloadBytes == 0xcc && get(p + 0x6c) == 0 && get(p + 0x70));
@@ -340,6 +341,7 @@ static void enroll_and_delete() {
                 {0x80,0,7,25,1045,f.fid}, {0x80,0,7,0,0,f.fid}};
     GfFinger finger;
     assert(gf_enroll(&f.engine, 2000, Fixture::go, Fixture::progress, &f, &finger) == GF_OK);
+    assert(f.engine.binding_status == PianoFpBindingUnbound);
     assert(finger.fid == f.fid && f.check_continued_payload);
     assert((f.events == std::vector<unsigned>{GF_EVENT_PROGRESS, GF_EVENT_RETRY, GF_EVENT_ENROLLED}));
     assert(f.commands[f.commands.size() - 2] == 1008 && f.commands.back() == 1012);

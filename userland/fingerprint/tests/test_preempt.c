@@ -49,7 +49,7 @@ typedef int kern_return_t;
 enum { KERN_SUCCESS, kIOReturnOffline, MACH_SEND_INVALID_DEST, kIOReturnNoDevice };
 static atomic_uint power_epoch;
 static unsigned seen_epoch;
-static bool disconnect, fail_open;
+static bool disconnect, fail_open, unbound;
 typedef struct { int connection; } PianoFpClient;
 static PianoFpClient client;
 static uint64_t now_ns(void) {
@@ -116,6 +116,10 @@ static int32_t sensor_rpc(void *ctx, uint32_t selector, const void *in, size_t s
     int32_t result = 0;
     switch (req->command) {
         case PianoFpListTemplates:
+            if (unbound && client.connection == -1) {
+                result = MACH_SEND_INVALID_DEST;
+                break;
+            }
             if (active && !active->verifying && !handoff) handoff = now_ns();
             if (duplicate && ++lists == 2) ids[total++] = (GfFinger){GF_GROUP, 8};
             put32(p + COMMON, total);
@@ -124,6 +128,7 @@ static int32_t sensor_rpc(void *ctx, uint32_t selector, const void *in, size_t s
         case PianoFpDbSave:
             assert(get32(p + 0x70) == next_id);
             ++saves;
+            if (unbound) response->bindingStatus = PianoFpBindingUnbound;
             if (!skip_save) ids[total++] = (GfFinger){GF_GROUP, next_id};
             if (lost_reply) result = -1;
             if (disconnect) client.connection = -1;
@@ -157,7 +162,10 @@ GfResult gf_init(GfEngine *e, GfContinue go, void *ctx) {
         e->last_io = MACH_SEND_INVALID_DEST;
         return GF_IO;
     }
-    if (!e->ready) ++recoveries;
+    if (!e->ready) {
+        ++recoveries;
+        e->binding_status = PianoFpBindingNone;
+    }
     e->ready = true;
     return GF_OK;
 }
@@ -193,7 +201,10 @@ static FpCode request(FpAction action) {
     Task task = {.peer = owner};
     FpRequest req = {.action = action, .fid = 5};
     FpReply reply = {0};
-    return dispatch_request(&task, &req, &reply);
+    FpCode code = dispatch_request(&task, &req, &reply);
+    if (action == FP_ENROLL)
+        assert((strstr(reply.message, "Native unlock unavailable") != NULL) == (unbound && code == FP_SUCCESS));
+    return code;
 }
 static void *run(void *arg) {
     FpAction action = *(FpAction *)arg;
@@ -286,6 +297,7 @@ int main(void) {
     puts("PASS failed reopen bounded, ownership released, divergent list rejected");
     total = 1; // Restore the fixture after simulating unavailable hardware.
     lost_reply = false;
+    unbound = true;
     next_id = 9;
     syncs = 0;
     fail_sync = 1;
@@ -303,6 +315,14 @@ int main(void) {
     assert(request(FP_ENROLL) == FP_FAILED && total == 2 && removed == 9);
     assert(fp_db_read(DB_PATH, owner, &db) && db.count == 2 && db.generation == 3);
     fail_sync = 0;
+    assert(request(FP_DELETE_ALL) == FP_SUCCESS && !total);
+    disconnect = true;
+    unsigned before = opens;
+    assert(request(FP_ENROLL) == FP_SUCCESS && opens == before + 1);
+    assert(engine.binding_status == PianoFpBindingNone && total == 1);
+    assert(fp_db_read(DB_PATH, owner, &db) && db.count == 1 && db.records[0].id.fid == next_id);
+    puts("PASS unbound warning survived reopen and commit, suppressed on failed publication");
+    disconnect = unbound = false;
     assert(request(FP_DELETE_ALL) == FP_SUCCESS && !total);
     next_id = 5;
     ids[total++] = (GfFinger){GF_GROUP, 5};

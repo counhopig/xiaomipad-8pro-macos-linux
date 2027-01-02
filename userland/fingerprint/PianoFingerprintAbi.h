@@ -29,6 +29,7 @@ enum PianoFpSelector {
     PianoFpSendRequest,
     PianoFpConfigureStorage,
     PianoFpUnloadTa,
+    PianoFpArmBioUnlock = 10,
     PianoFpSelectorCount
 };
 
@@ -71,7 +72,8 @@ typedef struct PianoFpInfo {
 } PianoFpInfo;
 
 // Goodix commands for PianoFpSendRequest. IRQ data is diagnostic only.
-// No response carries credential authority or a consumable match receipt.
+// Selector 10 consumes kernel state only. No token is accepted from user space.
+typedef struct PianoFpBioRequest { uint64_t challenge; uint32_t fid, uid; } PianoFpBioRequest;
 enum PianoFpCommand {
     PianoFpDetect = 1000, PianoFpSensorInit = 1001, PianoFpInitDone = 1005,
     PianoFpEnrollStart = 1006, PianoFpEnrollStep = 1007, PianoFpEnrollFinish = 1008,
@@ -113,12 +115,16 @@ typedef struct PianoFpSendRequestData {
     uint64_t payloadInAddress, payloadOutAddress, localTimeMs;
     uint32_t command, payloadBytes;
 } PianoFpSendRequestData;
+// ABI 2 appends a separate native result. Only a fresh, successful DbSave
+// can report Bound or Unbound. Neither changes the TA command status.
+enum { PianoFpBindingNone, PianoFpBindingBound, PianoFpBindingUnbound };
 typedef struct PianoFpSendResponse {
     PianoFpQteeStatus qtee;
     uint32_t responseBytes, payloadBytes;
     uint32_t commandStatus;
     int32_t refusalStatus;
     uint8_t remaining[0x38];
+    uint32_t bindingStatus;
 } PianoFpSendResponse;
 
 // Both FS and GPFS are required. Time is optional. Empty root selects the

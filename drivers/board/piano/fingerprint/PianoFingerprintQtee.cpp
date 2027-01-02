@@ -511,7 +511,7 @@ IOReturn Qtee::load(const PianoFpLoadRequest &req, PianoFpLoadResponse &out) {
     return ret;
 }
 
-IOReturn Qtee::send(const PianoFpSendRequestData &req, PianoFpSendResponse &out) {
+IOReturn Qtee::send(const PianoFpSendRequestData &req, PianoFpSendResponse &out, Bio *bio) {
     if (!controller()) return kIOReturnNotReady;
     if (req.payloadInAddress > UINT64_MAX - req.payloadBytes || req.payloadOutAddress > UINT64_MAX - req.payloadBytes ||
         !req.payloadInAddress || !req.payloadOutAddress || req.localTimeMs >= 86400000 ||
@@ -529,6 +529,8 @@ IOReturn Qtee::send(const PianoFpSendRequestData &req, PianoFpSendResponse &out)
         ret = kIOReturnVMError;
     } else if (!wire::validGoodixPayload(req.command, bounce, req.payloadBytes)) {
         ret = kIOReturnBadArgument;
+    } else if (bio && !bio->prepare(req.command, bounce, storageRoot_, Bio::aks)) {
+        ret = kIOReturnNotPermitted;
     } else if (auto *region = makeObject(wire::goodixSpan(req.payloadBytes), Usage::Payload)) {
         memcpy(region->va, bounce, req.payloadBytes);
         wire::GoodixCall call(sequence_++, req.localTimeMs, req.command, req.payloadBytes, region->object);
@@ -544,8 +546,16 @@ IOReturn Qtee::send(const PianoFpSendRequestData &req, PianoFpSendResponse &out)
                 if (!out.refusalStatus) {
                     sync(region->va, region->size);
                     memcpy(bounce, region->va, req.payloadBytes);
+                    // Match GF_STALE before advancing capture or committing a save.
+                    if (bio && bounce[0]) bio->clear();
+                    else if (bio && req.command == PianoFpServiceIrq)
+                        bio->irq(bounce, nowMs(), out.commandStatus);
                     if (copyout(bounce, req.payloadOutAddress, req.payloadBytes)) ret = kIOReturnVMError;
-                    else out.payloadBytes = req.payloadBytes;
+                    else {
+                        out.payloadBytes = req.payloadBytes;
+                        if (bio && !bounce[0] && req.command == PianoFpDbSave && !out.commandStatus)
+                            out.bindingStatus = PianoFpBindingUnbound;
+                    }
                 }
             }
         }

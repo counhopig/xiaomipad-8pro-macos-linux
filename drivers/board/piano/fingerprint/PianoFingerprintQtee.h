@@ -4,6 +4,7 @@
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include "PianoFingerprintMemory.h"
+#include "PianoFingerprintBio.h"
 #include "PianoFingerprintStorage.h"
 
 namespace pianofp {
@@ -17,7 +18,7 @@ public:
     void probe();
     void init();
     IOReturn load(const PianoFpLoadRequest &, PianoFpLoadResponse &);
-    IOReturn send(const PianoFpSendRequestData &, PianoFpSendResponse &);
+    IOReturn send(const PianoFpSendRequestData &, PianoFpSendResponse &, Bio *);
     void invalidateController() { controllerReady_ = false; }
     void shutdown();
     PianoFpQteeStatus status() const;

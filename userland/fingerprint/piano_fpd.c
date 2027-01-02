@@ -325,6 +325,8 @@ static FpCode enroll(Task *task, const FpRequest *req, FpDb *db, FpReply *reply)
     GfFinger id = {0};
     engine.last_command = 0;
     GfResult r = gf_enroll(&engine, 180000, keep_going, progress, task, &id);
+    // Recovery may reinitialize the engine before metadata is committed.
+    const bool unbound = engine.binding_status == PianoFpBindingUnbound;
     FpCode failure = r == GF_OK ? FP_SUCCESS : report_gf(r, reply);
     // gf_enroll checks its own list before DbSave. finish_operation preserves
     // the failing command across cancel, even when capture already filled id.
@@ -367,6 +369,10 @@ static FpCode enroll(Task *task, const FpRequest *req, FpDb *db, FpReply *reply)
         return failure;
     }
     *db = updated;
+    if (unbound) {
+        syslog(LOG_WARNING, "Fingerprint saved without native unlock binding");
+        snprintf(reply->message, sizeof(reply->message), "Fingerprint saved. Native unlock unavailable.");
+    }
     reply->gid = id.gid;
     reply->fid = id.fid;
     memcpy(reply->name, record->name, sizeof(reply->name));

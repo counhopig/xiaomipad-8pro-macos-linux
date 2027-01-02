@@ -27,6 +27,11 @@
 // (matching upstream AppleKeyStoreState) so LocalAuthentication stays on OpenDirectory / acm_fastsim=1.
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include "../include/Sm8750Bio.h"
+#ifndef PIANO_HOST_TEST
+#include <pexpert/pexpert.h>
+#include <sys/proc.h>
+#endif
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
@@ -1083,7 +1088,83 @@ void hmacSha256(const uint8_t *key, size_t keyLen, const ByteSpan *chunks, size_
 constexpr uint32_t kLockStateChangedMessage = 0xe3ffd00d;  // "Sending lock state change"
 constexpr uint32_t kFirstUnlockMessage = 0xe3ffd00f;       // "Sending First Unlock notification"
 
+constexpr uint32_t kBioUnlockTokenFlag = 0x10, kBioUnlockSlState = 7;
+
 class DeviceLock {
+    // Volatile only. GF_MAX_FINGERS is 10, and Goodix group zero
+    // is shared. Never infer ownership from a caller or a metadata file.
+    struct Binding {
+        uint32_t uid, fid;
+        uint64_t authenticator;
+    } fBindings[10] = {};
+    bool fNative = false;
+    uint32_t fSessionUid = 0;
+    uint64_t fSession = 0, fEnrollDeadline = 0, fBioDeadline = 0;
+
+    void invalidateBio()
+    {
+        ++fSession;
+        fBioDeadline = fEnrollDeadline = 0;
+    }
+
+    static uint64_t deadline(uint64_t now)
+    {
+        uint64_t ticks;
+        nanoseconds_to_absolutetime(30ULL * NSEC_PER_SEC, &ticks);
+        return now + ticks;
+    }
+
+    bool bioUnlockActive(uint64_t now) const { return fBioDeadline && now < fBioDeadline; }
+
+    bool applyBio(sm8750bio::Event &e, UserBagStore &store, uint64_t now)
+    {
+        using Action = sm8750bio::Action;
+        Binding *slot = nullptr;
+        for (auto &b : fBindings) {
+            if (e.fid && b.fid == e.fid) {
+                slot = &b;
+                break;
+            }
+            if (!b.fid) slot = &b;
+        }
+        if (e.action == Action::Remove) {
+            if (!e.fid) return false;
+            if (slot && slot->fid == e.fid) {
+                wipe(slot, sizeof(*slot));
+                invalidateBio();
+            }
+            return true;
+        }
+        bool unlocked;
+        if (!fBeenUnlocked || !fSessionUid || !store.queryUser(fSessionUid, true, unlocked))
+            return false;
+        if (e.action == Action::Begin) {
+            e.uid = fSessionUid;
+            e.session = fSession;
+            return true;
+        }
+        if (!slot || !e.fid || e.session != fSession || e.uid != fSessionUid)
+            return false;
+        if (e.action == Action::Bind) {
+            if (fLocked || now >= fEnrollDeadline || slot->fid)
+                return false;
+            *slot = {e.uid, e.fid, 0};
+            invalidateBio();
+            return true;
+        }
+        if (e.action != Action::Unlock || !fLocked || slot->uid != e.uid || slot->fid != e.fid ||
+            !e.authenticator || (slot->authenticator && slot->authenticator != e.authenticator))
+            return false;
+        if (store.setUnlocked(static_cast<uint64_t>(-static_cast<int64_t>(e.uid)), true) != kIOReturnSuccess)
+            return false;
+        slot->authenticator = e.authenticator;
+        invalidateBio();
+        fLocked = false;
+        fDeadline = 0;
+        fBioDeadline = deadline(now);
+        return true;
+    }
+
     IOService *fService = nullptr;
     IOLock *fLock = nullptr;
     thread_call_t fExpiry = nullptr;
@@ -1118,12 +1199,43 @@ class DeviceLock {
 
 public:
     struct State {
-        bool locked, locking, beenUnlocked;
+        bool locked, locking, beenUnlocked, bio;
     };
+
+    // Lock order: DeviceLock before UserBagStore. Serialize registration and
+    // teardown with receipt validation and the exact -uid bag transition.
+    template<class Change> IOReturn changeSession(Change change, uint64_t raw, bool unloading)
+    {
+        if (!fNative) return change();
+        IOLockLock(fLock);
+        const auto rc = change();
+        int32_t h;
+        if (rc == kIOReturnSuccess && normHandle(raw, h) &&
+            (unloading ? h == -static_cast<int64_t>(fSessionUid) : h == kDeviceHandle || h >= int32_t(kMinUserUid))) {
+            invalidateBio();
+            fSessionUid = 0;
+        }
+        IOLockUnlock(fLock);
+        return rc;
+    }
+
+    IOReturn armBioUnlock(sm8750bio::Event &event, UserBagStore &store)
+    {
+        if (!fNative) return kIOReturnNotPermitted;
+        IOLockLock(fLock);
+        const auto now = mach_continuous_time();
+        const bool expired = settle(now);
+        const bool ok = applyBio(event, store, now);
+        IOLockUnlock(fLock);
+        if (expired || (ok && event.action == sm8750bio::Action::Unlock))
+            announce(kLockStateChangedMessage);
+        return ok ? kIOReturnSuccess : kIOReturnNotPermitted;
+    }
 
     bool init(IOService *service)
     {
         fService = service;
+        fNative = sm8750bio::native(PE_boot_args());
         fLock = IOLockAlloc();
         fExpiry = fLock ? thread_call_allocate(expire, this) : nullptr;
         return fExpiry != nullptr;
@@ -1140,13 +1252,38 @@ public:
             IOLockFree(fLock);
             fLock = nullptr;
         }
+        wipe(fBindings, sizeof(fBindings));
+        wipe(&fSessionUid, sizeof(fSessionUid));
+        wipe(&fSession, sizeof(fSession));
+        wipe(&fEnrollDeadline, sizeof(fEnrollDeadline));
+        wipe(&fBioDeadline, sizeof(fBioDeadline));
+        wipe(&fPasswordUid, sizeof(fPasswordUid));
+        wipe(fRecordDigest, sizeof(fRecordDigest));
+    }
+
+    uint64_t session()
+    {
+        if (!fNative) return 0;
+        IOLockLock(fLock);
+        const auto current = fSession;
+        IOLockUnlock(fLock);
+        return current;
+    }
+
+    bool bioActive()
+    {
+        if (!fNative) return false;
+        IOLockLock(fLock);
+        const bool active = bioUnlockActive(mach_continuous_time());
+        IOLockUnlock(fLock);
+        return active;
     }
 
     State state()
     {
         IOLockLock(fLock);
         const bool expired = settle(mach_continuous_time());
-        const State s{fLocked, fDeadline != 0, fBeenUnlocked};
+        const State s{fLocked, fDeadline != 0, fBeenUnlocked, bioUnlockActive(mach_continuous_time())};
         IOLockUnlock(fLock);
         if (expired)
             announce(kLockStateChangedMessage);
@@ -1158,6 +1295,7 @@ public:
     {
         uint64_t interval = 0;
         IOLockLock(fLock);
+        invalidateBio();
         const uint64_t at = mach_continuous_time();
         const bool expired = settle(at);
         const uint8_t before = visible();
@@ -1209,7 +1347,7 @@ public:
     }
 
     // withPassword: already checked. Without, it succeeds only while unlocked.
-    IOReturn unlock(bool withPassword)
+    IOReturn unlock(bool withPassword, uint32_t uid, uint64_t session)
     {
         IOReturn rc = kIOReturnSuccess;
         bool first = false;
@@ -1217,6 +1355,9 @@ public:
         const bool expired = settle(mach_continuous_time());
         const uint8_t before = visible();
         if (withPassword) {
+            fSessionUid = fNative && session == fSession && uid >= kMinUserUid && uid == fPasswordUid ? uid : 0;
+            invalidateBio();
+            if (fSessionUid) fEnrollDeadline = deadline(mach_continuous_time());
             first = !fBeenUnlocked;
             fLocked = false;
             fBeenUnlocked = true;
@@ -2641,6 +2782,7 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         }
         uint32_t uid = 0;
         ShadowHash hash;
+        const uint64_t session = fDevice->session();
         const bool found = deviceBagUser(args->scalarInput[0], uid) && readShadowHash(uid, hash);
         const bool matched = found && fDevice->opens(uid, secret, static_cast<size_t>(len), hash);
         wipe(&hash, sizeof(hash));
@@ -2652,7 +2794,7 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         }
         if (matched && fStore)
             fStore->setUnlocked(static_cast<uint64_t>(-static_cast<int64_t>(uid)), true);
-        return fDevice->unlock(matched);
+        return fDevice->unlock(matched, len ? uid : 0, session);
     }
 
     // aks_change_secret: bag, generation, flags byte, old and new password, KEK, further secret, [option flags];
@@ -3628,14 +3770,17 @@ public:
                 return kIOReturnNotPermitted;
             if (args->scalarInputCount != 1 || !args->scalarInput || args->scalarOutputCount != 0)
                 return kIOReturnBadArgument;
-            return fStore ? fStore->unloadBag(args->scalarInput[0]) : kAksError;
+            return fStore ? fDevice->changeSession([&] { return fStore->unloadBag(args->scalarInput[0]); },
+                                                    args->scalarInput[0], true) : kAksError;
         case kSelSetSystem:
             if (!hasCap(kCapBags))
                 return kIOReturnNotPermitted;
             if (args->scalarInputCount < 2 || args->scalarInputCount > 5 || !args->scalarInput ||
                 args->scalarOutputCount != 0)
                 return kIOReturnBadArgument;
-            return fStore ? fStore->setSystem(args->scalarInput[0], args->scalarInput[1], fUid) : kAksError;
+            return fStore ? fDevice->changeSession([&] {
+                return fStore->setSystem(args->scalarInput[0], args->scalarInput[1], fUid);
+            }, args->scalarInput[1], false) : kAksError;
         case kSelLoadBag: {
             if (!hasCap(kCapBags))
                 return kIOReturnNotPermitted;
@@ -3726,11 +3871,12 @@ public:
                 return kIOReturnBadArgument;
             if (readsDeviceLock(args->scalarInput[0])) {
                 const DeviceLock::State s = fDevice->state();
-                args->scalarOutput[0] = (s.locked ? kLockedState : 0) | (s.beenUnlocked ? kUnlockedSinceBoot : 0);
+                args->scalarOutput[0] = (s.locked ? kLockedState : 0) | (s.beenUnlocked ? kUnlockedSinceBoot : 0) |
+                                        (s.bio ? kBioUnlockTokenFlag : 0);
                 return kIOReturnSuccess;
             }
             if (isSystemBag(args->scalarInput[0])) {
-                args->scalarOutput[0] = kUnlockedSinceBoot;
+                args->scalarOutput[0] = kUnlockedSinceBoot | (fDevice->bioActive() ? kBioUnlockTokenFlag : 0);
                 return kIOReturnSuccess;
             }
             uint32_t uid = 0;
@@ -3752,15 +3898,19 @@ public:
             } else if (args->scalarInputCount > 1 || args->scalarOutputCount != 0) {
                 return kIOReturnBadArgument;
             }
+            bool bio = false;
             int64_t ss = kStateFlags, sls = kUnlockedState, bh = 0;
             if (args->scalarInputCount == 1) {
                 if (!args->scalarInput)
                     return kAksError;
                 if (readsDeviceLock(args->scalarInput[0])) {
                     const DeviceLock::State s = fDevice->state();
+                    bio = s.bio;
                     ss = s.beenUnlocked ? kStateFlags : 0;
                     sls = s.locked ? kLockedState : s.locking ? kLockingState : kUnlockedState;
-                } else if (!isSystemBag(args->scalarInput[0])) {
+                } else if (isSystemBag(args->scalarInput[0])) {
+                    bio = fDevice->bioActive();
+                } else {
                     uint32_t uid = 0;
                     int32_t canon = 0;
                     bool unlocked = false;
@@ -3770,6 +3920,14 @@ public:
                     sls = unlocked ? kUnlockedState : kLockedState;
                     bh = canon;
                 }
+            } else if (fDevice->bioActive()) {
+                char name[32] = {};
+                proc_name(proc_selfpid(), name, sizeof(name));
+                bio = !strcmp(name, "lastatus");
+            }
+            if (bio) {
+                ss |= kBioUnlockTokenFlag;
+                sls = kBioUnlockSlState;
             }
             uint8_t der[160];
             size_t n = encodeDeviceState(der, sizeof(der), ss, sls, bh);
@@ -3874,6 +4032,16 @@ class AppleKeyStore final : public IOService {
     }
 
 public:
+    using IOService::callPlatformFunction;
+    IOReturn callPlatformFunction(const char *name, bool wait, void *p1, void *p2, void *p3, void *p4) override
+    {
+        if (name && !strcmp(name, "pianoAksBioUnlocked")) {
+            if (!wait || !p1 || p2 || p3 || p4) return kIOReturnBadArgument;
+            return fDevice.armBioUnlock(*static_cast<sm8750bio::Event *>(p1), fStore);
+        }
+        return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
+    }
+
     // libaks opens IOService:/IOResources/AppleKeyStore by path, which finds this object before start().
     bool init(OSDictionary *dictionary = nullptr) override
     {

@@ -3,7 +3,7 @@
 #pragma once
 
 #include <Sm8750Irq.h>
-#include <string.h>
+#include <Sm8750Bio.h>
 
 namespace pianofp {
 namespace {
@@ -19,24 +19,8 @@ constexpr uint32_t kOutputEnable = 1u << 9, kOutputHigh = 1u << 1;
 constexpr uint32_t kGpioConfigMask = 0x3ff, kPullDown = 1;
 constexpr uint32_t kSupplyMillivolts = 3300, kSupplyMode = 3;
 
-inline bool bootSeparator(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
-
 inline unsigned fingerprintBootMode(const char *args) {
-    constexpr char key[] = "piano-fp";
-    bool enabled = false;
-    while (args && *args) {
-        while (bootSeparator(*args)) ++args;
-        const char *end = args;
-        while (*end && !bootSeparator(*end)) ++end;
-        const size_t n = size_t(end - args);
-        if (n >= sizeof(key) - 1 && !memcmp(args, key, sizeof(key) - 1) &&
-            (n == sizeof(key) - 1 || args[sizeof(key) - 1] == '=')) {
-            if (enabled || n != sizeof(key) + 1 || end[-1] != '1') return 0;
-            enabled = true;
-        }
-        args = end;
-    }
-    return enabled;
+    return sm8750bio::enabled(args, "piano-fp");
 }
 
 template<class Start> bool startEnabled(const char *args, Start start) {
