@@ -59,6 +59,7 @@ private:
     bool restoreSensor(bool pulse);
     void parkSensor();
     void fillInfo(PianoFpInfo &);
+    void publishDiag();
     void fillIrq(PianoFpIrqStatus &, uint32_t flags = 0);
     IOReturn irqMethod(PianoFingerprintUserClient *, uint32_t selector, const PianoFpIrqWaitRequest *, PianoFpIrqStatus &);
     IOReturn reset(const PianoFpResetRequest &, PianoFpIrqStatus &);

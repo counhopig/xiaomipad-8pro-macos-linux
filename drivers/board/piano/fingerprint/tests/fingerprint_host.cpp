@@ -362,6 +362,54 @@ void testGpfsAndTime() {
     assert(!listener::dispatchTime(p, 15, 5, 0));
 }
 
+void testDiagClassificationAndGpfsMissing() {
+    assert(!strcmp(fs::classifyPath(nullptr), "none"));
+    assert(!strcmp(fs::classifyPath(""), "none"));
+    assert(!strcmp(fs::classifyPath("persist/data/fingerprint_version"), "persist/data/fingerprint_version"));
+    assert(!strcmp(fs::classifyPath("data/vendor_de/0/fpdata/gf_calibration.so"), "data/vendor_de/0/fpdata/gf_calibration.so"));
+    assert(!strcmp(fs::classifyPath("data/vendor_de/0/fpdata/gf_fdt_base.so"), "data/vendor_de/0/fpdata/gf_fdt_base.so"));
+    assert(!strcmp(fs::classifyPath("data/vendor_de/0/fpdata/gf_module_info_0.so"), "data/vendor_de/0/fpdata/gf_module_info_0.so"));
+    assert(!strcmp(fs::classifyPath("data/vendor_de/0/fpdata/gf_otp_info.so"), "data/vendor_de/0/fpdata/gf_otp_info.so"));
+    assert(!strcmp(fs::classifyPath("persist/data/secret_key.bin"), "persist/data/other"));
+    assert(!strcmp(fs::classifyPath("persist/other_entry"), "persist/other"));
+    assert(!strcmp(fs::classifyPath("data/vendor_de/0/fpdata/gf_template_SECRET.so"), "data/vendor_de/0/fpdata/gf_other"));
+    assert(!strcmp(fs::classifyPath("data/vendor_de/0/fpdata/tpl_DEAD_BEEF.bin"), "data/vendor_de/0/fpdata/other"));
+    assert(!strcmp(fs::classifyPath("data/vendor_de/1/foo"), "data/vendor_de/other"));
+    assert(!strcmp(fs::classifyPath("data/other_file"), "data/other"));
+    assert(!strcmp(fs::classifyPath("random/SECRET_TOKEN"), "other"));
+
+    uint8_t fsBuf[w::kFsBytes] = {};
+    MockStorage mock;
+    uint32_t lastErr = 0;
+    fs::Event ev = {};
+    w::put32(fsBuf, listener::kOpen);
+    memcpy(fsBuf + 4, "/persist/data/fingerprint_version", 34);
+    w::put32(fsBuf + 0x104, 3); // invalid access flags
+    assert(listener::dispatchFs(fsBuf, sizeof(fsBuf), mock, lastErr, &ev));
+    assert(ev.opcode == listener::kOpen && ev.error == 22 && lastErr == 22);
+    assert(!strcmp(ev.pathClass, "persist/data/fingerprint_version"));
+
+    memset(fsBuf, 0, sizeof(fsBuf));
+    w::put32(fsBuf, listener::kRemove);
+    memcpy(fsBuf + 4, "../secret", 10);
+    assert(listener::dispatchFs(fsBuf, sizeof(fsBuf), mock, lastErr, &ev));
+    assert(ev.opcode == listener::kRemove && ev.error == 22 && !strcmp(ev.pathClass, "invalid-path"));
+
+    std::vector<uint8_t> gpfsBuf(w::kGpfsBytes);
+    lastErr = 13;
+    w::put32(gpfsBuf.data(), 0xc);
+    memcpy(gpfsBuf.data() + 4, "/persist/data/fingerprint_version", 34);
+    assert(listener::dispatchGpfs(gpfsBuf.data(), gpfsBuf.size(), mock, lastErr, &ev));
+    assert(ev.opcode == 0xc && ev.error == 2 && !strcmp(ev.pathClass, "op-0xc"));
+    assert(lastErr == 13); // opcode 0xc must never clobber lastError
+
+    memset(gpfsBuf.data(), 0, 0x114);
+    w::put32(gpfsBuf.data(), 2); // remove returns kMissing (2) from MockStorage
+    memcpy(gpfsBuf.data() + 4, "/a/b", 5);
+    assert(listener::dispatchGpfs(gpfsBuf.data(), gpfsBuf.size(), mock, lastErr, &ev));
+    assert(ev.opcode == 2 && ev.error == 2 && !strcmp(ev.pathClass, "other") && lastErr == 2);
+}
+
 struct MockPins {
     std::array<uint32_t, 4> reset = {0xfc0000ff, 3, 0, 0};
     std::array<uint32_t, 4> irq = {0xf80003ff, 0, 0xf00ff, 1};
@@ -425,6 +473,7 @@ int main() {
     testPaths();
     testFs();
     testGpfsAndTime();
+    testDiagClassificationAndGpfsMissing();
     testGpio();
     testDispatch();
     testSleepDuringWait(false);

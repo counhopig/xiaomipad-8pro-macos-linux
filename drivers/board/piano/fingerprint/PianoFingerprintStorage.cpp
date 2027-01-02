@@ -42,9 +42,35 @@ int wireError(int error) {
 
 vfs_context_t context() { return vfs_context_kernel(); }
 
+constexpr uint32_t kStorageLogLimit = 16u;
+uint32_t gStorageLogCount = 0;
+
+bool allowStorageLog() {
+    const uint32_t n = __atomic_load_n(&gStorageLogCount, __ATOMIC_RELAXED);
+    if (n >= kStorageLogLimit) return false;
+    return __atomic_fetch_add(&gStorageLogCount, 1u, __ATOMIC_RELAXED) < kStorageLogLimit;
+}
+
+void logStorageCheck(const char *reason, bool directory) {
+    if (allowStorageLog())
+        IOLog("PianoFingerprint: storage check failed reason=%s dir=%u\n", reason, unsigned(directory));
+}
+
+void logStorageBind(const char *stage, int rawError) {
+    if (allowStorageLog())
+        IOLog("PianoFingerprint: storage bind failed stage=%s err=%d raw=%d\n",
+              stage, wireError(rawError), rawError);
+}
+
 int checkVnode(vnode_t vp, bool directory, bool privateDir = false) {
-    if (directory && !vnode_isdir(vp)) return ENOTDIR;
-    if (!directory && !vnode_isreg(vp)) return vnode_isdir(vp) ? EISDIR : EACCES;
+    if (directory && !vnode_isdir(vp)) {
+        logStorageCheck("not-dir", directory);
+        return ENOTDIR;
+    }
+    if (!directory && !vnode_isreg(vp)) {
+        logStorageCheck(vnode_isdir(vp) ? "is-dir" : "bad-type", directory);
+        return vnode_isdir(vp) ? EISDIR : EACCES;
+    }
     vnode_attr va = {};
     VATTR_INIT(&va);
     VATTR_WANTED(&va, va_uid);
@@ -55,9 +81,16 @@ int checkVnode(vnode_t vp, bool directory, bool privateDir = false) {
     const bool hasAcl = va.va_acl != nullptr;
     if (hasAcl) kauth_acl_free(va.va_acl);
     if (error) return error;
-    if (!VATTR_IS_SUPPORTED(&va, va_uid) || !VATTR_IS_SUPPORTED(&va, va_mode) ||
-        hasAcl || va.va_uid != 0 || (va.va_mode & (privateDir ? 0077 : 0022))) return EACCES;
-    if (!directory && (!VATTR_IS_SUPPORTED(&va, va_nlink) || va.va_nlink != 1)) return EACCES;
+    const char *reason = nullptr;
+    if (!VATTR_IS_SUPPORTED(&va, va_uid) || !VATTR_IS_SUPPORTED(&va, va_mode)) reason = "attr";
+    else if (hasAcl) reason = "acl";
+    else if (va.va_uid != 0) reason = "uid";
+    else if (va.va_mode & (privateDir ? 0077 : 0022)) reason = "mode";
+    else if (!directory && (!VATTR_IS_SUPPORTED(&va, va_nlink) || va.va_nlink != 1)) reason = "nlink";
+    if (reason) {
+        logStorageCheck(reason, directory);
+        return EACCES;
+    }
     return 0;
 }
 
@@ -141,19 +174,22 @@ void finishLookup(nameidata &nd) {
 int Storage::bind(const char *path) {
     if (root_) return 0;
     vnode_t dir = nullptr;
+    const char *stage = "parent";
     // /private/var can be a system-managed firmlink to Data. Below the
     // piano directory, every component is resolved from a checked vnode.
     int error = vnode_lookup("/private/var/piano", VNODE_LOOKUP_NOFOLLOW_ANY | VNODE_LOOKUP_NOFOLLOW,
                              &dir, context());
-    if (error) return wireError(error);
+    if (error) {
+        logStorageBind(stage, error);
+        return wireError(error);
+    }
+    stage = "parent-check";
     error = checkVnode(dir, true);
     constexpr size_t start = sizeof("/private/var/piano/") - 1;
-    if (!error) error = walk(dir, path + start, path + strlen(path), true);
-    if (!error) error = vnode_ref(dir);
-    if (!error) {
-        root_ = dir;
-        rootVid_ = vnode_vid(dir);
-    }
+    if (!error) { stage = "walk"; error = walk(dir, path + start, path + strlen(path), true); }
+    if (!error) { stage = "ref"; error = vnode_ref(dir); }
+    if (!error) { root_ = dir; rootVid_ = vnode_vid(dir); }
+    else logStorageBind(stage, error);
     vnode_put(dir);
     return wireError(error);
 }

@@ -22,6 +22,34 @@ enum FsOp : uint32_t {
 };
 
 struct Path { char bytes[PIANO_FP_PATH_BYTES]; };
+struct Event {
+    uint32_t opcode;
+    int32_t error;
+    const char *pathClass;
+};
+
+inline bool hasPrefix(const char *s, const char *prefix) {
+    const size_t n = strlen(prefix);
+    return !strncmp(s, prefix, n);
+}
+
+// Strict allowlist classifier: returns only fixed static literals so arbitrary
+// TA-supplied filenames, template IDs, or key bytes can never reach logs.
+inline const char *classifyPath(const char *rel) {
+    if (!rel || !*rel) return "none";
+    if (!strcmp(rel, "persist/data/fingerprint_version")) return "persist/data/fingerprint_version";
+    if (!strcmp(rel, "data/vendor_de/0/fpdata/gf_calibration.so")) return "data/vendor_de/0/fpdata/gf_calibration.so";
+    if (!strcmp(rel, "data/vendor_de/0/fpdata/gf_fdt_base.so")) return "data/vendor_de/0/fpdata/gf_fdt_base.so";
+    if (!strcmp(rel, "data/vendor_de/0/fpdata/gf_module_info_0.so")) return "data/vendor_de/0/fpdata/gf_module_info_0.so";
+    if (!strcmp(rel, "data/vendor_de/0/fpdata/gf_otp_info.so")) return "data/vendor_de/0/fpdata/gf_otp_info.so";
+    if (hasPrefix(rel, "persist/data/")) return "persist/data/other";
+    if (hasPrefix(rel, "persist/")) return "persist/other";
+    if (hasPrefix(rel, "data/vendor_de/0/fpdata/gf_")) return "data/vendor_de/0/fpdata/gf_other";
+    if (hasPrefix(rel, "data/vendor_de/0/fpdata/")) return "data/vendor_de/0/fpdata/other";
+    if (hasPrefix(rel, "data/vendor_de/")) return "data/vendor_de/other";
+    if (hasPrefix(rel, "data/")) return "data/other";
+    return "other";
+}
 
 inline bool path(const uint8_t *in, Path &out) {
     const auto *end = wire::terminator(in, PIANO_FP_PATH_BYTES);
@@ -96,16 +124,19 @@ inline void packStat(uint8_t *data, const Stat &s, int error) {
 
 // Backend methods return positive wire errno and report transferred bytes
 // independently. Buffers are reused by the secure listener for each request.
-template<class Backend> bool dispatchFs(uint8_t *data, uint32_t size, Backend &fs, uint32_t &lastError) {
+template<class Backend> bool dispatchFs(uint8_t *data, uint32_t size, Backend &fs, uint32_t &lastError, Event *event = nullptr) {
     if (size < wire::kFsBytes) return false;
     const uint32_t cmd = get32(data), fd = get32(data + 4);
     Path first, second;
     uint32_t value = 0;
     int error = 0;
+    const char *pathClass = "fd-op";
     switch (cmd) {
         case kOpen: {
             const uint32_t flags = get32(data + 0x104);
-            error = path(data + 4, first) && validOpenFlags(flags) ? fs.open(first, flags, value) : kInvalidArg;
+            const bool okPath = path(data + 4, first);
+            pathClass = okPath ? classifyPath(first.bytes) : "invalid-path";
+            error = okPath && validOpenFlags(flags) ? fs.open(first, flags, value) : kInvalidArg;
             break;
         }
         case kRead: {
@@ -128,9 +159,12 @@ template<class Backend> bool dispatchFs(uint8_t *data, uint32_t size, Backend &f
             error = whence <= 2 ? fs.seek(fd, int32_t(get32(data + 8)), whence, value) : kInvalidArg;
             break;
         }
-        case kRemove:
-            error = path(data + 4, first) ? fs.remove(first) : kInvalidArg;
+        case kRemove: {
+            const bool okPath = path(data + 4, first);
+            pathClass = okPath ? classifyPath(first.bytes) : "invalid-path";
+            error = okPath ? fs.remove(first) : kInvalidArg;
             break;
+        }
         case kFstat: {
             Stat info = {};
             error = fs.stat(fd, info);
@@ -140,30 +174,40 @@ template<class Backend> bool dispatchFs(uint8_t *data, uint32_t size, Backend &f
         case kFlush:
             error = fs.flush(fd);
             break;
-        case kRename:
-            error = path(data + 4, first) && path(data + 0x104, second) ? fs.rename(first, second) : kInvalidArg;
+        case kRename: {
+            const bool okFirst = path(data + 4, first);
+            const bool okSecond = okFirst && path(data + 0x104, second);
+            pathClass = okSecond ? classifyPath(first.bytes) : "invalid-path";
+            error = okSecond ? fs.rename(first, second) : kInvalidArg;
             break;
+        }
         case kError:
             value = lastError;
             break;
         default:
+            pathClass = "unsupported";
             error = kUnsupported;
             break;
     }
     if (error) lastError = uint32_t(error);
     if (cmd != kRead && cmd != kFstat) put32(data + 4, error ? UINT32_MAX : value);
+    if (event) *event = {cmd, error, pathClass};
     return true;
 }
 
-template<class Backend> bool dispatchGpfs(uint8_t *data, uint32_t size, Backend &fs, uint32_t &lastError) {
+template<class Backend> bool dispatchGpfs(uint8_t *data, uint32_t size, Backend &fs, uint32_t &lastError, Event *event = nullptr) {
     if (size < wire::kGpfsBytes) return false;
     const uint32_t cmd = get32(data);
     Path first, second;
     uint32_t value = 0;
     int error = kInvalidArg;
+    const char *pathClass = "invalid-path";
     if (cmd == 0xc) {
+        // Never inspect data + 4 for opcode 0xc; its request bytes are unspecified.
         error = kMissing;
+        pathClass = "op-0xc";
     } else if (cmd <= 0xb && path(data + 4, first)) {
+        pathClass = classifyPath(first.bytes);
         const int32_t offset = int32_t(get32(data + 0x104));
         const uint32_t count = get32(data + 0x108);
         switch (cmd & 3) {
@@ -180,12 +224,14 @@ template<class Backend> bool dispatchGpfs(uint8_t *data, uint32_t size, Backend 
                 break;
             case 3:
                 if (path(data + 0x104, second)) error = fs.rename(first, second);
+                else pathClass = "invalid-path";
                 break;
         }
     }
     put32(data + 4, uint32_t(error));
     if (cmd == 0xc || (cmd <= 0xb && (cmd & 3) <= 1)) put32(data + 8, error ? 0 : value);
     if (error && cmd != 0xc) lastError = uint32_t(error);
+    if (event) *event = {cmd, error, pathClass};
     return true;
 }
 

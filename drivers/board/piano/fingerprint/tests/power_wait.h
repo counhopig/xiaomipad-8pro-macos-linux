@@ -95,6 +95,7 @@ struct PianoFingerprint {
     void releaseClient(PianoFingerprintUserClient *);
     IOReturn reset(const PianoFpResetRequest &, PianoFpIrqStatus &);
     void fillInfo(PianoFpInfo &) { assert(false); }
+    void publishDiag() {}
     static void expireReceipt(void *, void *);
     IOReturn send(const PianoFpSendRequestData &, PianoFpSendResponse &);
     IOReturn method(PianoFingerprintUserClient *, uint32_t, const void *, void *);

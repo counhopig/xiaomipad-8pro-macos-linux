@@ -112,6 +112,8 @@ void Qtee::probe() {
     if (!available_) lastResult_ = -ENOTSUP;
 }
 
+static_assert(Qtee::kMissingError == listener::kMissing, "missing error mismatch");
+
 bool Qtee::reserve(Region &region, uint32_t size, bool low) {
     if (region.inUse() || !size || size > PIANO_FP_IMAGE_MAX) return false;
     // Both address classes require descriptor-owned pages validated by safeRegion.
@@ -135,19 +137,85 @@ bool Qtee::reserve(Region &region, uint32_t size, bool low) {
     region.va = va;
     region.pa = pa;
     region.size = region.capacity = size;
+    region.addrClass = addrClassFor(pa, size);
+    if (&region == &stagedPayload_) {
+        payloadClass_ = region.addrClass;
+        payloadCapacity_ = size;
+    }
     return true;
+}
+
+void Qtee::recordListenerDiag(bool isFs, uint32_t opcode, int32_t error, const char *pathClass) {
+    const char *safePath = pathClass ? pathClass : "none";
+    auto update = [&](Diag &d) {
+        if (isFs) {
+            ++d.fsCalls;
+            d.lastFsOp = opcode;
+        } else {
+            ++d.gpfsCalls;
+            d.lastGpfsOp = opcode;
+            if (opcode == kGpfsMissingOp && error == kMissingError) ++d.gpfsMissing;
+        }
+        if (error) {
+            d.lastAnyError = uint32_t(error);
+            if (error == kMissingError) {
+                if (isFs || opcode != kGpfsMissingOp) ++d.pathMissing;
+                if (opcode != kGpfsMissingOp || !d.lastMissingClass) d.lastMissingClass = safePath;
+            }
+            if (isFs || opcode != kGpfsMissingOp) {
+                d.lastStorageError = uint32_t(error);
+                d.lastErrorClass = safePath;
+            }
+        }
+    };
+    update(diag_);
+    update(runDiag_);
+    if (error && allowDiagLog(diag_.diagLogs, diag_.diagSuppressed)) {
+        IOLog("PianoFingerprint: %s op=0x%x err=%d class=%s gpfsMissing=%u storageErr=%u\n",
+              isFs ? "FS" : "GPFS", opcode, error, safePath,
+              diag_.gpfsMissing, storageError_);
+    }
+}
+
+void Qtee::logRefusal(uint32_t command, uint32_t payloadBytes, uint32_t reqOutBytes,
+                      uint32_t responseBytes, uint32_t commandStatus, int32_t refusalStatus) {
+    diag_.lastRefusalCmd = command;
+    diag_.lastRefusalGoodix = commandStatus;
+    diag_.lastRefusalStatus = refusalStatus;
+    diag_.lastRefusalCb = runDiag_.callbacks;
+    diag_.lastRefusalGpfs = runDiag_.gpfsCalls;
+    diag_.lastRefusalGpfsMissing = runDiag_.gpfsMissing;
+    diag_.lastRefusalGpfsOp = runDiag_.lastGpfsOp;
+    if (!allowDiagLog(diag_.refusalLogs, diag_.refusalSuppressed)) return;
+    IOLog("PianoFingerprint: GoodixCall refusal cmd=%u payload=%u reqOut=%u resp=%u "
+          "status=%u refusal=%d cb=%u fs=%u gpfs=%u gpfsMissing=%u lastGpfsOp=0x%x "
+          "storageErr=%u lastErr=%u errClass=%s missingClass=%s payloadClass=%s cap=%u suppressed=%u\n",
+          command, payloadBytes, reqOutBytes, responseBytes,
+          commandStatus, refusalStatus, runDiag_.callbacks, runDiag_.fsCalls,
+          runDiag_.gpfsCalls, runDiag_.gpfsMissing, runDiag_.lastGpfsOp,
+          storageError_, runDiag_.lastAnyError,
+          runDiag_.lastErrorClass ? runDiag_.lastErrorClass : "none",
+          runDiag_.lastMissingClass ? runDiag_.lastMissingClass : "none",
+          addrClassName(payloadClass_), payloadCapacity_, diag_.diagSuppressed);
 }
 
 bool Qtee::preallocateTaBuffer(uint32_t bytes) {
     const bool ok = reserve(stagedTa_, wire::sharedBytes(bytes), false);
-    reserve(stagedInvoke_, wire::kInvokeBytes, false);
-    reserve(stagedGpfs_, wire::sharedBytes(wire::kGpfsBytes), false);
+    const bool invokeOk = reserve(stagedInvoke_, wire::kInvokeBytes, false);
+    const bool gpfsOk = reserve(stagedGpfs_, wire::sharedBytes(wire::kGpfsBytes), false);
 
     // Prefer the original low slots' address class. GoodixCall sends an
     // object ID, not a PA. Both mappingInfo and bridgeCreate carry 64-bit
     // addresses, so we can also use the same wired RAM as the TA image.
     constexpr auto payload = wire::sharedBytes(wire::goodixSpan(PIANO_FP_PAYLOAD_MAX));
     const bool reserved = reserve(stagedPayload_, payload, true) || reserve(stagedPayload_, payload, false);
+    if (!reserved) {
+        payloadClass_ = AddrClass::Unallocated;
+        payloadCapacity_ = 0;
+    }
+    IOLog("PianoFingerprint: prealloc ta=%u invoke=%u gpfs=%u payload=%u payloadClass=%s payloadCap=%u\n",
+          unsigned(ok), unsigned(invokeOk), unsigned(gpfsOk), unsigned(reserved),
+          addrClassName(payloadClass_), payloadCapacity_);
     return ok && reserved;
 }
 
@@ -246,9 +314,14 @@ void Qtee::destroy(Region &region) {
         slot->va = region.va;
         slot->pa = region.pa;
         slot->size = slot->capacity = region.capacity;
+        slot->addrClass = region.addrClass;
     } else {
         region.memory->complete();
         region.memory->release();
+        if (&region == &stagedPayload_) {
+            payloadClass_ = AddrClass::Unallocated;
+            payloadCapacity_ = 0;
+        }
     }
     region = {};
 }
@@ -297,16 +370,21 @@ bool Qtee::handleListener(Listener &listener) {
     auto &r = *listener.region;
     sync(r.va, r.size);
     bool ok;
+    listener::Event ev = {};
     if (listener.id == wire::kFsId) {
-        ok = listener::dispatchFs(r.va, r.size, storage_, fsError_);
+        ok = listener::dispatchFs(r.va, r.size, storage_, fsError_, &ev);
         storageError_ = fsError_;
+        recordListenerDiag(true, ev.opcode, ev.error, ev.pathClass);
     } else if (listener.id == wire::kGpfsId) {
-        ok = listener::dispatchGpfs(r.va, r.size, storage_, storageError_);
+        ok = listener::dispatchGpfs(r.va, r.size, storage_, storageError_, &ev);
+        recordListenerDiag(false, ev.opcode, ev.error, ev.pathClass);
     } else {
         clock_sec_t seconds = 0;
         clock_nsec_t nanos = 0;
         clock_get_calendar_nanotime(&seconds, &nanos);
         ok = listener::dispatchTime(r.va, r.size, seconds, nanos);
+        ++diag_.timeCalls;
+        ++runDiag_.timeCalls;
     }
     sync(r.va, r.size);
     return ok;
@@ -318,8 +396,10 @@ int32_t Qtee::dispatch(const wire::Message &m) {
     if (op == wire::kRelease || op == wire::kRetain) {
         if (counts) return wire::kInvalid;
         if (op == wire::kRelease) {
+            ++diag_.releaseCalls; ++runDiag_.releaseCalls;
             releaseLocal(m.object);
         } else {
+            ++diag_.retainCalls; ++runDiag_.retainCalls;
             auto *r = findObject(m.object, true);
             if (r && r->mapRefs != UINT32_MAX) {
                 ++r->mapRefs;
@@ -328,7 +408,8 @@ int32_t Qtee::dispatch(const wire::Message &m) {
             } else if (m.object != wire::kPrimordial) {
                 for (const auto &listener : listeners_)
                     if (m.object == listener.callback && listener.region) return 0;
-                return wire::kUnavailable;
+                ++diag_.unknownCalls; ++runDiag_.unknownCalls;
+    return wire::kUnavailable;
             }
         }
         return 0;
@@ -338,11 +419,13 @@ int32_t Qtee::dispatch(const wire::Message &m) {
         if (op == 1 && counts == 0) return 0;
         if (op == 2 && counts == 1 && m.size(0) >= 4) {
             const uint32_t ms = wire::get32(m.buffer(0));
+            ++diag_.primordialSleep; ++runDiag_.primordialSleep;
             // PR 18 e28f14af caps a single primordial sleep callback at 1 s.
             if (ms) IOSleep(ms > 1000 ? 1000 : ms);
             return 0;
         }
         if (op != 0 || counts != 0x1110 || m.size(0) < 20) return wire::kInvalid;
+        ++diag_.primordialMap; ++runDiag_.primordialMap;
         auto *r = findObject(m.inObject(0), false);
         if (!r || r->pinned || (r->retired && !r->objectRefs && !r->mapRefs) || r->mapRefs == UINT32_MAX)
             return wire::kInvalid;
@@ -364,6 +447,7 @@ int32_t Qtee::dispatch(const wire::Message &m) {
         if (op == 0 && wire::listenerReply(m) && handleListener(listener)) return 0;
         return wire::kInvalid;
     }
+    ++diag_.unknownCalls; ++runDiag_.unknownCalls;
     return wire::kUnavailable;
 }
 
@@ -379,6 +463,7 @@ bool Qtee::run(const wire::Call &call) {
         return false;
     }
 
+    runDiag_ = {};
     bool malformed = false, finished = false, pending = false;
     {
         ScmLock lock;
@@ -404,7 +489,7 @@ bool Qtee::run(const wire::Call &call) {
             }
             pending = true;
             if (n >= 512 || nowMs() - start > 15000) break;
-            ++callbacks_;
+            ++callbacks_; ++diag_.callbacks; ++runDiag_.callbacks;
             wire::Message message;
             const bool parsed = wire::parse(out_.va, out_.size, true, message);
             malformed |= !parsed;
@@ -562,7 +647,10 @@ IOReturn Qtee::send(const PianoFpSendRequestData &req, PianoFpSendResponse &out,
                 out.commandStatus = wire::get32(call.response);
                 out.refusalStatus = int32_t(wire::get32(call.response + 4));
                 memcpy(out.remaining, call.response + 8, sizeof(out.remaining));
-                if (!out.refusalStatus) {
+                if (out.refusalStatus) {
+                    logRefusal(req.command, req.payloadBytes, call.lengths[0], out.responseBytes,
+                               out.commandStatus, out.refusalStatus);
+                } else {
                     sync(region->va, region->size);
                     memcpy(bounce, region->va, req.payloadBytes);
                     // Match GF_STALE before advancing capture or committing a save.

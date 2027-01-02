@@ -111,7 +111,7 @@ bool PianoFingerprint::startHardware(IOService *provider) {
     io_ = {uintptr_t(resetMap_->getVirtualAddress()), uintptr_t(irqMap_->getVirtualAddress())};
     // Reserve the 12 MiB contiguous TA staging buffer early at boot while RAM is unfragmented,
     // preventing late-boot -ENOMEM (-12) failures when loading the 11.7 MiB gfpia.mdt image.
-    qtee_.preallocateTaBuffer();
+    const bool preallocOk = qtee_.preallocateTaBuffer();
     if (sm8750power::join(this) != kIOReturnSuccess) {
         PMstop();
         qtee_.shutdown();
@@ -124,6 +124,8 @@ bool PianoFingerprint::startHardware(IOService *provider) {
     setProperty("PianoFingerprintSensor", "Goodix gf3656zs1");
     setProperty("PianoFingerprintRail", "vreg_l9b_3p3");
     setProperty("PianoFingerprintIrqMode", "TLMM raw latch poll");
+    setProperty("PianoFingerprintPreallocOk", preallocOk ? 1u : 0u, 32);
+    publishDiag();
     if (sm8750bio::native(PE_boot_args())) {
         expiry_ = thread_call_allocate(expireReceipt, this);
         if (expiry_) mesa_ = publishMesa(PE_boot_args());
@@ -374,6 +376,33 @@ IOReturn PianoFingerprint::reset(const PianoFpResetRequest &req, PianoFpIrqStatu
     return kIOReturnSuccess;
 }
 
+void PianoFingerprint::publishDiag() {
+    const auto &d = qtee_.diag();
+    setProperty("PianoFingerprintPayloadClass", Qtee::addrClassName(qtee_.payloadClass()));
+    setProperty("PianoFingerprintPayloadCap", qtee_.payloadCapacity(), 32);
+    setProperty("PianoFingerprintCallbacks", d.callbacks, 32);
+    setProperty("PianoFingerprintFsCalls", d.fsCalls, 32);
+    setProperty("PianoFingerprintGpfsCalls", d.gpfsCalls, 32);
+    setProperty("PianoFingerprintGpfsMissing", d.gpfsMissing, 32);
+    setProperty("PianoFingerprintPathMissing", d.pathMissing, 32);
+    setProperty("PianoFingerprintLastFsOp", d.lastFsOp, 32);
+    setProperty("PianoFingerprintLastGpfsOp", d.lastGpfsOp, 32);
+    setProperty("PianoFingerprintLastStorageErr", qtee_.storageError(), 32);
+    setProperty("PianoFingerprintLastAnyErr", d.lastAnyError, 32);
+    setProperty("PianoFingerprintLastErrClass", d.lastErrorClass ? d.lastErrorClass : "none");
+    setProperty("PianoFingerprintLastMissingClass", d.lastMissingClass ? d.lastMissingClass : "none");
+    setProperty("PianoFingerprintDiagSuppressed", d.diagSuppressed, 32);
+    if (d.lastRefusalStatus) {
+        setProperty("PianoFingerprintLastRefusalCmd", d.lastRefusalCmd, 32);
+        setProperty("PianoFingerprintLastRefusalGoodix", d.lastRefusalGoodix, 32);
+        setProperty("PianoFingerprintLastRefusalStatus", uint32_t(d.lastRefusalStatus), 32);
+        setProperty("PianoFingerprintLastRefusalCb", d.lastRefusalCb, 32);
+        setProperty("PianoFingerprintLastRefusalGpfs", d.lastRefusalGpfs, 32);
+        setProperty("PianoFingerprintLastRefusalGpfsMissing", d.lastRefusalGpfsMissing, 32);
+        setProperty("PianoFingerprintLastRefusalGpfsOp", d.lastRefusalGpfsOp, 32);
+    }
+}
+
 void PianoFingerprint::fillInfo(PianoFpInfo &out) {
     Lock lock(pinsLock_);
     if (powered_ && systemOn_ && !powerTransition_ && pins_.sample(io_)) IOLockWakeup(pinsLock_, &pins_, false);
@@ -473,14 +502,17 @@ IOReturn PianoFingerprint::method(PianoFingerprintUserClient *client, uint32_t s
         case PianoFpQteeInit:
             qtee_.init();
             *static_cast<PianoFpQteeStatus *>(out) = qtee_.status();
+            publishDiag();
             break;
         case PianoFpLoadTa:
             if (!sensorReady_) return kIOReturnNotReady;
             result = qtee_.load(*static_cast<const PianoFpLoadRequest *>(in), *static_cast<PianoFpLoadResponse *>(out));
+            publishDiag();
             break;
         case PianoFpSendRequest:
             if (!sensorReady_) return kIOReturnNotReady;
             result = send(*static_cast<const PianoFpSendRequestData *>(in), *static_cast<PianoFpSendResponse *>(out));
+            publishDiag();
             break;
         case PianoFpConfigureStorage:
             result = qtee_.configure(*static_cast<const PianoFpStorageConfig *>(in));

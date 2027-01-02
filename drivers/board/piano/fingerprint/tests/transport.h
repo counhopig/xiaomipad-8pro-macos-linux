@@ -18,6 +18,7 @@ struct Qtee {
     const char *storageRoot_ = PIANO_FP_STORAGE_DEFAULT;
     uint32_t controller() const { return ready ? controller_ : 0; }
     void invalidateController() { ++invalidations; }
+    void logRefusal(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, int32_t) {}
     void init() { assert(false); }
     void probe() { assert(false); }
     void unload() { assert(false); }

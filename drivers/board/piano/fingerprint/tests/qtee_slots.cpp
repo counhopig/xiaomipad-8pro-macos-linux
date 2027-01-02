@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
+#include <cstdarg>
 #include <cstdio>
+#include <string>
 #include <vector>
 
 namespace pianofp {
@@ -32,7 +34,8 @@ struct IOBufferMemoryDescriptor {
         if (!budget) return nullptr;
         --budget;
         ++allocated;
-        return new IOBufferMemoryDescriptor{std::vector<uint8_t>(n, 0xa5), low ? 0xe3800000ULL : gPhysBase + allocated * 0x1000000};
+        return new IOBufferMemoryDescriptor{std::vector<uint8_t>(n, 0xa5),
+            low ? 0xe3800000ULL : gPhysBase + ((allocated - 1) % 12 + 1) * 0x1000000};
     }
     int prepare() {
         assert(!prepared);
@@ -52,7 +55,15 @@ struct IOBufferMemoryDescriptor {
 
 struct Storage { void clear() {} };
 struct ScmLock { ~ScmLock() {} };
-void IOLog(const char *, ...) {}
+std::vector<std::string> logs;
+void IOLog(const char *fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n > 0) logs.emplace_back(buf, size_t(n) < sizeof(buf) ? size_t(n) : sizeof(buf) - 1);
+}
 uint32_t synced;
 void sync(const void *, uint32_t n) { synced = n; }
 using wire::SmcResult;
@@ -77,7 +88,20 @@ void IOFreeData(uint8_t *p, size_t n) {
 int copyin(uint64_t addr, void *p, size_t n) { memcpy(p, reinterpret_cast<void *>(addr), n); return 0; }
 int copyout(void *, uint64_t, size_t) { assert(false); return -1; }
 PianoFpQteeStatus Qtee::status() const { return {}; }
-bool Qtee::run(const wire::Call &) {
+bool scriptRefusal;
+uint32_t refusalCmdStatus;
+int32_t refusalValue = -1;
+uint8_t refusalSentinel[0x38];
+bool Qtee::run(const wire::Call &call) {
+    if (scriptRefusal) {
+        call.outLengths[0] = 0x80;
+        call.outLengths[1] = wire::kGoodixResponseBytes;
+        auto *resp = static_cast<uint8_t *>(call.buffers[5].out);
+        wire::put32(resp, refusalCmdStatus);
+        wire::put32(resp + 4, uint32_t(refusalValue));
+        memcpy(resp + 8, refusalSentinel, sizeof(refusalSentinel));
+        return true;
+    }
     auto &r = regions_[0];
     assert(r.bridged && r.va[0] == 0x55 && r.size < r.capacity);
     memset(r.va, 0x55, r.capacity);
@@ -271,9 +295,136 @@ void testSlots() {
     assert(!missing.stagedPayload_.inUse() && released == allocated && completed + 1 == allocated);
 }
 
+void testDiagnostics() {
+    using AddrClass = Qtee::AddrClass;
+    static_assert(Qtee::addrClassFor(0, 0x1000) == AddrClass::Unallocated);
+    static_assert(Qtee::addrClassFor(0xe3800000ULL, 0x7e000) == AddrClass::Low32);
+    static_assert(Qtee::addrClassFor(0xfffff000ULL, 0x1000) == AddrClass::Low32);
+    static_assert(Qtee::addrClassFor(0xfffff000ULL, 0x2000) == AddrClass::High64);
+    static_assert(Qtee::addrClassFor(0x100000000ULL, 0x1000) == AddrClass::High64);
+    static_assert(Qtee::addrClassFor(0x901000000ULL, 0x7e000) == AddrClass::High64);
+
+    constexpr uint32_t ta = 0x20000;
+    constexpr auto capacity = wire::sharedBytes(wire::goodixSpan(PIANO_FP_PAYLOAD_MAX));
+
+    // High64 fallback logs class + capacity without any raw PA.
+    logs.clear();
+    allowLow = false;
+    budget = 4;
+    Qtee high;
+    assert(high.preallocateTaBuffer(ta));
+    assert(high.payloadClass() == AddrClass::High64 && high.payloadCapacity() == capacity);
+    assert(logs.size() == 1);
+    assert(logs[0].find("payloadClass=high64") != std::string::npos);
+    assert(logs[0].find("payloadCap=516096") != std::string::npos);
+    assert(logs[0].find("901000000") == std::string::npos && logs[0].find("0x9") == std::string::npos);
+    high.shutdown();
+    high.releasePreallocatedTaBuffer();
+    assert(high.payloadClass() == AddrClass::Unallocated && high.payloadCapacity() == 0);
+
+    // Low32 allocation, checkout retention, GPFS 0xc non-clobbering, and redacted refusal summary.
+    logs.clear();
+    allowLow = true;
+    budget = 4;
+    Qtee q;
+    assert(q.preallocateTaBuffer(ta));
+    assert(q.payloadClass() == AddrClass::Low32 && q.payloadCapacity() == capacity);
+    assert(logs.size() == 1 && logs[0].find("payloadClass=low32") != std::string::npos);
+    assert(logs[0].find("e3800000") == std::string::npos);
+
+    logs.clear();
+    q.runDiag_ = {};
+    q.storageError_ = 13;
+    q.recordListenerDiag(true, 0x202, 13, "data/vendor_de/0/fpdata/gf_other");
+    q.recordListenerDiag(false, 0x0, 2, "persist/data/fingerprint_version");
+    q.storageError_ = 2;
+    q.recordListenerDiag(false, Qtee::kGpfsMissingOp, Qtee::kMissingError, "op-0xc");
+    assert(q.storageError_ == 2);
+    assert(q.diag().fsCalls == 1 && q.diag().gpfsCalls == 2);
+    assert(q.diag().gpfsMissing == 1 && q.diag().pathMissing == 1);
+    assert(q.diag().lastGpfsOp == 0xc && q.diag().lastFsOp == 0x202);
+    assert(q.diag().lastStorageError == 2 && q.diag().lastAnyError == 2);
+    assert(std::string(q.diag().lastErrorClass) == "persist/data/fingerprint_version");
+    assert(std::string(q.diag().lastMissingClass) == "persist/data/fingerprint_version");
+    assert(logs.size() == 3);
+
+    // Rate-limit listener error logs without losing exact counters, and ensure 0xc never clobbers storageError_.
+    q.storageError_ = 13;
+    q.diag_.lastStorageError = 13;
+    q.diag_.lastErrorClass = "data/vendor_de/0/fpdata/gf_other";
+    q.runDiag_.lastStorageError = 13;
+    q.runDiag_.lastErrorClass = "data/vendor_de/0/fpdata/gf_other";
+    for (unsigned i = 0; i < 20; ++i)
+        q.recordListenerDiag(false, Qtee::kGpfsMissingOp, Qtee::kMissingError, "op-0xc");
+    assert(q.storageError_ == 13 && q.diag().lastStorageError == 13);
+    assert(std::string(q.diag().lastErrorClass) == "data/vendor_de/0/fpdata/gf_other");
+    assert(q.diag().gpfsMissing == 21 && q.diag().gpfsCalls == 22);
+    assert(q.diag().diagLogs == Qtee::kDiagLogLimit && q.diag().diagSuppressed == 7);
+    assert(logs.size() == Qtee::kDiagLogLimit);
+
+    // Sanitized GoodixCall refusal summary never exposes remaining[0x38], payload bytes, or raw PA.
+    logs.clear();
+    q.controllerReady_ = true;
+    q.controller_ = 5;
+    q.runDiag_.callbacks = 4;
+    q.runDiag_.fsCalls = 1;
+    q.runDiag_.gpfsCalls = 2;
+    q.runDiag_.gpfsMissing = 1;
+    q.runDiag_.lastGpfsOp = 0xc;
+    q.runDiag_.lastAnyError = 2;
+    q.runDiag_.lastErrorClass = "data/vendor_de/0/fpdata/gf_other";
+    q.runDiag_.lastMissingClass = "persist/data/fingerprint_version";
+    constexpr char kRemSecret[] = "REMAINING_SECRET_TOKEN_NEVER_LOG_0123456789abcdef";
+    static_assert(sizeof(kRemSecret) <= sizeof(refusalSentinel));
+    memset(refusalSentinel, 0xaa, sizeof(refusalSentinel));
+    memcpy(refusalSentinel, kRemSecret, sizeof(kRemSecret));
+    std::vector<uint8_t> input(wire::goodixPayloadSize(1000), 'Z');
+    memcpy(input.data(), "PAYLOAD_SECRET_TOKEN", 20);
+    PianoFpSendRequestData req = {};
+    PianoFpSendResponse resp = {};
+    req.command = 1000;
+    req.payloadBytes = uint32_t(input.size());
+    req.payloadInAddress = req.payloadOutAddress = reinterpret_cast<uintptr_t>(input.data());
+    scriptRefusal = true;
+    refusalCmdStatus = 0;
+    refusalValue = -1;
+    // Call logRefusal directly with populated runDiag_ (Qtee::run in this harness preserves runDiag_).
+    assert(q.send(req, resp, nullptr) == kIOReturnSuccess);
+    assert(resp.commandStatus == 0 && resp.refusalStatus == -1 && resp.payloadBytes == 0);
+    assert(resp.responseBytes == wire::kGoodixResponseBytes);
+    assert(memcmp(resp.remaining, refusalSentinel, sizeof(refusalSentinel)) == 0);
+    assert(logs.size() == 1);
+    const auto &line = logs[0];
+    assert(line.find("GoodixCall refusal cmd=1000 payload=640 reqOut=128 resp=64 status=0 refusal=-1") != std::string::npos);
+    assert(line.find("cb=4 fs=1 gpfs=2 gpfsMissing=1 lastGpfsOp=0xc storageErr=13 lastErr=2") != std::string::npos);
+    assert(line.find("errClass=data/vendor_de/0/fpdata/gf_other") != std::string::npos);
+    assert(line.find("missingClass=persist/data/fingerprint_version") != std::string::npos);
+    assert(line.find("payloadClass=low32 cap=516096 suppressed=7") != std::string::npos);
+    assert(line.find("REMAINING_SECRET") == std::string::npos);
+    assert(line.find("PAYLOAD_SECRET") == std::string::npos);
+    assert(line.find("aaaa") == std::string::npos && line.find("5a5a") == std::string::npos);
+    assert(line.find("e3800000") == std::string::npos && line.find("ZZZZ") == std::string::npos);
+    assert(q.diag().lastRefusalCmd == 1000 && q.diag().lastRefusalStatus == -1);
+    assert(q.diag().lastRefusalCb == 4 && q.diag().lastRefusalGpfs == 2 && q.diag().lastRefusalGpfsMissing == 1);
+
+    // Rate-limit refusal logs while still updating latest refusal metadata.
+    for (unsigned i = 0; i < 20; ++i) {
+        refusalValue = -int32_t(i + 2);
+        assert(q.send(req, resp, nullptr) == kIOReturnSuccess);
+    }
+    assert(logs.size() == Qtee::kDiagLogLimit);
+    assert(q.diag().refusalLogs == Qtee::kDiagLogLimit && q.diag().refusalSuppressed == 5);
+    assert(q.diag().lastRefusalStatus == -21);
+    scriptRefusal = false;
+    q.shutdown();
+    q.releasePreallocatedTaBuffer();
+    assert(q.payloadClass() == AddrClass::Unallocated && q.payloadCapacity() == 0);
+}
+
 } // namespace pianofp
 
 int main() {
     pianofp::testSlots();
+    pianofp::testDiagnostics();
     puts("PianoFingerprint QTEE slot recycling: PASS");
 }
