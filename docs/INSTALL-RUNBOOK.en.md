@@ -124,7 +124,7 @@ First check identity, GPT, live FDT and disk sectors. For an existing upgrade co
 
 If the RAM UI stalls, first check whether ACM has taken control. Keep `/run/installer-setup.log` local. A scan establishes radio operation only. Network readiness also requires DHCP, DNS and [clock verification](ARCHITECTURE.en.md#ram-installer). Preserve `/run/installer/clock-unconfirmed` and keep TLS checks enabled.
 
-For an optional HTTP proxy, enable LAN sharing on the PC and enter its LAN address and port in the Wi-Fi screen as `host:port` (for example, `192.168.1.2:7890`). Leave it blank for a direct connection. SOCKS and proxy authentication are unsupported. Clock sync tries `www.apple.com.cn` first and falls back to `github.com` if the initial request fails. The installer verifies all six embedded prebuilt files locally. An incomplete or damaged bundle stops installation. Only images without the bundle fetch these files from GitHub.
+For an optional HTTP proxy, enable LAN sharing on the PC and enter its LAN address and port in the Wi-Fi screen as `host:port` (for example, `192.168.1.2:7890`). Leave it blank for a direct connection. SOCKS and proxy authentication are unsupported. Clock sync tries `www.apple.com.cn` first. If that fails, images with embedded components try `www.apple.com` and other images try `github.com`. The installer verifies all six embedded prebuilt files locally. An incomplete or damaged bundle stops installation. Only images without the bundle fetch these files from GitHub.
 
 ```sh
 python3 tools/install inspect --serial "$SERIAL" --bundle "$BUNDLE" --work "$WORK"
@@ -143,6 +143,8 @@ Keep Android/Linux reinstall
 ```bash
 python3 tools/install install --serial "$SERIAL" --bundle "$BUNDLE" --work "$WORK" --layout "$LAYOUT" "${linux_args[@]}" --android-gib "$ANDROID_GIB" --keep-android-linux --android-backup "$WORK/backup/android"
 ```
+
+A clean install skips the boot-menu installer when the embedded bundle verifies or when the optional download cannot connect. Resuming an interrupted install may still require GitHub. If the tablet reports a skip, continue checking macOS and Android A. Expect no “Install and update” entry. The owner can boot the verified image from a PC with `fastboot boot installer.img` or add the entry with `update-installer` once GitHub is reachable. Stop on HTTP errors, interrupted transfers or any certificate, manifest or SHA-256 error.
 
 ### Phase 4 · Existing system update
 

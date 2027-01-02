@@ -83,7 +83,7 @@
 - **显示和触控**　保持时钟、电源域和稳压器开启，先加载 ADC、PDR 和 GLINK 等依赖，使 MSM 能绑定 DP 桥并接管内屏。`init` 最多等待 50 × 100 ms。若 `/dev/fb0` 在交接时短暂消失，`installer-ui` 仅对 `ENOENT`、`ENODEV` 或 `ENXIO` 再试最多 50 次，每次间隔 100 ms。面板启用后，`thp-touch` 向 UI 提供触点。
 - **无线**　校验机主固件后，`installer-net` 依次加载 `phy-qcom-qmp-pcie`、PCIe 供电及其余依赖，再启动 `ath12k` 和 `ath12k_wifi7`。BOE 样机已完成扫描。
 - **时钟**　`nvmem_qcom-spmi-sdam.ko` 为重启模式和 `rtc-pm8xxx.ko` 共用。最多等待 2 秒后只读 `/sys/class/rtc/rtc0/since_epoch`。仅将 `CLOCK_FLOOR` 至 2100 年元旦 UTC 之前的值同步到 RAM 系统时钟，不写 RTC。下限取提交时间与 2026-01-01 UTC 的较晚者。
-- **联网校时**　DHCP 和 DNS 就绪后优先向 `https://www.apple.com.cn/` 发送 HEAD，首次请求失败才尝试 `https://github.com/`。复核使用提供临时时间的同一主机。每次请求均以 `NoRedirectHandler` 拒绝跳转，要求带时区的 `Date` ≥ 下限，`Age` 在 0–3600 秒内且校正后早于 2100 年。时钟已达下限且无待确认标记时只用默认 TLS，偏差超过一天则拒绝，超过 60 秒且在一天内才校正。
+- **联网校时**　DHCP 和 DNS 就绪后优先向 `https://www.apple.com.cn/` 发送 HEAD，首次请求失败后，内置组件的镜像尝试 `https://www.apple.com/`，其他镜像尝试 `https://github.com/`。复核使用提供临时时间的同一主机。每次请求均以 `NoRedirectHandler` 拒绝跳转，要求带时区的 `Date` ≥ 下限，`Age` 在 0–3600 秒内且校正后早于 2100 年。时钟已达下限且无待确认标记时只用默认 TLS，偏差超过一天则拒绝，超过 60 秒且在一天内才校正。
 - **初始时间为 1970 年或上次未确认**　仅当时钟低于下限或存在 `/run/installer/clock-unconfirmed` 时，第一阶段用 `X509_V_FLAG_NO_CHECK_TIME` 暂缓证书有效期检查，仍验证 CA 链和主机名。临时设时前写标记，第二阶段用全新的默认 TLS 上下文复核，误差不超过 60 秒才清标记并允许网络就绪。失败时保留标记，按单调时钟补偿原时间，目标仍低于下限才尝试回滚。BOE 真机由 RTC 同步，1970 年起步的在线下载只在主机和虚拟环境中测试。
 
 ### 临时启动

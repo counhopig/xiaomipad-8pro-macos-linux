@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
+import errno
 import hashlib
 import json
 import os
@@ -10,7 +11,10 @@ from pathlib import Path
 import re
 import runpy
 import shutil
+import socket
+import ssl
 import subprocess
+import urllib.error
 import urllib.request
 import uuid
 
@@ -86,9 +90,29 @@ def parse_version(text):
     return (*map(int, core.split('.')), ('dev', 'alpha', 'beta', 'rc', None).index(stage), number)
 
 
+class ReleaseUnavailable(urllib.error.URLError):
+    pass
+
+
+def open_release(request, timeout):
+    # Only connection failures before urlopen returns qualify. Body reads and local I/O stay strict.
+    try:
+        return urllib.request.urlopen(request, timeout=timeout)
+    except urllib.error.HTTPError:
+        raise
+    except OSError as error:
+        cause = error.reason if isinstance(error, urllib.error.URLError) else error
+        if isinstance(cause, ssl.SSLError):
+            raise
+        if (isinstance(cause, (socket.gaierror, TimeoutError, ConnectionRefusedError, ConnectionResetError))
+                or isinstance(cause, OSError) and cause.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH)):
+            raise ReleaseUnavailable(cause) from error
+        raise
+
+
 def release_bytes(url, limit):
     request = urllib.request.Request(url, headers={'User-Agent': 'xiaomipad-8pro-macos-linux'})
-    with urllib.request.urlopen(request, timeout=RELEASE_TIMEOUT) as response:
+    with open_release(request, timeout=RELEASE_TIMEOUT) as response:
         need(response.url.startswith('https://'), 'Insecure release redirect')
         raw = response.read(limit + 1)
     need(0 < len(raw) <= limit, 'Invalid release metadata length')
@@ -183,6 +207,9 @@ class Events:
 
     def step(self, name):
         pass
+
+    def installer_deferred(self):
+        print('Skipped the boot-menu installer. On a PC use fastboot boot installer.img.')
 
     def transferred(self, name, done, total):
         pass
@@ -314,6 +341,7 @@ class TabletInstaller(main.Installer):
         self.model = {'name': 'Xiaomi Pad 8 Pro'}
         self.mode, self.saved = mode, {}
         self.resuming_update = False
+        self.environment_deferred = False
         self.environment = self.boot_target = self.target_sha = None
         self.update_downloads = update_downloads
         self._parent = Path(work) if work is not None else None
@@ -871,8 +899,19 @@ class TabletInstaller(main.Installer):
                 menu = root / main.MENU
                 provision = not menu.is_file() or not main.menu_config.installer_directory(menu.read_text())
         if provision:
-            release = latest_release(version=(REPO / 'VERSION').read_text().strip())
-            self.environment = self.fetch_environment(release, 'check')
+            fresh = self.mode == 'install' and not self.saved
+            self.environment_deferred = fresh and self.assembly()['embedded_sums'](self.sums)
+            if not self.environment_deferred:
+                version = (REPO / 'VERSION').read_text().strip()
+                try:
+                    release = latest_release(version=version)
+                    self.environment = self.fetch_environment(release, 'check')
+                except ReleaseUnavailable:
+                    if not fresh:
+                        raise
+                    self.environment_deferred = True
+            if self.environment_deferred:
+                self.events.installer_deferred()
         self.ready_to_write()
         self.channel.run('blockdev --setrw ' + CFG['disk'])
         self.partition()
@@ -935,10 +974,13 @@ class TabletInstaller(main.Installer):
             menu = (root / main.MENU).read_text()
             systems = LAYOUT_SYSTEMS[self.args.layout]
             need(set(main.menu_config.parse_unixnu_toml(menu)['systems']) == set(systems), 'Unexpected boot menu')
-            _, _, pin, version = self.environment
-            need(main.menu_config.installer_directory(menu) == f'EFI/installer/{version}-{pin}',
-                 'Wrong installer generation')
-            subprocess.run([SELF_IMAGE, root, '--manifest-sha256', pin], check=True)
+            directory = main.menu_config.installer_directory(menu)
+            if self.environment_deferred:
+                need(directory is None, 'Unexpected installer entry')
+            else:
+                _, _, pin, version = self.environment
+                need(directory == f'EFI/installer/{version}-{pin}', 'Wrong installer generation')
+                subprocess.run([SELF_IMAGE, root, '--manifest-sha256', pin], check=True)
             loaders = ['EFI/UniXNU/UniXNU.efi']
             if 'linux' in systems:
                 loaders.append('EFI/UniXNU/Ext4Dxe.efi')
@@ -984,7 +1026,7 @@ class TabletInstaller(main.Installer):
         with self.create_file(RELEASE_MANIFEST) as stream:
             stream.write(release['manifest'])
         target = Path(f'/proc/self/fd/{self._scratch.fd}') / image.name if self._scratch else image
-        assembly['download'](release['image_url'], target, progress, check, spec['size'])
+        assembly['download'](release['image_url'], target, progress, check, spec['size'], opener=open_release)
         need(not self._scratch or self._scratch.owned(), 'Installer scratch replaced')
         return image, manifest, pin, version
 

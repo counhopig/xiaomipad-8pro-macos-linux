@@ -9,11 +9,14 @@ from pathlib import Path
 import runpy
 import shlex
 import shutil
+import socket
+import ssl
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from unittest.mock import Mock, patch
 
 REPO = Path(__file__).resolve().parents[2]
@@ -612,7 +615,7 @@ class Tablet(unittest.TestCase):
                 writable.append(write)
             return nullcontext(esp)
 
-        def download(url, path, progress, check, size):
+        def download(url, path, progress, check, size, *, opener):
             path.write_bytes(files['installer.img'])
             check(path)
 
@@ -788,6 +791,7 @@ class StockBoot(unittest.TestCase):
         self.enterContext(patch.object(os, 'sync'))
         self.mark = self.enterContext(patch.object(tablet.main.boot_slot, 'request', return_value=True))
         self.enterContext(patch.object(tablet, 'SELF_IMAGE', publisher.SCRIPT))
+        self.lookup = tablet.latest_release
         self.latest = self.enterContext(patch.object(tablet, 'latest_release', return_value=self.release))
         self.stage0 = self.fw.stage0_bytes
         self.uefi = self.fw.uefi_esp_bytes
@@ -836,7 +840,7 @@ class StockBoot(unittest.TestCase):
         app.power = lambda: (70, True)
         return app
 
-    def download(self, url, path, progress, check, size):
+    def download(self, url, path, progress, check, size, *, opener):
         self.assertEqual(url, self.release['image_url'])
         path.write_bytes(self.environment)
         check(path)
@@ -867,7 +871,7 @@ class StockBoot(unittest.TestCase):
         assembly['bind_scan'](out / 'esp', record)
         return dict(files=files, version=record, esp=out / 'esp')
 
-    def check_esp(self):
+    def check_esp(self, deferred=False):
         backup = self.esp / 'EFI/piano-installer/backup'
         self.assertEqual((backup / 'gpt.bin').read_bytes(), b'fixture-gpt-backup')
         record = json.loads((backup / 'backup.json').read_bytes())
@@ -882,6 +886,11 @@ class StockBoot(unittest.TestCase):
         self.assertEqual((self.esp / tablet.sensors.PACK).read_bytes(), host.VALID_PACK)
         menu = (self.esp / tablet.main.MENU).read_text()
         selected = tablet.main.menu_config.installer_directory(menu)
+        if deferred:
+            self.assertIsNone(selected)
+            self.assertFalse((self.esp / 'EFI/installer').exists())
+            self.assertFalse((self.esp / tablet.PENDING).exists())
+            return
         self.assertEqual(selected, f'EFI/installer/{self.version}-' + self.release['manifest_sha256'])
         for name, data in self.parts.items():
             self.assertEqual((self.esp / selected / name).read_bytes(), data)
@@ -920,6 +929,142 @@ class StockBoot(unittest.TestCase):
             self.assertRaises(CutPower, self.app.publish_backup, self.esp)
         self.assertIn('restore-android', self.app.modes(self.app.read_esp()))
         self.app.verify_backup(self.esp / tablet.BACKUP)
+
+    def offline_install(self):
+        self.app.events = Mock()
+        self.app.run(confirmed=True)
+        self.app.events.installer_deferred.assert_called_once()
+        self.check_esp(deferred=True)
+        self.assertEqual(self.boot.read_bytes(), self.fw.hooked_android_boot)
+        self.assertFalse((self.esp / tablet.STATE).exists())
+        self.mark.assert_called_once()
+
+    def test_fresh_embedded_zero_github_requests(self):
+        bundle = EmbeddedRelease()
+        self.addCleanup(bundle.doCleanups)
+        bundle.setUp()
+        self.assertEqual(len(list(bundle.dist.iterdir())), 6)
+        self.module['preflight'] = Mock()
+        self.module['release_sums'] = assembly['release_sums']
+
+        def select(work, sums, progress):
+            files = assembly['boot_assets'](work, sums, progress)
+            # Replace the tiny hydrated boot inputs with the stock fixture's matching payloads.
+            files['stage0'].write_bytes(self.stage0)
+            files['uefi_esp'].write_bytes(self.uefi)
+            return files
+
+        self.assets.side_effect = select
+        self.latest.side_effect = self.lookup
+        self.offline_install()
+        self.assets.assert_called_once()
+        self.latest.assert_not_called()
+        bundle.net.assert_not_called()
+
+    def test_fresh_dns_failure(self):
+        self.latest.side_effect = self.lookup
+        with patch('urllib.request.urlopen', side_effect=urllib.error.URLError(socket.gaierror())):
+            self.offline_install()
+
+    def test_fresh_image_connect_timeout(self):
+        self.module['download'] = assembly['download']
+        with patch('urllib.request.urlopen', side_effect=TimeoutError()):
+            self.offline_install()
+
+    def assert_stock(self):
+        self.assertEqual(validate(self.shell.table), 'stock')
+        self.assertEqual(self.boot.read_bytes(), self.images['boot_a'])
+        self.assemble.assert_not_called()
+        self.mark.assert_not_called()
+
+    def test_fresh_http_errors_stop_before_partition(self):
+        self.latest.side_effect = self.lookup
+        self.module['download'] = assembly['download']
+        assets = [dict(name=name, browser_download_url=f'{tablet.ASSETS}/v{self.version}/{name}',
+                       digest='sha256:' + digest) for name, digest in (
+                           ('PREBUILT-SHA256SUMS', sha(b'index')), ('installer.img', self.release['sha256']),
+                           (tablet.RELEASE_MANIFEST, self.release['manifest_sha256']))]
+        api = json.dumps(dict(tag_name='v' + self.version, assets=assets)).encode()
+        for code in (404, 503):
+            for step in range(3):
+                replies = [io.BytesIO(body) for body in [api, self.release['manifest']][:step]]
+                for reply in replies:
+                    reply.url = 'https://github.com/'
+                replies.append(urllib.error.HTTPError('https://github.com/', code, 'failed', {}, None))
+                self.addCleanup(replies[-1].close)
+                with self.subTest(code=code, step=step), patch('urllib.request.urlopen', side_effect=replies) as net:
+                    self.assertRaises(urllib.error.HTTPError, self.installer('install').run, confirmed=True)
+                    self.assertEqual(net.call_count, step + 1)
+                    self.assert_stock()
+
+    def test_fresh_interrupted_image_stops_before_partition(self):
+        self.module['download'] = assembly['download']
+        for end, error in [(ConnectionResetError(), ConnectionResetError), (b'', ValueError)]:
+            reply = io.BytesIO()
+            reply.status, reply.url = 200, self.release['image_url']
+            reply.read = Mock(side_effect=[self.environment[:100], end])
+            with self.subTest(end=end), patch('urllib.request.urlopen', return_value=reply):
+                self.assertRaises(error, self.installer('install').run, confirmed=True)
+                self.assertEqual(reply.read.call_count, 2)
+                self.assert_stock()
+
+    def test_fresh_local_manifest_timeout_stops_before_partition(self):
+        with patch.object(self.app, 'create_file', side_effect=TimeoutError()) as create:
+            self.assertRaises(TimeoutError, self.app.run, confirmed=True)
+            create.assert_called_once_with(tablet.RELEASE_MANIFEST)
+        self.assert_stock()
+
+    def test_installer_update_timeout_still_stops(self):
+        app = self.installer('update-installer')
+        app.target_release = self.release
+        app.current = {'boot_a': dict(bytes=len(self.environment))}
+        self.module['download'] = assembly['download']
+        app.ready_to_write = Mock()
+        with patch('urllib.request.urlopen', side_effect=TimeoutError()):
+            self.assertRaises(tablet.ReleaseUnavailable, app.update_installer)
+        app.ready_to_write.assert_not_called()
+
+    def test_fresh_invalid_release_stops_before_partition(self):
+        for error in (urllib.error.URLError(ssl.SSLCertVerificationError()), urllib.error.URLError('unknown'),
+                      PermissionError(), InterruptedError()):
+            with self.subTest(error=error):
+                self.latest.side_effect = self.lookup
+                with patch('urllib.request.urlopen', side_effect=error):
+                    self.assertRaises(type(error), self.installer('install').run, confirmed=True)
+        self.latest.side_effect = None
+        for release in (None, dict(self.release, manifest=b'{}'),
+                        dict(self.release, manifest=b'{}', manifest_sha256=sha(b'{}'))):
+            self.latest.return_value = release
+            self.assertRaises(ValueError, self.installer('install').run, confirmed=True)
+        self.latest.return_value = self.release
+        self.environment = b'X' + self.environment[1:]
+        self.assertRaisesRegex(ValueError, 'Unverified installer image', self.app.run, confirmed=True)
+        self.assert_stock()
+
+    def test_offline_first_hook_still_checks_esp(self):
+        self.latest.side_effect = self.lookup
+        self.enterContext(patch('urllib.request.urlopen', side_effect=TimeoutError()))
+        commit = self.app.commit_first_hook
+
+        def corrupt(tree):
+            for rel in (tablet.BACKUP + '/gpt.bin', tablet.BOOT, 'EFI/UniXNU/UniXNU.efi',
+                        tablet.VERSION, tablet.main.MENU):
+                path = self.esp / rel
+                original = path.read_bytes()
+                with self.subTest(rel=rel):
+                    path.write_bytes(b'corrupt')
+                    self.assertRaises(ValueError, commit, tree)
+                    path.write_bytes(original)
+            menu = self.esp / tablet.main.MENU
+            menu.write_text(tablet.main.menu_config.set_installer(
+                menu.read_text(), f'EFI/installer/{self.version}-' + self.release['manifest_sha256']))
+            commit(tree)
+
+        self.app.commit_first_hook = corrupt
+        self.assertRaisesRegex(ValueError, 'Unexpected installer', self.app.run, confirmed=True)
+        self.assertEqual(self.boot.read_bytes(), self.images['boot_a'])
+        self.mark.assert_not_called()
+        self.assertRaises(tablet.ReleaseUnavailable, self.installer('install').run, confirmed=True)
 
     def test_fresh_stock_commits_before_one_verified_boot_write(self):
         def before_write():
@@ -1170,7 +1315,7 @@ class Scratch(unittest.TestCase):
         app = tablet.TabletInstaller('install', work=caller, shell=Mock())
         app.connect = lambda: link.symlink_to(target)
         app.prepare = app.ready_to_write = Mock()
-        app.assembly_module = dict(release_sums=Mock(), assemble=Mock())
+        app.assembly_module = dict(assembly, release_sums=Mock(), assemble=Mock())
         app.preflight_hook = app.partition = Mock()
         app.installed_layout = Mock(return_value=False)
         app.fetch_environment = Mock()

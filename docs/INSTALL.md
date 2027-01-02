@@ -59,11 +59,13 @@ fastboot -s "$SERIAL" boot installer.img
 
 全新安装会改 GPT、格式化 ESP、保存恢复文件和进度、擦除数据，在 `macos` 暂存下载并直接组装 APFS，最后写存储头。可复用匹配的中断下载。安装器会核验 ESP，首次可为原厂 v4 `boot_a` 接入引导并写入、回读。安装后分开验证 macOS 冷启动、Android A 完整启动和槽位状态。
 
+**可选的启动菜单安装器。** 全新安装时，内置组件校验通过后直接跳过菜单副本，不访问 GitHub。其他版本仍需从 GitHub 下载组件，仅在无法建立连接时跳过菜单副本。进度页会提示已跳过。中断后继续安装可能仍需访问 GitHub。macOS 继续安装，启动菜单中不会出现「安装与更新」。请在电脑上保留已核验的镜像，随时可用 `fastboot boot installer.img` 临时启动。能直连或通过代理访问 GitHub 后，可按下文用 `update-installer` 补装。HTTP 错误、传输中断或证书、清单、摘要校验失败均会中止安装。
+
 失败时保存日志和进度，禁止递归 `chmod`。见[安装器架构](ARCHITECTURE.md#ram-安装器)。
 
 **本机材料**　安装器校验缓存或只读采集 `super` 中的 `vendor_a`、`odm_a` 及 `modem_a`、`bluetooth_a` 的 17 项固件。已知固件配置包括 `OS3.0.303.0.WPYCNXM` 和 `OS4.0.6.0.XPYCN`。后续 OTA 须通过[路径、格式和大小检查](BUILD.md#输入)。无线板文件按设备硬件地区选择，与界面中的系统地区无关。校准使用 `persist`、SoC 属性和 ROM 配置。本机安装需要已绑定的传感器包或经校验的实时 ROM 归档，冲突时转主机。不要上传原厂数据。
 
-**时钟和下载**　安装器尝试只读同步 PMIC RTC。若系统时间早于 `CLOCK_FLOOR` 或上次校时尚未确认，联网后须先完成[两阶段 HTTPS 校时](ARCHITECTURE.md#ram-安装器)。校时优先访问 `www.apple.com.cn`，首次请求失败才尝试 `github.com`。安装器在本地校验内置的六个预构建文件，缺失或损坏即停止安装。仅未内置整套文件的镜像会从 GitHub 下载这些文件。获取 ESP 安装器仍需访问 GitHub。不要绕过证书校验或手工删除 `/run/installer/clock-unconfirmed`。
+**时钟和下载**　安装器尝试只读同步 PMIC RTC。若系统时间早于 `CLOCK_FLOOR` 或上次校时尚未确认，联网后须先完成[两阶段 HTTPS 校时](ARCHITECTURE.md#ram-安装器)。校时优先访问 `www.apple.com.cn`。首次请求失败后，内置组件的镜像尝试 `www.apple.com`，其他镜像尝试 `github.com`。安装器在本地校验内置的六个预构建文件，缺失或损坏即停止安装。仅未内置整套文件的镜像会从 GitHub 下载这些文件。获取 ESP 安装器仍需访问 GitHub。不要绕过证书校验或手工删除 `/run/installer/clock-unconfirmed`。
 
 ## 主机预览
 

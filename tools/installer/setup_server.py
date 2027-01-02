@@ -113,6 +113,7 @@ class Progress:
         self.started = {}
         self.samples = {}
         self.shown = 0
+        self.check_note = None
 
     def activate(self, name):
         if name not in self.state:
@@ -173,6 +174,9 @@ class Progress:
         for name in self.steps:
             state = self.state[name]
             step = dict(id=name, state=state)
+            # LVGL name_of displays literal labels for steps outside its translation table.
+            if name == 'check' and state == 'done' and self.check_note:
+                step['id'] = self.check_note
             if state != 'done':
                 # The running step at its measured rate, those not started at their nominal ones.
                 rate = self.rate(name) if state == 'active' else nominal_rate(name)
@@ -545,6 +549,12 @@ class Server(tablet.Events):
         self.mark()
         self.show_progress()
 
+    def installer_deferred(self):
+        super().installer_deferred()
+        self.progress.check_note = ('Boot-menu installer skipped.\nPC: fastboot boot installer.img'
+                                    if self.lang == 'en' else
+                                    '已跳过菜单安装器。\n电脑可用 fastboot boot installer.img')
+
     def transferred(self, name, done, total):
         if name == 'download' and self.network_change.is_set():
             return False   # ends the download
@@ -662,7 +672,6 @@ class Server(tablet.Events):
         if screen in ('host_busy', 'read_only', 'android_backup') or self.stopping:
             return
         if kind == 'lang':
-            # The interface switches by itself; the language goes into the log only.
             self.lang = action.get('value', self.lang)
             return
         if self.yield_to_host():
