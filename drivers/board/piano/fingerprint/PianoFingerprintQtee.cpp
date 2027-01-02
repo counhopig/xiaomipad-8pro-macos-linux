@@ -209,6 +209,21 @@ void Qtee::recordListenerDiag(bool isFs, uint32_t opcode, int32_t error, const c
     }
 }
 
+void Qtee::recordMapDiag(uint32_t op, int32_t result, MapClass cls, uint32_t pages) {
+    auto update = [&](Diag &d) {
+        d.lastMapOp = op;
+        d.lastMapResult = result;
+        d.lastMapClass = cls;
+        d.lastMapPages = pages;
+    };
+    update(diag_);
+    update(runDiag_);
+    if (result && allowDiagLog(diag_.diagLogs, diag_.diagSuppressed)) {
+        IOLog("PianoFingerprint: primordialMap fail op=0x%x res=%d class=%s pages=%u\n",
+              op, result, mapClassName(cls), pages);
+    }
+}
+
 void Qtee::logRefusal(uint32_t command, uint32_t payloadBytes, uint32_t reqOutBytes,
                       uint32_t responseBytes, uint32_t commandStatus, int32_t refusalStatus) {
     diag_.lastRefusalCmd = command;
@@ -224,15 +239,22 @@ void Qtee::logRefusal(uint32_t command, uint32_t payloadBytes, uint32_t reqOutBy
     diag_.lastRefusalRelease = runDiag_.releaseCalls;
     diag_.lastRefusalTime = runDiag_.timeCalls;
     diag_.lastRefusalUnknown = runDiag_.unknownCalls;
+    diag_.lastRefusalMapOp = runDiag_.lastMapOp;
+    diag_.lastRefusalMapResult = runDiag_.lastMapResult;
+    diag_.lastRefusalMapClass = runDiag_.lastMapClass;
+    diag_.lastRefusalMapPages = runDiag_.lastMapPages;
     if (!allowDiagLog(diag_.refusalLogs, diag_.refusalSuppressed)) return;
     IOLog("PianoFingerprint: GoodixCall refusal cmd=%u payload=%u reqOut=%u resp=%u "
           "status=%u refusal=%d cb=%u fs=%u gpfs=%u gpfsMissing=%u lastGpfsOp=0x%x "
-          "map=%u sleep=%u retain=%u release=%u time=%u unknown=%u "
+          "map=%u mapOp=0x%x mapRes=%d mapClass=%s mapPages=%u "
+          "sleep=%u retain=%u release=%u time=%u unknown=%u "
           "storageErr=%u lastErr=%u errClass=%s missingClass=%s payloadClass=%s cap=%u suppressed=%u\n",
           command, payloadBytes, reqOutBytes, responseBytes,
           commandStatus, refusalStatus, runDiag_.callbacks, runDiag_.fsCalls,
           runDiag_.gpfsCalls, runDiag_.gpfsMissing, runDiag_.lastGpfsOp,
-          runDiag_.primordialMap, runDiag_.primordialSleep, runDiag_.retainCalls,
+          runDiag_.primordialMap, runDiag_.lastMapOp, runDiag_.lastMapResult,
+          mapClassName(runDiag_.lastMapClass), runDiag_.lastMapPages,
+          runDiag_.primordialSleep, runDiag_.retainCalls,
           runDiag_.releaseCalls, runDiag_.timeCalls, runDiag_.unknownCalls,
           storageError_, runDiag_.lastAnyError,
           runDiag_.lastErrorClass ? runDiag_.lastErrorClass : "none",
@@ -477,20 +499,63 @@ int32_t Qtee::dispatch(const wire::Message &m) {
             if (ms) IOSleep(ms > 1000 ? 1000 : ms);
             return 0;
         }
-        if (op != 0 || counts != 0x1110 || m.size(0) < 20) return wire::kInvalid;
-        ++diag_.primordialMap; ++runDiag_.primordialMap;
-        auto *r = findObject(m.inObject(0), false);
-        if (!r || r->pinned || (r->retired && !r->objectRefs && !r->mapRefs) || r->mapRefs == UINT32_MAX)
+        if (op != 0) {
+            ++diag_.unknownCalls; ++runDiag_.unknownCalls;
+            if (allowDiagLog(diag_.diagLogs, diag_.diagSuppressed))
+                IOLog("PianoFingerprint: unknown primordial op=0x%x counts=0x%x unknown=%u\n",
+                      op, counts, diag_.unknownCalls);
             return wire::kInvalid;
+        }
+        ++diag_.primordialMap; ++runDiag_.primordialMap;
+        if (counts != 0x1110 || m.size(0) < 20) {
+            recordMapDiag(op, wire::kInvalid, MapClass::BadArg, 0);
+            return wire::kInvalid;
+        }
+        auto *r = findObject(m.inObject(0), false);
+        if (!r) {
+            recordMapDiag(op, wire::kInvalid, MapClass::NotFound, 0);
+            return wire::kInvalid;
+        }
+        const uint32_t pages = r->size ? ((r->size - 1u) >> 12) + 1u : 0u;
+        if (!r->size || r->pa > UINT64_MAX - r->size) {
+            recordMapDiag(op, wire::kInvalid, MapClass::BadArg, pages);
+            return wire::kInvalid;
+        }
+        if (r->pinned) {
+            recordMapDiag(op, wire::kInvalid, MapClass::Pinned, pages);
+            return wire::kInvalid;
+        }
+        if (r->retired && !r->objectRefs && !r->mapRefs) {
+            recordMapDiag(op, wire::kInvalid, MapClass::Retired, pages);
+            return wire::kInvalid;
+        }
+        if (r->mapRefs == UINT32_MAX) {
+            recordMapDiag(op, wire::kInvalid, MapClass::RefOverflow, pages);
+            return wire::kInvalid;
+        }
+        if (r->pa < 0x80000000ULL) {
+            recordMapDiag(op, wire::kInvalid, MapClass::MmioDenied, pages);
+            return wire::kInvalid;
+        }
         if (!r->mapping) {
             uint32_t id;
-            do { id = 0x80000000u | (0x1000u + (++mapSerial_ & 0xfffffu)); } while (findObject(id, true));
+            bool collides;
+            do {
+                id = 0x80000000u | (0x1000u + (++mapSerial_ & 0xfffffu));
+                collides = findObject(id, true) != nullptr;
+                for (const auto &listener : listeners_)
+                    if (listener.callback == id) collides = true;
+            } while (collides);
             r->mapping = id;
         }
         ++r->mapRefs;
         wire::mappingInfo(m.buffer(0), r->pa, r->size);
         m.setSize(0, 20);
         m.setOutObject(0, r->mapping);
+        const AddrClass ac = r->addrClass != AddrClass::Unallocated ? r->addrClass : addrClassFor(r->pa, r->size);
+        const MapClass mc = ac == AddrClass::Low32 ? MapClass::Low32 :
+                            (ac == AddrClass::High64 ? MapClass::High64 : MapClass::BadArg);
+        recordMapDiag(op, 0, mc, pages);
         return 0;
     }
 

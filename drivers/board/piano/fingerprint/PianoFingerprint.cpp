@@ -405,6 +405,10 @@ void PianoFingerprint::publishDiag() {
     setProperty("PianoFingerprintGpfsMissing", d.gpfsMissing, 32);
     setProperty("PianoFingerprintPathMissing", d.pathMissing, 32);
     setProperty("PianoFingerprintPrimordialMap", d.primordialMap, 32);
+    setProperty("PianoFingerprintLastMapOp", d.lastMapOp, 32);
+    setProperty("PianoFingerprintLastMapResult", uint32_t(d.lastMapResult), 32);
+    setProperty("PianoFingerprintLastMapClass", Qtee::mapClassName(d.lastMapClass));
+    setProperty("PianoFingerprintLastMapPages", d.lastMapPages, 32);
     setProperty("PianoFingerprintPrimordialSleep", d.primordialSleep, 32);
     setProperty("PianoFingerprintRetainCalls", d.retainCalls, 32);
     setProperty("PianoFingerprintReleaseCalls", d.releaseCalls, 32);
@@ -426,6 +430,10 @@ void PianoFingerprint::publishDiag() {
         setProperty("PianoFingerprintLastRefusalGpfsMissing", d.lastRefusalGpfsMissing, 32);
         setProperty("PianoFingerprintLastRefusalGpfsOp", d.lastRefusalGpfsOp, 32);
         setProperty("PianoFingerprintLastRefusalMap", d.lastRefusalMap, 32);
+        setProperty("PianoFingerprintLastRefusalMapOp", d.lastRefusalMapOp, 32);
+        setProperty("PianoFingerprintLastRefusalMapResult", uint32_t(d.lastRefusalMapResult), 32);
+        setProperty("PianoFingerprintLastRefusalMapClass", Qtee::mapClassName(d.lastRefusalMapClass));
+        setProperty("PianoFingerprintLastRefusalMapPages", d.lastRefusalMapPages, 32);
         setProperty("PianoFingerprintLastRefusalSleep", d.lastRefusalSleep, 32);
         setProperty("PianoFingerprintLastRefusalRetain", d.lastRefusalRetain, 32);
         setProperty("PianoFingerprintLastRefusalRelease", d.lastRefusalRelease, 32);

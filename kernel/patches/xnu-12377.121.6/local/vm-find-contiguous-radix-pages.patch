@@ -1,0 +1,369 @@
+From 5008d1182b2d5426c289d73a8a8f302f3e6e8dd9 Mon Sep 17 00:00:00 2001
+From: counhopig <counhopig@163.com>
+Date: Sat, 2 Jan 2027 22:14:42 +0800
+Subject: [PATCH] vm: search radix-tracked canonical pages in
+ vm_page_find_contiguous
+
+On arm64 systems whose linear vm_pages[] span starts above 4 GiB (such as
+16 GiB piano), DRAM adopted below gPhysBase by ml_adopt_outside_memory()
+is tracked in vm_pages_radix_root rather than vm_pages[]. Previously,
+vm_page_find_contiguous() only walked vm_page_get(0 .. vm_pages_count - 1)
+and immediately broke at page_idx 0 when max_pnum < vm_pages_first_pnum,
+causing IOBufferMemoryDescriptor::inTaskWithPhysicalMask(..., 0xfffff000ULL)
+and cpm_allocate() to fail with KERN_NO_SPACE even with over 1 GiB of
+contiguous sub-4 GiB adopted DRAM free.
+
+Add vm_page_find_contiguous_radix() to scan canonical radix-tree pages
+below vm_pages_first_pnum in ascending physical page order using the
+existing vm_pages_radix_next() / vm_page_find_canonical() helpers,
+preserving alignment (pnum_mask), upper bound (max_pnum), free-reserve
+accounting, lock yielding without skipping the yielded page, relocation
+abort rollback, and wire/gobble accounting. Use a relaxed atomic load for
+vm_pages_radix_count. Dispatch directly when max_pnum < vm_pages_first_pnum
+with zone_gc_called=0, and pass the caller's zone_gc_called on fallback so
+a bounded search never runs more than two zone_gc cycles total.
+---
+ osfmk/vm/vm_resident.c | 313 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 313 insertions(+)
+
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index 36bb68e..8d72e7e 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -7901,6 +7901,306 @@ static unsigned int vm_page_find_contiguous_last_idx = 0, vm_page_lomem_find_con
+ int vm_page_find_contig_debug = 0;
+ #endif
+ 
++#if XNU_VM_HAS_LINEAR_PAGES_ARRAY
++/*
++ * Search canonical pages tracked in the radix tree below vm_pages_first_pnum
++ * (including DRAM adopted via ml_adopt_outside_memory()) for a contiguous,
++ * pnum_mask-aligned run at or below max_pnum. On systems whose linear
++ * vm_pages[] span starts above 4 GiB, vm_page_find_contiguous()'s linear walk
++ * breaks immediately at page_idx 0 and never visits those sub-4 GiB pages.
++ *
++ * Requirements:
++ *	- neither vm_page_queue_lock nor vm_page_queue_free_lock is held on entry
++ */
++static vm_page_t
++vm_page_find_contiguous_radix(
++	unsigned int    contig_pages,
++	ppnum_t         max_pnum,
++	ppnum_t         pnum_mask,
++	boolean_t       wire,
++	int             flags __unused,
++	int             zone_gc_called)
++{
++	vm_page_list_t  list = { };
++	ppnum_t         prevcontaddr = 0;
++	ppnum_t         start_pnum = 0;
++	ppnum_t         pnum = 0;
++	ppnum_t         resume_pnum = 0;
++	uint32_t        cursor = 0;
++	unsigned int    npages = 0, considered = 0, scanned = 0;
++	int             free_considered = 0, free_available = 0;
++	int             substitute_needed = 0;
++	int             yielded = 0, dumped_run = 0;
++	int             stolen_pages = 0, compressed_pages = 0;
++	kern_return_t   kr;
++
++	if (contig_pages == 0 ||
++	    os_atomic_load(&vm_pages_radix_count, relaxed) < contig_pages ||
++	    vm_pages_first_pnum <= pmap_first_pnum || max_pnum < pmap_first_pnum) {
++		return VM_PAGE_NULL;
++	}
++
++full_scan_again:
++#if MACH_ASSERT
++	vm_page_verify_free_lists();
++#endif
++	c_page_replacement_allowed_start();
++
++	vm_page_lock_queues();
++	vm_free_page_lock();
++
++	RESET_STATE_OF_RUN();
++	cursor = 0;
++	scanned = 0;
++	considered = 0;
++	free_available = (int)vm_page_free_count - (int)vm_page_free_reserved;
++
++rescan_radix:
++	while (npages < contig_pages) {
++		vm_page_t m = vm_pages_radix_next(&cursor, &pnum);
++		bool retried = false;
++
++		if (m == VM_PAGE_NULL || pnum > max_pnum) {
++			break;
++		}
++retry_page:
++		scanned++;
++		assert(vm_page_is_canonical(m));
++
++		if (npages == 0 && (pnum & pnum_mask) != 0) {
++			RESET_STATE_OF_RUN();
++		} else if (!vm_page_is_relocatable(m, VM_RELOCATE_REASON_CONTIGUOUS)) {
++			RESET_STATE_OF_RUN();
++		} else {
++			if (npages == 0 || pnum != prevcontaddr + 1) {
++				if ((pnum & pnum_mask) != 0) {
++					RESET_STATE_OF_RUN();
++					goto did_consider;
++				}
++				if (max_pnum - pnum < contig_pages - 1) {
++					RESET_STATE_OF_RUN();
++					break;
++				}
++				npages = 1;
++				start_pnum = pnum;
++				free_considered = 0;
++				substitute_needed = 0;
++			} else {
++				npages++;
++			}
++			prevcontaddr = pnum;
++
++			VM_PAGE_CHECK(m);
++			if (m->vmp_q_state == VM_PAGE_ON_FREE_Q) {
++				free_considered++;
++			} else {
++#if VM_PAGE_FIND_CONTIGUOUS_CAN_STEAL
++				if (m->vmp_pmapped || m->vmp_dirty || m->vmp_precious) {
++					substitute_needed++;
++				}
++#else
++				RESET_STATE_OF_RUN();
++#endif
++			}
++
++			if ((free_considered + substitute_needed) > free_available) {
++				RESET_STATE_OF_RUN();
++				if (!retried && free_available > 0 &&
++				    considered <= MAX_CONSIDERED_BEFORE_YIELD) {
++					retried = true;
++					considered++;
++					goto retry_page;
++				}
++			}
++		}
++did_consider:
++		if (considered > MAX_CONSIDERED_BEFORE_YIELD && npages <= 1) {
++			c_page_replacement_allowed_end();
++			vm_free_page_unlock();
++			vm_page_unlock_queues();
++
++			mutex_pause(0);
++
++			c_page_replacement_allowed_start();
++			vm_page_lock_queues();
++			vm_free_page_lock();
++
++			RESET_STATE_OF_RUN();
++			free_available = (int)vm_page_free_count - (int)vm_page_free_reserved;
++			considered = 0;
++			yielded++;
++			m = vm_page_find_canonical(pnum);
++			if (m == VM_PAGE_NULL) {
++				break;
++			}
++			retried = false;
++			goto retry_page;
++		}
++		considered++;
++	}
++
++	if (npages != contig_pages) {
++		vm_free_page_unlock();
++	} else {
++		vm_page_t m1 = VM_PAGE_NULL;
++		vm_object_t locked_object = VM_OBJECT_NULL;
++		bool abort_run = false;
++
++		for (unsigned int i = 0; i < contig_pages; i++) {
++			m1 = vm_page_find_canonical(start_pnum + i);
++
++			assert(m1 != VM_PAGE_NULL && vm_page_is_canonical(m1));
++#if !VM_PAGE_FIND_CONTIGUOUS_CAN_STEAL
++			assert(m1->vmp_q_state == VM_PAGE_ON_FREE_Q);
++#endif
++			if (m1->vmp_q_state == VM_PAGE_ON_FREE_Q) {
++				vm_page_free_queue_steal(VM_PAGE_GRAB_OPTIONS_NONE, m1);
++			}
++		}
++		vm_free_page_unlock();
++
++		for (unsigned int i = contig_pages; i > 0; i--) {
++			ppnum_t cur_pnum = start_pnum + i - 1;
++			m1 = vm_page_find_canonical(cur_pnum);
++
++			assert(m1 != VM_PAGE_NULL && vm_page_is_canonical(m1));
++			if (m1->vmp_object == 0) {
++				assert(m1->vmp_q_state == VM_PAGE_NOT_ON_Q);
++				assert(m1->vmp_offset == (vm_object_offset_t)-1);
++				assert(m1->vmp_busy);
++				assert(!m1->vmp_wanted);
++				assert(!m1->vmp_laundry);
++			} else {
++				if (abort_run) {
++					continue;
++				}
++				assert(m1->vmp_q_state != VM_PAGE_NOT_ON_Q);
++				vm_object_t object = VM_PAGE_OBJECT(m1);
++
++				if (object != locked_object) {
++					if (locked_object) {
++						vm_object_unlock(locked_object);
++						locked_object = VM_OBJECT_NULL;
++					}
++					if (vm_object_lock_try(object)) {
++						locked_object = object;
++					} else {
++						resume_pnum = cur_pnum + 1;
++						abort_run = true;
++						continue;
++					}
++				}
++				kr = vm_page_relocate(m1, &compressed_pages,
++				    VM_RELOCATE_REASON_CONTIGUOUS, NULL);
++				if (kr != KERN_SUCCESS) {
++					if (locked_object) {
++						vm_object_unlock(locked_object);
++						locked_object = VM_OBJECT_NULL;
++					}
++					resume_pnum = cur_pnum + 1;
++					abort_run = true;
++					continue;
++				}
++				stolen_pages++;
++			}
++
++			if (m1->vmp_q_state != VM_PAGE_USED_BY_COMPRESSOR) {
++				vm_page_assign_special_state(m1, VM_PAGE_SPECIAL_Q_BG);
++			}
++			VM_PAGE_ZERO_PAGEQ_ENTRY(m1);
++			vm_page_list_push(&list, m1);
++		}
++		if (locked_object) {
++			vm_object_unlock(locked_object);
++			locked_object = VM_OBJECT_NULL;
++		}
++		if (abort_run) {
++			if (list.vmpl_count) {
++				vm_page_unlock_queues();
++				vm_page_free_list(list.vmpl_head, FALSE);
++				vm_page_lock_queues();
++				list = (vm_page_list_t){ };
++			}
++			dumped_run++;
++			if (resume_pnum > max_pnum || resume_pnum >= vm_pages_first_pnum ||
++			    resume_pnum < pmap_first_pnum) {
++				goto done_scanning;
++			}
++			cursor = resume_pnum - pmap_first_pnum;
++			vm_free_page_lock();
++			free_available = (int)vm_page_free_count - (int)vm_page_free_reserved;
++			RESET_STATE_OF_RUN();
++			goto rescan_radix;
++		}
++#if HAS_MTE
++		else if (list.vmpl_has_tagged) {
++			const unified_page_list_t pmap_batch_list = {
++				.page_slist = list.vmpl_head,
++				.type = UNIFIED_PAGE_LIST_TYPE_VM_PAGE_LIST,
++			};
++
++			vm_page_unlock_queues();
++			pmap_unmake_tagged_pages(&pmap_batch_list);
++			vm_free_page_lock();
++			vm_page_list_foreach(m1, list) {
++				if (m1->vmp_using_mte) {
++					ppnum_t tagged_pnum = VM_PAGE_GET_PHYS_PAGE(m1);
++
++					m1->vmp_using_mte = false;
++					mteinfo_covered_page_clear_tagged(tagged_pnum);
++				}
++			}
++			list.vmpl_has_tagged = false;
++			list.vmpl_has_untagged = true;
++			vm_free_page_unlock();
++			vm_page_lock_queues();
++		}
++#endif /* HAS_MTE */
++
++		vm_page_list_foreach(m1, list) {
++			assert(m1->vmp_q_state == VM_PAGE_NOT_ON_Q);
++			assert(m1->vmp_wire_count == 0);
++			if (wire == TRUE) {
++				m1->vmp_wire_count++;
++				m1->vmp_q_state = VM_PAGE_IS_WIRED;
++#if HAS_MTE
++				if (m1->vmp_wire_count == 1) {
++					mteinfo_increment_wire_count(m1);
++				}
++#endif /* HAS_MTE */
++			} else {
++				m1->vmp_gobbled = TRUE;
++			}
++		}
++		if (wire == FALSE) {
++			vm_page_gobble_count += npages;
++		}
++		vm_page_wire_count += npages;
++		assert(vm_page_verify_contiguous(list.vmpl_head, npages));
++	}
++done_scanning:
++	c_page_replacement_allowed_end();
++	vm_page_unlock_queues();
++
++#if MACH_ASSERT
++	vm_page_verify_free_lists();
++#endif
++	if (list.vmpl_count == 0 && zone_gc_called < 2) {
++		printf("%s(num=%u,low=%u): found %u pages... scanned %u pages... yielded %d times... dumped run %d times... stole %d pages... stole %d compressed pages... wired count is %d\n",
++		    __func__, contig_pages, max_pnum, npages, scanned, yielded, dumped_run,
++		    stolen_pages, compressed_pages, vm_page_wire_count);
++		if (consider_buffer_cache_collect != NULL) {
++			(void)(*consider_buffer_cache_collect)(1);
++		}
++		zone_gc(zone_gc_called ? ZONE_GC_DRAIN : ZONE_GC_TRIM);
++		zone_gc_called++;
++		goto full_scan_again;
++	}
++
++	return list.vmpl_head;
++}
++#endif /* XNU_VM_HAS_LINEAR_PAGES_ARRAY */
++
+ static vm_page_t
+ vm_page_find_contiguous(
+ 	unsigned int    contig_pages,
+@@ -7934,6 +8234,12 @@ vm_page_find_contiguous(
+ 	if (contig_pages == 0) {
+ 		return VM_PAGE_NULL;
+ 	}
++#if XNU_VM_HAS_LINEAR_PAGES_ARRAY
++	if (max_pnum != 0 && max_pnum < vm_pages_first_pnum) {
++		return vm_page_find_contiguous_radix(contig_pages, max_pnum,
++		    pnum_mask, wire, flags, 0);
++	}
++#endif /* XNU_VM_HAS_LINEAR_PAGES_ARRAY */
+ 
+ full_scan_again:
+ 
+@@ -8411,6 +8717,13 @@ done_scanning:
+ 		printf("vm_page_find_contiguous: zone_gc called... wired count is %d\n", vm_page_wire_count);
+ 		goto full_scan_again;
+ 	}
++#if XNU_VM_HAS_LINEAR_PAGES_ARRAY
++	if (list.vmpl_count == 0 && max_pnum != 0 &&
++	    os_atomic_load(&vm_pages_radix_count, relaxed) >= contig_pages) {
++		return vm_page_find_contiguous_radix(contig_pages, max_pnum,
++		    pnum_mask, wire, flags, zone_gc_called);
++	}
++#endif /* XNU_VM_HAS_LINEAR_PAGES_ARRAY */
+ 
+ 	return list.vmpl_head;
+ }
+-- 
+2.98.0
+

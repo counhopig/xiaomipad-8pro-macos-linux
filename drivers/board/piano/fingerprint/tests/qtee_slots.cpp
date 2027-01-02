@@ -393,6 +393,10 @@ void testDiagnostics() {
     q.runDiag_.gpfsMissing = 1;
     q.runDiag_.lastGpfsOp = 0xc;
     q.runDiag_.primordialMap = 3;
+    q.runDiag_.lastMapOp = 0;
+    q.runDiag_.lastMapResult = 0;
+    q.runDiag_.lastMapClass = Qtee::MapClass::Low32;
+    q.runDiag_.lastMapPages = 1;
     q.runDiag_.primordialSleep = 1;
     q.runDiag_.retainCalls = 2;
     q.runDiag_.releaseCalls = 5;
@@ -424,7 +428,7 @@ void testDiagnostics() {
     const auto &line = logs[0];
     assert(line.find("GoodixCall refusal cmd=1000 payload=640 reqOut=128 resp=64 status=0 refusal=-1") != std::string::npos);
     assert(line.find("cb=4 fs=1 gpfs=2 gpfsMissing=1 lastGpfsOp=0xc") != std::string::npos);
-    assert(line.find("map=3 sleep=1 retain=2 release=5 time=4 unknown=6") != std::string::npos);
+    assert(line.find("map=3 mapOp=0x0 mapRes=0 mapClass=low32 mapPages=1 sleep=1 retain=2 release=5 time=4 unknown=6") != std::string::npos);
     assert(line.find("storageErr=13 lastErr=2") != std::string::npos);
     assert(line.find("errClass=data/vendor_de/0/fpdata/gf_other") != std::string::npos);
     assert(line.find("missingClass=persist/data/fingerprint_version") != std::string::npos);
@@ -436,6 +440,8 @@ void testDiagnostics() {
     assert(q.diag().lastRefusalCmd == 1000 && q.diag().lastRefusalStatus == -1);
     assert(q.diag().lastRefusalCb == 4 && q.diag().lastRefusalGpfs == 2 && q.diag().lastRefusalGpfsMissing == 1);
     assert(q.diag().lastRefusalMap == 3 && q.diag().lastRefusalSleep == 1);
+    assert(q.diag().lastRefusalMapOp == 0 && q.diag().lastRefusalMapResult == 0);
+    assert(q.diag().lastRefusalMapClass == Qtee::MapClass::Low32 && q.diag().lastRefusalMapPages == 1);
     assert(q.diag().lastRefusalRetain == 2 && q.diag().lastRefusalRelease == 5);
     assert(q.diag().lastRefusalTime == 4 && q.diag().lastRefusalUnknown == 6);
 

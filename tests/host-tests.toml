@@ -27,7 +27,7 @@ run = "python3 -m unittest discover -s tests/collection"
 
 [[test]]
 name = "piano-fingerprint"
-paths = ["drivers/board/piano/fingerprint/", "drivers/common/irq/Sm8750Irq.h", "drivers/common/include/Sm8750ExtraRam.h", "drivers/common/include/Sm8750Bio.h", "drivers/common/include/MesaWire.h"]
+paths = ["drivers/board/piano/fingerprint/", "drivers/common/irq/Sm8750Irq.h", "drivers/common/include/Sm8750ExtraRam.h", "drivers/common/include/Sm8750Bio.h", "drivers/common/include/MesaWire.h", "kernel/patches/xnu-12377.121.6/local/vm-find-contiguous-radix-pages.patch"]
 run = '''
 # Compile the production lock, power and wait methods against the host IOKit fixture.
 sed -n '/^constexpr uint32_t kPollIdlePeriodMs/,/^};/p
@@ -47,6 +47,27 @@ sed -n '/^bool Qtee::reserve(/,/^void Qtee::releaseRemote(/{ /releaseRemote/!p; 
         /^void Qtee::reap()/,/^}/p
         /^void Qtee::shutdown()/,/^}/p
         /^void Qtee::releasePreallocatedTaBuffer()/,/^}/p' "$fp/PianoFingerprintQtee.cpp" >> "$OUT/Qtee.inc"
+sed -n '/^int32_t Qtee::dispatch(/,/^}/p' "$fp/PianoFingerprintQtee.cpp" > "$OUT/QteeDispatch.inc"
+python3 - <<'PY' kernel/patches/xnu-12377.121.6/local/vm-find-contiguous-radix-pages.patch "$OUT/RadixContig.inc"
+import sys
+from pathlib import Path
+text = Path(sys.argv[1]).read_text()
+lines = text.splitlines()
+out, inside = [], False
+for line in lines:
+    if line.startswith('+#if XNU_VM_HAS_LINEAR_PAGES_ARRAY'):
+        inside = True
+    if inside and line.startswith('+'):
+        out.append(line[1:])
+        if line == '+#endif /* XNU_VM_HAS_LINEAR_PAGES_ARRAY */':
+            break
+assert out, 'failed to extract vm_page_find_contiguous_radix from patch'
+assert '+ \t' not in text
+assert 'pnum_mask, wire, flags, 0);' in text, 'direct dispatch must pass zone_gc_called=0'
+assert 'pnum_mask, wire, flags, zone_gc_called);' in text, 'fallback must propagate zone_gc_called'
+assert '\t\t\tgoto retry_page;' in '\n'.join(out), 'yield path must re-evaluate yielded page'
+Path(sys.argv[2]).write_text('\n'.join(out) + '\n')
+PY
 export CPLUS_INCLUDE_PATH="$OUT${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
 for test in drivers/board/piano/fingerprint/tests/*.cpp; do
     clang++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/include -Idrivers/common/irq "$test" -o "$OUT/t"

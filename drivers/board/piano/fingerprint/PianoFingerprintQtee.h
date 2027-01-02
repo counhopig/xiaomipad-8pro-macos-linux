@@ -12,6 +12,9 @@ namespace pianofp {
 class Qtee {
 public:
     enum class AddrClass : uint8_t { Unallocated, Low32, High64 };
+    enum class MapClass : uint8_t {
+        None, Low32, High64, MmioDenied, BadArg, NotFound, Pinned, Retired, RefOverflow
+    };
     enum class ReserveReason : uint8_t {
         NotTried, Ok, InUse, BadSize, NullAlloc, PrepareFail, BadExtent, Unaligned,
         SafeInvalid, SafeCarveout, SafeAboveLow32, SafeInXnu, SafeOutsideXnu,
@@ -21,11 +24,17 @@ public:
         uint32_t callbacks, fsCalls, gpfsCalls, gpfsMissing, pathMissing;
         uint32_t lastFsOp, lastGpfsOp, lastStorageError, lastAnyError;
         uint32_t timeCalls, primordialMap, primordialSleep, releaseCalls, retainCalls, unknownCalls;
+        uint32_t lastMapOp, lastMapPages;
+        int32_t lastMapResult;
+        MapClass lastMapClass;
         uint32_t diagLogs, diagSuppressed, refusalLogs, refusalSuppressed;
         uint32_t lastRefusalCmd, lastRefusalGoodix, lastRefusalCb, lastRefusalGpfs;
         uint32_t lastRefusalGpfsMissing, lastRefusalGpfsOp;
         uint32_t lastRefusalMap, lastRefusalSleep, lastRefusalRetain;
         uint32_t lastRefusalRelease, lastRefusalTime, lastRefusalUnknown;
+        uint32_t lastRefusalMapOp, lastRefusalMapPages;
+        int32_t lastRefusalMapResult;
+        MapClass lastRefusalMapClass;
         int32_t lastRefusalStatus;
         const char *lastErrorClass, *lastMissingClass;
     };
@@ -38,6 +47,19 @@ public:
     }
     static const char *addrClassName(AddrClass c) {
         return c == AddrClass::Low32 ? "low32" : c == AddrClass::High64 ? "high64" : "none";
+    }
+    static const char *mapClassName(MapClass c) {
+        switch (c) {
+            case MapClass::Low32: return "low32";
+            case MapClass::High64: return "high64";
+            case MapClass::MmioDenied: return "mmio-denied";
+            case MapClass::BadArg: return "bad-arg";
+            case MapClass::NotFound: return "not-found";
+            case MapClass::Pinned: return "pinned";
+            case MapClass::Retired: return "retired";
+            case MapClass::RefOverflow: return "ref-overflow";
+            default: return "none";
+        }
     }
     static const char *reserveReasonName(ReserveReason r) {
         switch (r) {
@@ -140,6 +162,7 @@ private:
     bool allocate(Region &, uint32_t size, Usage usage = Usage::Shared);
     bool reserve(Region &, uint32_t size, bool low);
     void recordListenerDiag(bool isFs, uint32_t opcode, int32_t error, const char *pathClass);
+    void recordMapDiag(uint32_t op, int32_t result, MapClass cls, uint32_t pages);
     void logRefusal(uint32_t command, uint32_t payloadBytes, uint32_t reqOutBytes,
                     uint32_t responseBytes, uint32_t commandStatus, int32_t refusalStatus);
     Region *makeObject(uint32_t size, Usage usage = Usage::Shared);
