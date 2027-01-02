@@ -179,6 +179,8 @@ After a transient bus fault, the driver first withdraws the charging request. If
 
 Sleep handover attempts to confirm bypass before raising ICL. PD allows up to 3 A or a 1500 mA fallback, SDP 500 mA and bypass at most 1500 mA. Keep sticky `mcaHandoverUnconfirmed` logs. HardwareDiag includes `chargePolicy` conditionally and `inhibitedBy` only for named inhibition. Idle `floorSync` checks the 100 mA baseline. `grouped-list` is diagnostic.
 
+For unlisted ADSP firmware, `ProfileSource` in `PianoChargePolicy` starts as `none` and remains at `State=idle`, `Reason=firmware` and `Supervised=0` while the probe is incomplete, `ambiguous`, errored or `os3-candidate` (only the OS4 property table is implemented). Only two consistent, error-free `os4-candidate` rounds on a fresh connected PD sink snapshot with an empty inbox promote the boot session to `probe-os4` and refresh UCSI to fetch the source list, keeping all hardware fault guards, thermal ceilings and MiPPS key gating unchanged. Once identified, `probe-os4` persists across unplug/replug, non-PD attachments and sleep wake for that boot; any later clean, error-free contradictory round revokes it immediately and locks it back to `none`.
+
 ## Why do browser tests report 60 Hz
 
 Boot defaults to 120 Hz. Check active mode (144/120/90/60 Hz) and separate app submissions from panel scans. Safari throttling is one possible explanation.

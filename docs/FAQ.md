@@ -179,6 +179,8 @@ PianoStatus 登录时只读。上限为 0（未设）或 55–100%，0 和 100 �
 
 睡眠交接尝试先确认旁路再升 ICL，PD 最高 3 A 或回退 1500 mA，SDP 500 mA，旁路最高 1500 mA。保留 `mcaHandoverUnconfirmed` 记录。HardwareDiag 的 `chargePolicy` 有条件出现，`inhibitedBy` 仅用于具名抑制。空闲 `floorSync` 检查 100 mA 基线，`grouped-list` 仅供诊断。
 
+对于未列入白名单的 ADSP 固件，`PianoChargePolicy` 中的 `ProfileSource` 初始为 `none`，在探测未完成、结果 `ambiguous`、出现错误或判定为 `os3-candidate` 时保持 `State=idle`、`Reason=firmware`、`Supervised=0`（驱动仅实现 OS4 属性表，不启用 `os3-candidate`）。仅当已连接的全新 PD 受电合约在收件箱为空时完成两轮一致且零错误的 `os4-candidate` 探测，才将当前启动会话提升为 `probe-os4` 并刷新 UCSI 以读取源列表（所有硬件故障保护、热上限与 MiPPS 密钥门控保持不变）。已识别的 `probe-os4` 在同一次启动的拔插、非 PD 连接及休眠唤醒间保持；若后续任何无错误的完整两轮探测与 OS4 表布局矛盾，则立即撤回并锁定为 `none`。
+
 ## 为什么浏览器测出来只有 60 Hz
 
 启动默认 120 Hz，可选 144/120/90/60 Hz。先看实际面板模式，再区分应用提交与扫描。Safari 节流只是可能原因之一。

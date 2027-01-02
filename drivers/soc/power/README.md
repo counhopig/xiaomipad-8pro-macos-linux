@@ -90,7 +90,32 @@ Host tests passed for #253 and #256. Both await a Xiaomi 67 W hardware retest.
   Floor inspection alone does not hold sleep supervision.
 - `AdspMetadataSha256` identifies the ADSP metadata. `McaUsbCProbe`
   reports two rounds of read-only GET requests to the USB-C tables.
-  Neither property authorizes any charging policy decision.
+  `ProfileSource` in `PianoChargePolicy` records `allowlist`,
+  `probe-os4` or `none`.
+  - Known digests listed in `mca_os4_metadata` take the `allowlist` fast
+    path unchanged.
+  - Unknown digests remain fail-closed (`State=idle`, `Reason=firmware`,
+    `Supervised=0`, `ProfileSource=none`) while the probe is incomplete,
+    `ambiguous`, errored or `os3-candidate`. The MCA charging stack
+    only implements the OS4 property table, so `os3-candidate` never
+    promotes.
+  - Two consistent, error-free `os4-candidate` rounds on a fresh,
+    connected PD sink snapshot with an empty inbox promote the boot
+    session to `probe-os4`, refresh UCSI to fetch `0x21012` (resolving
+    `UCSIError=6` into standard or grouped decoding), and enable
+    supervised charging with all hardware fault guards intact (including
+    `VBUS_ERRORHI`, `HwFaultLatched`, thermal ceilings and MiPPS key
+    gating).
+  - Once promoted, `probe-os4` persists across unplug/replug, non-PD
+    attachments and `s2idle` wake for the same ADSP digest. A clean,
+    error-free contradictory round (`os3-candidate`, non-boolean
+    `0x21011`, or multi-word `0x21011`) revokes it immediately and locks
+    out re-promotion. If active charging, sleep handover, or pump
+    ownership is live during revocation, only floor/rollback writes are
+    permitted until the hardware returns to the safe floor and
+    `Supervised=0`; raises and `McaSource` stay locked out. Transient
+    send/timeout/mismatch errors and `0x2100e=3` do not revoke an
+    identified boot.
 - OS4 `grouped-list` indicates grouped PPS then fixed rows. Distinguish
   `invalid-list` and `rdo-mismatch`. Failed positional decoding revokes
   the mapped selection. Policy can still validate eligible unmapped

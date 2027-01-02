@@ -846,6 +846,23 @@ sed -n '/^static int sendMcaGet(/,/^}$/p' "$power/McaWorker.inc" >> "$OUT/ProbeW
 cc -std=c11 "${flags[@]}" -c "$power/Sm8750Power/QcomGlink.c" -o "$OUT/glink.o"
 c++ -std=c++17 "${flags[@]}" "$power/tests/mca_probe_integration.cpp" "$OUT/glink.o" -o "$OUT/probe"
 "$OUT/probe"
+mkdir -p "$OUT/IOKit"
+touch "$OUT/IOKit/IOLib.h" "$OUT/Sm8750TlmmPins.h"
+cpdir="$power/PianoCharging/PianoPower"
+for unit in ChargePolicy ChargePumpSession PianoMca ChargeMipps; do
+    cc -std=c11 "${flags[@]}" -I"$cpdir" -I"$cpdir/../include" -c "$cpdir/$unit.c" -o "$OUT/$unit.o"
+done
+{
+    sed -n '/^static void keepAwake(bool want) {$/,/^}$/p' "$power/PianoPower.cpp"
+    echo 'static void workerExit() {'
+    sed -n '/if (runtime.lifecycle.exitRequested()) {/,/finishWorkerExit()/ { /keepAwake(/p; }' "$power/PianoPower.cpp"
+    echo '}'
+} > "$OUT/KeepAwake.inc"
+sed -n '/^static bool reviewing(/p' "$power/PianoPower.cpp" > "$OUT/Reviewing.inc"
+sed -n '/^static void receive(void \*/,/^}$/p; /^static int fillProbe(/,/^}$/p; /^static void serviceProbe(/,/^}$/p' "$power/PianoPower.cpp" > "$OUT/ProbeWorkerRevoke.inc"
+c++ -std=c++20 "${flags[@]}" "$power/tests/mca_probe_revoke.cpp" \
+    "$OUT/glink.o" "$OUT/ChargePolicy.o" "$OUT/ChargePumpSession.o" "$OUT/PianoMca.o" "$OUT/ChargeMipps.o" -o "$OUT/revoke"
+"$OUT/revoke"
 '''
 
 [[test]]

@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Included by PianoPower.cpp. Only the worker changes control or policy.
 // A transport reset discards evidence, never the obligation to restore ICL/FCC/5V.
-static bool liveDomain(const Sm8750AdspHealth &h, uint32_t generation) {
+static bool domainUp(const Sm8750AdspHealth &h, uint32_t generation) {
     return h.version == SM8750_ADSP_HEALTH_VERSION && h.dsp_up && !h.fatal &&
-           h.charger_pd == pdUp && h.charger_generation == generation && reviewing();
+           h.charger_pd == pdUp && h.charger_generation == generation;
+}
+
+static bool liveDomain(const Sm8750AdspHealth &h, uint32_t generation) {
+    return domainUp(h, generation) && reviewing();
 }
 
 static bool canIncrease(const Sm8750AdspHealth &h) {
@@ -106,8 +110,10 @@ static int checkWrite(const uint8_t *p, uint32_t n, int again) {
         if (id == runtime.ticket.id) runtime.ticket.again(id);
         else if (!floor && prop == kPropIcl) { runtime.unsentRaise = id; signal(); }
     } else if (runtime.up && !runtime.count && runtime.permitEpoch == runtime.epoch &&
-             liveDomain(h,runtime.permitPd) && (floor || (raiseOk && runtime.joined &&
-             (runtime.running || sleepOk) && !chargeConfig.snapshot().stopRequested())))
+             domainUp(h,runtime.permitPd) &&
+             ((reviewing() && (floor || (raiseOk && runtime.joined &&
+               (runtime.running || sleepOk) && !chargeConfig.snapshot().stopRequested()))) ||
+              (runtime.rollbackOnly && floor)))
         allow = runtime.ticket.allow(id,prop,val,runtime.events,uptimeMs());
     if (!again && !allow && id == runtime.ticket.id) {
         runtime.ticket.until = 0;
@@ -146,11 +152,14 @@ static int sendMcaGet(const uint8_t *p, unsigned n) {
 static int sendControl(const uint8_t *p, unsigned n) {
     const bool write = pbat_le32(p+8) == 2;
     const uint32_t prop = pbat_le32(p+12), val = pbat_le32(p+20);
+    const bool floor = isFloorWrite(prop, val);
     // A reviewed enable must expire with its grant even though emergency
     // RestoreChg uses the same wire value on the independent floor ticket.
-    const bool raise = write && (control.releasingBypass() || !isFloorWrite(prop, val));
+    const bool raise = write && (control.releasingBypass() || !floor);
     IOLockLock(runtime.lock);
-    bool valid = runtime.up && runtime.epoch == session.epoch;
+    const bool reviewOk = reviewing();
+    const bool rollbackOk = !reviewOk && runtime.rollbackOnly && (!write || floor);
+    bool valid = runtime.up && runtime.epoch == session.epoch && (reviewOk || rollbackOk);
     // Lower inherits the Inspect window. Only a new Inspect under the
     // quiesce event may authorize floor recovery during sleep withdrawal.
     if (control.syncingFloor()) {
@@ -175,6 +184,7 @@ static int sendControl(const uint8_t *p, unsigned n) {
             until = uptimeMs() + 1000;
         }
         valid = valid && !runtime.count && runtime.events == event && uptimeMs() < until;
+        if (rollbackOk) valid = valid && !raise && !control.isSleepHandover();
         if (raise && !sleepWrite) valid = valid && awake && runtime.joined && runtime.running;
         else if (sleepWrite) valid = valid && runtime.joined && !chargeConfig.snapshot().stopRequested();
         if (valid) {
@@ -206,6 +216,11 @@ static bool needsSupervisionLocked() {
     return control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady() ||
            (control.recovering() && !control.syncingFloor()) ||
            control.isSleepHandover() || runtime.sleepHandover;
+}
+
+static bool needsRollbackLocked() {
+    return needsSupervisionLocked() || control.busy() || runtime.pumpBusy ||
+           control.sleepHandedOver() || mcaPump.active() || mcaPump.mippsBusy();
 }
 
 // True reserves the battery owner for a write, its own readback or a
@@ -302,6 +317,8 @@ static bool serviceControl(uint64_t now, bool ready) {
     const bool wakeReset = runtime.wakeReset;
     runtime.wakeReset = false;
     const bool online = ready && runtime.up && runtime.epoch == session.epoch && liveDomain(h,session.pd);
+    const bool rollbackOnline = ready && runtime.up && runtime.epoch == session.epoch &&
+                                domainUp(h,session.pd) && runtime.rollbackOnly;
     const bool grant = runtime.events == reviewedEvent && !runtime.count && runtime.dropped == reviewedDrops;
     const bool ticket = control.writing() && control.waiting() && runtime.ticket.id == control.request();
     const bool possible = ticket && runtime.ticket.possible;
@@ -395,15 +412,24 @@ static bool serviceControl(uint64_t now, bool ready) {
     } else if (sleepMode && (pumpBusy || !mcaPump.sleepReady()) && cpBootOn) {
         mcaPump.setSleepHandover(true);
         directGaugeRefresh = 0;
+    } else if (!sleepMode && !pumpBusy && !online && runtime.rollbackOnly && control.isSleepHandover()) {
+        control.abortSleepHandover(now,possible,true);
+        controlChanged = true;
     } else if (!sleepMode && !pumpBusy && (control.dirty() || control.busy()) &&
         ((!control.recovering() && unsafe) || revoked || (!online && control.waiting()))) {
-        control.withdraw(now,possible,decision.fault || revoked || !healthy || !cool || !online,transientBus);
+        if (control.isSleepHandover())
+            control.abortSleepHandover(now,possible,decision.fault || revoked || !healthy || !cool || !online);
+        else
+            control.withdraw(now,possible,decision.fault || revoked || !healthy || !cool || !online,transientBus);
         controlChanged = true;
     } else if (sleepMode && !pumpBusy && control.isSleepHandover() &&
-               (control.blocked() || !sleepSourceCurrentLocked() || revoked || lostSink || !healthy || !cool || (!online && control.waiting()))) {
+               (control.blocked() || !sleepSourceCurrentLocked() || revoked || lostSink || !healthy || !cool ||
+                (!online && (control.waiting() || runtime.rollbackOnly)))) {
         control.abortSleepHandover(now,possible,!online || revoked || !healthy || !cool);
         controlChanged = true;
-    } else if (control.isPumpOp() && !possible && (revoked || invalidPump || !online)) {
+    } else if (control.isPumpOp() && !possible &&
+               (revoked || invalidPump || (!online && !(rollbackOnline && control.writing() &&
+                isFloorWrite(control.targetProp(), control.target()))))) {
         control.cancelPump(now);
         controlChanged = true;
     }
@@ -444,20 +470,27 @@ static bool serviceControl(uint64_t now, bool ready) {
     if (stale && decision.safe)
         reportPolicy({!online ? "offline" : !running ? "stop" : !cool ? "connector" : lostSink ? "detach" : "health"});
     const bool wasAwake = awake != 0;
-    if ((mcaPump.enabled() || mcaPump.boardCfgEnabled()) && online && !control.busy()) {
+    if (rollbackOnline && !online && mcaPump.mippsBusy()) mcaPump.abortMipps();
+    if ((mcaPump.enabled() || mcaPump.boardCfgEnabled()) &&
+        (online || (rollbackOnline && (mcaPump.active() || !mcaPump.sleepReady() || mcaPump.mippsBusy()))) &&
+        !control.busy()) {
         mcaPump.setBoardGeneration(session.pd);
         uint32_t opProp = 0, opVal = 0; bool opWrite = false;
         uint8_t opData[16] = {}; uint8_t opLen = 0;
+        const bool wasMippsBusy = mcaPump.mippsBusy();
         if (mcaPump.nextMcaOp(now, opProp, opVal, opWrite, opData, opLen)) {
             keepAwake(true);
             IOLockLock(runtime.lock);
-            const bool admit = !opWrite || !McaPump::guarded(opProp,opVal) ||
-                ((isFloorWrite(opProp,opVal) || !stale) && pumpDeadline(uptimeMs(),opProp,opVal));
+            const bool allowOp = reviewing() || !opWrite || isFloorWrite(opProp, opVal);
+            const bool admit = allowOp && (!opWrite || !McaPump::guarded(opProp,opVal) ||
+                ((isFloorWrite(opProp,opVal) || !stale) && pumpDeadline(uptimeMs(),opProp,opVal)));
             IOLockUnlock(runtime.lock);
             if (!admit && !isFloorWrite(opProp,opVal)) mcaPump.revokeRaises();
             if (admit && (!opWrite || awake || isFloorWrite(opProp, opVal)) &&
                 control.startPumpOp(opProp, opVal, opWrite, opLen ? opData : nullptr, opLen)) controlChanged = true;
-            else mcaPump.cancelPendingOp();
+            else mcaPump.cancelPendingOp(now);
+        } else if (wasMippsBusy && !mcaPump.mippsBusy()) {
+            controlChanged = true;
         }
     }
     if (retryBus && !control.busy()) {
@@ -510,7 +543,10 @@ static bool serviceControl(uint64_t now, bool ready) {
         }
     }
     if (control.recovering()) policy.invalidate();
-    if (online && control.due(now) && (!pumpBusy || control.isPumpOp() || control.recovering())) {
+    const bool rollbackDue = rollbackOnline &&
+        ((control.recovering() && !control.isSleepHandover()) || control.isPumpOp()) &&
+        (!control.writing() || isFloorWrite(control.targetProp(), control.target()));
+    if ((online || rollbackDue) && control.due(now) && (!pumpBusy || control.isPumpOp() || control.recovering())) {
         if (control.recovering()) {
             IOLockLock(runtime.lock);
             inspectGuardLocked(busInput.guardRead(),runtime.count);
@@ -540,12 +576,18 @@ static bool serviceControl(uint64_t now, bool ready) {
         const bool supervised = needsSupervisionLocked();
         runtime.supervised = supervised;
         if (!runtime.supervised) IOLockWakeup(runtime.lock,&runtime.supervised,false);
+        if (runtime.rollbackOnly && !needsRollbackLocked()) runtime.rollbackOnly = false;
         IOLockUnlock(runtime.lock);
         if (sleepOkLog)
             IOLog("PianoPower: sleep-handover-ok reason=%s icl=%u fcc=%u chg=%u\n",
                   sp.reason, sp.iclMa, sp.allowCharge ? sp.fccMa : 500u, sp.allowCharge ? 1u : 0u);
         keepAwake(supervised);
         reportPolicy(decision);
+    } else if (runtime.rollbackOnly) {
+        IOLockLock(runtime.lock);
+        runtime.pumpBusy = mcaPump.switching() || mcaPump.ownsVolt();
+        if (!needsRollbackLocked()) runtime.rollbackOnly = false;
+        IOLockUnlock(runtime.lock);
     }
     // Both supervision publishers may still be finishing a pre-stop pass.
     // Only this worker, after observing the stop, may complete shutdown.

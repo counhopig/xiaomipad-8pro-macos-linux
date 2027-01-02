@@ -9,6 +9,7 @@
 #include "Sm8750AdspContract.h"
 
 using namespace pianopower;
+using sm8750power::McaProfile;
 using sm8750power::McaUsbCProbe;
 using IOLock = bool;
 struct Frame {
@@ -33,25 +34,35 @@ static struct {
     Sm8750AdspChannel *channel;
     struct { bool acceptsCallbacks() { return true; } } lifecycle;
     uint32_t epoch = 5, count, head, events, dropped;
-    bool up = true, running = true, sleepHandover, pumpBusy;
+    bool up = true, running = true, sleepHandover, pumpBusy, rollbackOnly;
     McaUsbCProbe::NormalGet normalGet;
     McaUsbCProbe::Reply probeReply;
+    McaTicket ticket;
     Frame inbox[slots];
 } runtime;
-static struct { uint32_t epoch, pd; Sm8750ChargeContract contract; } session{5,7,{}};
+static struct { uint32_t epoch, pd; uint64_t contractRefresh; Sm8750ChargeContract contract; } session{5,7,0,{}};
 static IOLock *loadRuntimeLock() { return &mutex; }
 static void IOLockLock(IOLock *m) { assert(!*m); *m = true; }
 static void IOLockUnlock(IOLock *m) { assert(*m); *m = false; }
 #include "AdspIdleSend.h"
 static IOLock clientLock;
 static void signal() { assert(mutex); }
+static void IOLog(const char *, ...) {}
 static struct {
     bool active() { return false; }
     bool mippsBusy() { return false; }
 } mcaPump;
 static McaControl control;
 static McaInput busInput;
+static McaProfile mcaProfile;
 static McaUsbCProbe usbProbe;
+static uint64_t directGaugeRefresh;
+static McaDecision lastDecision{"firmware"};
+static void reportPolicy(McaDecision d) { lastDecision = d; }
+static bool isFloorWrite(uint32_t, uint32_t) { return false; }
+static bool needsRollbackLocked() { return false; }
+static const uint8_t *activeDigest;
+const uint8_t *sm8750_adsp_metadata_sha256(void) { return activeDigest; }
 static sm8750power::AdspIdleSend idle;
 static unsigned queued;
 uint32_t sm8750_qrtr_charger_pd(uint32_t *pd) { *pd = session.pd; return pdUp; }
@@ -377,4 +388,184 @@ int main() {
     receive(nullptr,frame,sizeof frame);
     assert(runtime.probeReply.prop == 0x2100c && !runtime.probeReply.size);
     puts("PASS same-link wake during partial and complete rounds");
+
+    // End-to-end serviceProbe promotion and contradiction on Global OS4.0.1.0.XPYMIXM.
+    const uint8_t globalOs4[32] = {
+        0xfa,0xe1,0xae,0x0d,0x68,0x09,0x1f,0xc3,0x6a,0x43,0xc7,0xc0,0xa3,0xcc,0xe9,0x2e,
+        0x8d,0xfc,0xd2,0x9e,0x0f,0xa9,0x36,0x63,0x94,0x08,0xa3,0x37,0x44,0xed,0x08,0xd8
+    };
+    auto replyValues = [&](unsigned slot, const uint32_t vals[4], const uint32_t pdos[5] = nullptr) {
+        constexpr unsigned props[] = {0x2100c,0x2100d,0x2100e,0x21011};
+        serviceProbe(false);
+        assert(idle.take(queued).attempt(&g,&channel,&clientLock,queued));
+        const auto *get = fifo+16;
+        assert(pbat_le32(get+12) == props[slot%4]);
+        memset(frame,0,sizeof frame);
+        memcpy(frame,get,16);
+        pbat_put32(frame+20,pbat_le32(get+16));
+        pbat_put32(frame+24,vals[slot%4]);
+        if (pdos && slot%4 == 3)
+            for (unsigned j = 0; j < 5; ++j) pbat_put32(frame+28+4*j,pdos[j]);
+        resetTx();
+        receive(nullptr,frame,sizeof frame);
+        serviceProbe(true);
+    };
+    resetTx();
+    activeDigest = globalOs4;
+    mcaProfile = {};
+    assert(mcaProfile.observeDigest(globalOs4) == McaProfile::Event::None && !mcaProfile.isOs4());
+    lastDecision = {"firmware"};
+    auto &c = session.contract;
+    sm8750_contract_init(&c);
+    sm8750_contract_allow_firmware_pdos(&c,1);
+    sm8750_contract_link(&c,1);
+    c.initialized = c.status_valid = 1;
+    c.generation = 1;
+    c.updated_ms = clockMs;
+    wake();
+    // Unplugged: 0/0/1/0 -> ambiguous, stays fail-closed.
+    const uint32_t unpluggedVals[4] = {0,0,1,0};
+    for (unsigned i = 0; i < 8; ++i) replyValues(i,unpluggedVals);
+    assert(usbProbe.complete() && strstr(service.text,"class=ambiguous"));
+    assert(!mcaProfile.isOs4() && !strcmp(mcaProfile.sourceName(),"none"));
+    assert(!strcmp(lastDecision.reason,"firmware") && !control.dirty());
+
+    // Plugged Xiaomi original charger: ActiveRDO=319074604 (0x1304b12c), UCSIError=6.
+    c.connected = c.sink = c.pd = 1;
+    c.rdo = 319074604u;
+    c.status_flags = 3u << 16; // USBPowerOperationMode=3 (PD)
+    c.last_error = SM8750_CONTRACT_RDO;
+    c.generation = 2;
+    c.updated_ms = clockMs += 100;
+    session.contractRefresh = 5000;
+    directGaugeRefresh = 5000;
+    // Also verify McaSource stays disarmed before promotion and arms after promotion.
+    c.stage_connected = c.stage_sink = c.stage_pd = 1;
+    c.stage_rdo = c.rdo;
+    c.stage = Sm8750ContractStatus;
+    busInput.source.begin(c,clockMs,0,mcaProfile.isOs4());
+    c.stage = Sm8750ContractVerify;
+    assert(!busInput.source.busy() && !busInput.readSource(c,clockMs,[](const uint8_t *, unsigned) { return 0; }));
+    c.stage = Sm8750ContractIdle;
+    serviceProbe(false);
+    assert(!usbProbe.complete() && !mcaProfile.isOs4());
+    clockMs += 8000;
+    c.updated_ms = clockMs;
+    const uint32_t pluggedVals[4] = {0,1,2,0};
+    for (unsigned i = 0; i < 8; ++i) replyValues(i,pluggedVals);
+    assert(usbProbe.complete() && strstr(service.text,"class=os4-candidate"));
+    assert(mcaProfile.source() == McaProfile::Source::ProbeOs4 && mcaProfile.isOs4());
+    assert(c.wanted && !session.contractRefresh && !directGaugeRefresh);
+    assert(!strcmp(lastDecision.reason,"source") && !lastDecision.fault);
+    c.stage = Sm8750ContractStatus;
+    busInput.source.begin(c,clockMs,0,mcaProfile.isOs4());
+    c.stage = Sm8750ContractVerify;
+    unsigned sourceGets = 0;
+    assert(busInput.readSource(c,clockMs,[&](const uint8_t *p, unsigned n) {
+        assert(n == 276 && pbat_le32(p+12) == 0x2100eu);
+        ++sourceGets;
+        return 0;
+    }) && sourceGets == 1);
+    busInput.source.revoke(c);
+    busInput.cancel(c);
+    c.stage = Sm8750ContractIdle;
+
+    // Unplug/replug after promotion stays probe-os4.
+    c.connected = c.sink = c.pd = 0;
+    c.rdo = 0;
+    c.status_flags = 0;
+    c.last_error = SM8750_CONTRACT_OK;
+    ++c.generation;
+    c.updated_ms = clockMs += 100;
+    serviceProbe(false);
+    clockMs += 8000;
+    c.updated_ms = clockMs;
+    for (unsigned i = 0; i < 8; ++i) replyValues(i,unpluggedVals);
+    assert(usbProbe.complete() && strstr(service.text,"class=ambiguous"));
+    assert(mcaProfile.source() == McaProfile::Source::ProbeOs4 && mcaProfile.isOs4());
+
+    // Contradictory clean os3-candidate round revokes probe-os4 immediately.
+    c.connected = c.sink = c.pd = 1;
+    c.status_flags = 3u << 16;
+    ++c.generation;
+    c.updated_ms = clockMs += 100;
+    serviceProbe(false);
+    clockMs += 8000;
+    c.updated_ms = clockMs;
+    const uint32_t os3Vals[4] = {1,2,0,5000};
+    const uint32_t os3Pdos[5] = {5000,3000,9000,9000,3000};
+    for (unsigned i = 0; i < 8; ++i) replyValues(i,os3Vals,os3Pdos);
+    assert(usbProbe.complete() && strstr(service.text,"class=os3-candidate"));
+    assert(mcaProfile.source() == McaProfile::Source::None && !mcaProfile.isOs4());
+    assert(!strcmp(lastDecision.reason,"firmware"));
+    ++c.generation;
+    c.updated_ms = clockMs += 100;
+    serviceProbe(false);
+    clockMs += 8000;
+    c.updated_ms = clockMs;
+    for (unsigned i = 0; i < 8; ++i) replyValues(i,pluggedVals);
+    assert(usbProbe.complete() && strstr(service.text,"class=os4-candidate"));
+    assert(mcaProfile.source() == McaProfile::Source::None && !mcaProfile.isOs4());
+    // Regression: completed os4-candidate waiting for a fresh PD snapshot must not
+    // promote while non-idle, and contradiction still revokes while non-idle.
+    {
+        wake();
+        mcaProfile = {};
+        assert(mcaProfile.observeDigest(globalOs4) == McaProfile::Event::None);
+        c.connected = c.sink = c.pd = 1;
+        c.rdo = 319074604u;
+        c.status_flags = 3u << 16;
+        c.last_error = SM8750_CONTRACT_RDO;
+        c.notify_pending = 1; // Defer promotion until snapshot becomes fresh.
+        ++c.generation;
+        c.updated_ms = clockMs += 100;
+        serviceProbe(false);
+        clockMs += 8000;
+        c.updated_ms = clockMs;
+        for (unsigned i = 0; i < 8; ++i) replyValues(i,pluggedVals);
+        assert(usbProbe.complete() && strstr(service.text,"class=os4-candidate"));
+        assert(!mcaProfile.isOs4());
+        c.notify_pending = 0;
+        c.updated_ms = clockMs;
+        for (int blocker = 0; blocker < 3; ++blocker) {
+            runtime.sleepHandover = blocker == 0;
+            runtime.pumpBusy = blocker == 1;
+            runtime.running = blocker != 2;
+            serviceProbe(false);
+            assert(!mcaProfile.isOs4() && !idle.fill);
+        }
+        runtime.sleepHandover = runtime.pumpBusy = false;
+        runtime.running = true;
+        serviceProbe(false);
+        assert(mcaProfile.source() == McaProfile::Source::ProbeOs4 && mcaProfile.isOs4());
+
+        // Arm slot 8 while idle, then make non-idle before delivering contradictory reply.
+        ++c.generation;
+        c.updated_ms = clockMs += 100;
+        serviceProbe(false);
+        clockMs += 8000;
+        c.updated_ms = clockMs;
+        for (unsigned i = 0; i < 7; ++i) replyValues(i,os3Vals,os3Pdos);
+        assert(mcaProfile.isOs4());
+        serviceProbe(false);
+        assert(idle.take(queued).attempt(&g,&channel,&clientLock,queued));
+        const auto *get = fifo+16;
+        assert(pbat_le32(get+12) == 0x21011);
+        memset(frame,0,sizeof frame);
+        memcpy(frame,get,16);
+        pbat_put32(frame+20,pbat_le32(get+16));
+        pbat_put32(frame+24,os3Vals[3]);
+        for (unsigned j = 0; j < 5; ++j) pbat_put32(frame+28+4*j,os3Pdos[j]);
+        resetTx();
+        runtime.sleepHandover = true;
+        runtime.pumpBusy = true;
+        runtime.running = false;
+        receive(nullptr,frame,sizeof frame);
+        serviceProbe(true);
+        assert(mcaProfile.source() == McaProfile::Source::None && !mcaProfile.isOs4());
+        assert(!strcmp(lastDecision.reason,"firmware"));
+        runtime.sleepHandover = runtime.pumpBusy = false;
+        runtime.running = true;
+    }
+    puts("PASS dynamic probe-os4 promotion, persistence and contradiction revocation");
 }

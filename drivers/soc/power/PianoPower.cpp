@@ -48,6 +48,7 @@ using sm8750power::LifecycleController;
 using sm8750power::PowerLifecycle;
 using sm8750power::StopPlan;
 #if PIANO_POWER_USE_BQ27Z561
+using sm8750power::McaProfile;
 using sm8750power::McaUsbCProbe;
 #endif
 constexpr uint32_t pdUp = 0x1fffffff;
@@ -76,7 +77,7 @@ struct Runtime {
     McaTicket ticket;
     uint32_t events, controls, permitEpoch, permitPd, unsentRaise;
     bool joined, running, supervised, pumpBusy;
-    bool shutdownPending, verifyVbus;
+    bool shutdownPending, verifyVbus, rollbackOnly;
     uint64_t releasedAt;
     bool sleepHandover, sleepAllowCharge, wakeReset;
     uint32_t sleepIclMa, sleepFccMa, sleepEvent;
@@ -414,6 +415,7 @@ static bool usbDecided;            // the model has decided on the USB fields: i
 #endif
 #if PIANO_POWER_USE_BQ27Z561
 static McaInput busInput;
+static McaProfile mcaProfile;
 #if !PIANO_POWER_ALLOW_OPLUS_BATTMGR
 static McaUsbCProbe usbProbe;
 #endif
@@ -423,11 +425,13 @@ static uint32_t reviewedEvent, seenControls, floorEvent;
 static uint64_t raiseUntil, floorUntil;
 static bool controlChanged;
 static bool receiveControlLocked(const uint8_t *p, unsigned n, uint64_t now);
+static bool isFloorWrite(uint32_t prop, uint32_t val);
+static bool needsRollbackLocked();
 static bool active() { return mode == McaMode::Active; }
 static McaDecision decision{};
 static uint32_t reviewedGeneration, reviewedDrops;
 static uint64_t reviewedAt;
-static bool reviewing() { return mode != McaMode::Off && pianoMcaOs4(sm8750_adsp_metadata_sha256()); }
+static bool reviewing() { return mode != McaMode::Off && mcaProfile.isOs4(); }
 static uint64_t directGaugeRefresh;
 static bool publishedRating;
 static bool polledOnline;
@@ -514,7 +518,7 @@ static void reportPolicy(McaDecision result, const McaReadings *m = nullptr,
             }
         }
     }
-    OSDictionary *d = OSDictionary::withCapacity(26);
+    OSDictionary *d = OSDictionary::withCapacity(27);
     auto put = [&](const char *key, unsigned value) {
         OSNumber *n = OSNumber::withNumber(value, 32);
         if (n) { d->setObject(key,n); n->release(); }
@@ -536,6 +540,7 @@ static void reportPolicy(McaDecision result, const McaReadings *m = nullptr,
         history("ThermalBypass", thermalHistory.current);
         history("PreviousThermalBypass", thermalHistory.previous);
         text("Mode",active() ? "active" : "observe");
+        text("ProfileSource",mcaProfile.sourceName());
         if (active()) {
             text("State",control.state());
             text("HvMode",hvKindName(control.activeHvKind()));
@@ -622,11 +627,14 @@ static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     flag("FirstQueryQueued", false); flag("FirstScalarReply", false);
     runtime.service->removeProperty("LastValidSampleUptimeMS");
 #if PIANO_POWER_USE_BQ27Z561
-#if !PIANO_POWER_ALLOW_OPLUS_BATTMGR
     IOLockLock(runtime.lock);
+#if !PIANO_POWER_ALLOW_OPLUS_BATTMGR
     runtime.normalGet = {};
     runtime.probeReply = {};
+#endif
+    mcaProfile.observeDigest(sm8750_adsp_metadata_sha256());
     IOLockUnlock(runtime.lock);
+#if !PIANO_POWER_ALLOW_OPLUS_BATTMGR
     usbProbe.reset(runtime.service,ready,sm8750_adsp_metadata_sha256(),snprintf);
 #endif
     busInput.source.revoke(session.contract);
@@ -817,9 +825,38 @@ static void serviceProbe(bool exclusive) {
     // Retire replies from a previous contract before collecting, even when exclusive.
     changed |= usbProbe.observe(r,session.contract,now);
     changed |= usbProbe.collect(r,now);
-    const bool idle = runtime.up && runtime.epoch == session.epoch && !runtime.count &&
-                      (!active() || runtime.running) && !runtime.sleepHandover && !runtime.pumpBusy;
+    const bool linkClean = runtime.up && runtime.epoch == session.epoch && !runtime.count;
+    const bool idle = linkClean && (!active() || runtime.running) && !runtime.sleepHandover && !runtime.pumpBusy;
+    const auto profileEvent = mcaProfile.observeProbe(sm8750_adsp_metadata_sha256(),usbProbe,
+                                                      session.contract,now,idle);
+    if (profileEvent != McaProfile::Event::None && mode != McaMode::Off) {
+        if (profileEvent == McaProfile::Event::Contradicted) {
+            if (runtime.ticket.id &&
+                (!isFloorWrite(runtime.ticket.prop, runtime.ticket.val) ||
+                 (!control.recovering() && !control.isPumpOp()) || control.isSleepHandover()))
+                runtime.ticket.until = 0;
+            if (needsRollbackLocked()) runtime.rollbackOnly = true;
+        }
+        busInput.source.revoke(session.contract);
+        busInput.cancel(session.contract);
+        if (profileEvent == McaProfile::Event::PromotedOs4) {
+            sm8750_contract_refresh(&session.contract);
+            session.contractRefresh = 0;
+            directGaugeRefresh = 0;
+        }
+        signal();
+    }
     IOLockUnlock(lock);
+    if (profileEvent != McaProfile::Event::None && mode != McaMode::Off) {
+        if (profileEvent == McaProfile::Event::PromotedOs4) {
+            IOLog("PianoPower: promoted MCA profile probe-os4\n");
+            reportPolicy({"source"});
+        } else {
+            IOLog("PianoPower: revoked MCA profile after contradictory USB-C probe\n");
+            reportPolicy(control.dirty() || control.busy() || control.sleepHandedOver()
+                         ? McaDecision::inhibit("firmware") : McaDecision{"firmware"});
+        }
+    }
     if (idle && !exclusive && !control.busy() && !mcaPump.active() && !mcaPump.mippsBusy()) {
         const uint64_t started = uptimeMs();
         changed |= usbProbe.poll(busInput,started,[&](const uint8_t *p, unsigned n) {
@@ -1607,7 +1644,7 @@ static void pump(uint64_t now) {
 #if PIANO_POWER_USE_BQ27Z561
     IOLockUnlock(runtime.lock);
     if (n && c.stage == Sm8750ContractStatus && c.in_flight == SM8750_CONTRACT_WRITE)
-        busInput.source.begin(c, now, lost, pianoMcaOs4(sm8750_adsp_metadata_sha256()));
+        busInput.source.begin(c, now, lost, mcaProfile.isOs4());
 #endif
     if (n && sm8750_adsp_send(runtime.channel, bytes, n)) {
 #if PIANO_POWER_USE_BQ27Z561
@@ -1797,7 +1834,7 @@ static void worker(void *, wait_result_t) {
             (now-reviewedAt >= 5000 || !c.connected || !c.sink || (c.pd && !c.valid && !c.unmapped) || c.connector_event ||
             (c.notify_pending && (!active() || now-c.notify_ms >= 1000)) ||
             reviewedGeneration != c.generation || reviewedDrops != dropped || !reviewing()))
-            reportPolicy({"expired"});
+            reportPolicy({!reviewing() ? "firmware" : "expired"});
         exclusive = serviceControl(now,ready);
         // A pending pump reply reserves GLINK. I2C watchdog, protection and stop still run.
         const bool protect = (control.isPumpOp() || control.pumpUnresolved()) && mcaPump.active();
@@ -1967,7 +2004,7 @@ static bool start(IOService *service) {
     runtime.ticket = {};
     runtime.events = runtime.controls = runtime.permitEpoch = runtime.permitPd = runtime.unsentRaise = 0;
     runtime.joined = runtime.running = runtime.supervised = runtime.pumpBusy = false;
-    runtime.shutdownPending = runtime.verifyVbus = false;
+    runtime.shutdownPending = runtime.verifyVbus = runtime.rollbackOnly = false;
     runtime.releasedAt = 0;
     runtime.sleepHandover = runtime.sleepAllowCharge = runtime.wakeReset = false;
     runtime.sleepIclMa = runtime.sleepFccMa = 0;

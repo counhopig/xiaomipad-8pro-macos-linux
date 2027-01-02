@@ -443,7 +443,7 @@ class McaPump {
     PianoMippsKeys mippsKeys_{};
     PianoMipps mipps_{};
     bool mippsEnabled_ = true;
-    bool mippsActive_ = false, mippsAttempted_ = false, mippsOpInFlight_ = false;
+    bool mippsActive_ = false, mippsAttempted_ = false, mippsOpInFlight_ = false, mippsAborted_ = false;
     bool needPdoRefresh_ = false;
     uint32_t mippsServiceGen_ = 0, mippsAttachSeq_ = 0;
     uint32_t mippsPollStep_ = 0, mippsVbusPolls_ = 0;
@@ -817,6 +817,8 @@ public:
         drv_ = {};
         memset(&mippsKeys_, 0, sizeof(mippsKeys_));
         memset(&mipps_, 0, sizeof(mipps_));
+        mippsActive_ = mippsAttempted_ = mippsOpInFlight_ = mippsAborted_ = false;
+        mippsWaitUntil_ = 0;
         mippsStartMs_ = 0;
         mippsPollStep_ = mippsVbusPolls_ = 0;
         mippsOfferLo_ = mippsOfferHi_ = mippsOfferMa_ = 0;
@@ -911,7 +913,24 @@ public:
             trace("hw-fault-cleared-unplug");
         }
     }
-    void cancelPendingOp() { bus_.reading = false; opInFlight_ = false; opProp_ = 0; }
+    void abortMipps() {
+        if (!enabled_ || !mippsEnabled_) return;
+        if (mippsActive_ || piano_mipps_cleanup_pending(&mipps_)) {
+            mippsAborted_ = true;
+            if (!mippsOpInFlight_) mippsWaitUntil_ = 0;
+        }
+    }
+    void cancelPendingOp(uint64_t now = 0) {
+        bus_.reading = false;
+        opInFlight_ = false;
+        opProp_ = 0;
+        if (mippsOpInFlight_) {
+            mippsOpInFlight_ = false;
+            const uint64_t at = now ? now : mippsWaitUntil_;
+            piano_mipps_reply(&mipps_, at, -1, nullptr, 0);
+            mippsWaitUntil_ = at;
+        }
+    }
     void suppressReadback() { suppressReadback_ = true; }
     bool sameOpService(uint32_t svc) const { return !opInFlight_ || opService_ == svc; }
     bool takePdoRefresh() { bool r = needPdoRefresh_; needPdoRefresh_ = false; return r; }
@@ -1099,7 +1118,7 @@ public:
         }
         // 2. HyperOS 4 MiPPS 67 W authentication (runs while at 5 V before pump/HV).
         if (mippsActive_ && !mippsOpInFlight_ && now >= mippsWaitUntil_) {
-            const int attachOk = (mippsAttempted_ && wasConnected_ && attachSeq_ == mippsAttachSeq_ && boardCfg_.gen == mippsServiceGen_) ? 1 : 0;
+            const int attachOk = (!mippsAborted_ && mippsAttempted_ && wasConnected_ && attachSeq_ == mippsAttachSeq_ && boardCfg_.gen == mippsServiceGen_) ? 1 : 0;
             const int svcOk = (boardCfg_.gen == mippsServiceGen_) ? 1 : 0;
             PianoMippsRequest req{};
             // Digest chunks and confirmation are local work. Sleeping a poll interval between chunks can lose VBUS.
@@ -1138,6 +1157,7 @@ public:
             mippsWaitUntil_ = req.wait_until_ms;
             if (mipps_.state == PIANO_MIPPS_DONE) {
                 mippsActive_ = false;
+                mippsAborted_ = false;
                 pdVerified_ = attachOk && mipps_.verified;
                 const uint64_t durMs = (mippsStartMs_ && now >= mippsStartMs_) ? (now - mippsStartMs_) : 0;
                 char msg[224];
@@ -1220,7 +1240,7 @@ public:
             if (isWrite && ok) unknown = true;
             ok = false;
         }
-        if (mippsOpInFlight_) {
+        if (mippsOpInFlight_ && matched) {
             mippsOpInFlight_ = false;
             const uint32_t preStep = mipps_.step;
             const uint32_t preCmd = mipps_.cmd;
@@ -1395,6 +1415,7 @@ public:
                 if (piano_mipps_start(&mipps_, &mippsKeys_, keyChoice % mippsKeys_.count, challenge, now) == PIANO_MIPPS_OK) {
                     mippsAttempted_ = true;
                     mippsActive_ = true;
+                    mippsAborted_ = false;
                     mippsServiceGen_ = serviceGen;
                     mippsAttachSeq_ = attachSeq_;
                     mippsWaitUntil_ = now;

@@ -21,7 +21,7 @@ static struct Runtime {
     struct Service { template<class T> void setProperty(const char *, T) {} } *service = nullptr;
     sm8750power::McaUsbCProbe::NormalGet normalGet{};
     McaTicket ticket{};
-    bool shutdownPending = false, verifyVbus = false;
+    bool shutdownPending = false, verifyVbus = false, rollbackOnly = false;
     uint64_t releasedAt = 0;
     bool up = true, joined = true, running = true, pumpBusy = false, supervised = false;
     bool sleepHandover = false, sleepAllowCharge = false, wakeReset = false;

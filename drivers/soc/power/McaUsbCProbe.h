@@ -35,22 +35,45 @@ class McaUsbCProbe {
     bool pending = false, invalid = false;
     uint32_t offers[7][3] = {};
 
+public:
+    enum class Candidate : uint8_t { Unknown, Ambiguous, Os3, Os4 };
+
     // PianoMca.h documents the insertion at 0x2100b. Only suggest a
     // table for UFP + SNK_Ready at adjacent IDs with corroborating 0x21011.
     // A scalar there is never evidence of authentication.
-    const char *classification() const {
-        if (done != 8 || invalid) return "unknown";
+    Candidate candidate() const {
+        if (done != 8 || invalid) return Candidate::Unknown;
         const auto c = samples[0].words[0], d = samples[1].words[0];
         const auto e = samples[2].words[0], f = samples[3].words[0];
-        if (c > 2 || d > 2 || e > 2) return "unknown";
+        if (c > 2 || d > 2 || e > 2) return Candidate::Unknown;
         unsigned n = 7;
         while (n && !offers[n-1][0] && !offers[n-1][1] && !offers[n-1][2]) --n;
         uint32_t out[7];
         if (c == 1 && d == 2 && e <= 1 && pianopower::piano_contract_firmware_pdos(offers,n,out))
-            return "os3-candidate";
+            return Candidate::Os3;
         if (d == 1 && e == 2 && f <= 1 && n <= 1 && !offers[0][1] && !offers[0][2])
-            return "os4-candidate";
-        return "ambiguous";
+            return Candidate::Os4;
+        return Candidate::Ambiguous;
+    }
+
+    // Only a clean, consistent two-round reply can contradict OS4.
+    // Transient send/timeout/mismatch errors never revoke an identified boot.
+    // 0x2100e=3 was observed on real OS4 silicon and is not a contradiction.
+    bool contradictsOs4() const {
+        if (done != 8 || invalid) return false;
+        unsigned n = 7;
+        while (n && !offers[n-1][0] && !offers[n-1][1] && !offers[n-1][2]) --n;
+        return candidate() == Candidate::Os3 || offers[0][0] > 1 || n > 1 || offers[0][1] || offers[0][2];
+    }
+
+private:
+    const char *classification() const {
+        switch (candidate()) {
+            case Candidate::Os3: return "os3-candidate";
+            case Candidate::Os4: return "os4-candidate";
+            case Candidate::Ambiguous: return "ambiguous";
+            default: return "unknown";
+        }
     }
 
 public:
@@ -238,6 +261,103 @@ public:
             used += format(out+used,sizeof out-used," r%u.%x=%s/%x/%u/%x,%x,%x",
                            1+i/4,props[i%4],s.status,s.rc,s.size,s.words[0],s.words[1],s.words[2]);
         }
+    }
+};
+
+// Boot-session MCA USB-C property-table selector. Known digests use the
+// allowlist immediately. Unlisted firmware stays fail-closed until two
+// consistent, error-free os4-candidate rounds complete on a fresh connected
+// PD sink. Only OS4 property IDs are implemented, so os3-candidate never
+// promotes. Any clean contradictory round revokes and locks out promotion.
+class McaProfile {
+public:
+    enum class Source : uint8_t { None, Allowlist, ProbeOs4 };
+    enum class Event : uint8_t { None, PromotedOs4, Contradicted };
+
+private:
+    uint8_t digest_[32] = {};
+    bool hasDigest_ = false, disqualified_ = false;
+    uint8_t source_ = uint8_t(Source::None);
+
+    static bool sameDigest(const uint8_t *a, const uint8_t *b) {
+        for (unsigned i = 0; i < 32; ++i)
+            if (a[i] != b[i]) return false;
+        return true;
+    }
+    void setSource(Source s) {
+        __atomic_store_n(&source_, uint8_t(s), __ATOMIC_RELEASE);
+    }
+
+public:
+    Source source() const {
+        return static_cast<Source>(__atomic_load_n(&source_, __ATOMIC_ACQUIRE));
+    }
+    bool isOs4() const {
+        const Source s = source();
+        return s == Source::Allowlist || s == Source::ProbeOs4;
+    }
+    const char *sourceName() const {
+        switch (source()) {
+            case Source::Allowlist: return "allowlist";
+            case Source::ProbeOs4: return "probe-os4";
+            default: return "none";
+        }
+    }
+    static bool isFreshPdSink(const Sm8750ChargeContract &c, uint64_t now) {
+        return c.linked && c.status_valid && c.connected && c.sink && c.pd &&
+               !c.connector_event && !c.quarantined && !c.notify_pending &&
+               sm8750_contract_status_fresh(&c, now);
+    }
+
+    // Worker-only under runtime.lock.
+    Event observeDigest(const uint8_t *digest) {
+        if (!digest) {
+            const bool hadProbe = source() == Source::ProbeOs4;
+            hasDigest_ = disqualified_ = false;
+            for (unsigned i = 0; i < 32; ++i) digest_[i] = 0;
+            setSource(Source::None);
+            return hadProbe ? Event::Contradicted : Event::None;
+        }
+        if (pianopower::pianoMcaOs4(digest)) {
+            for (unsigned i = 0; i < 32; ++i) digest_[i] = digest[i];
+            hasDigest_ = true;
+            disqualified_ = false;
+            setSource(Source::Allowlist);
+            return Event::None;
+        }
+        if (!hasDigest_ || !sameDigest(digest_, digest)) {
+            const bool hadProbe = source() == Source::ProbeOs4;
+            for (unsigned i = 0; i < 32; ++i) digest_[i] = digest[i];
+            hasDigest_ = true;
+            disqualified_ = false;
+            setSource(Source::None);
+            return hadProbe ? Event::Contradicted : Event::None;
+        }
+        return Event::None;
+    }
+
+    // Worker-only under runtime.lock.
+    Event observeProbe(const uint8_t *digest, const McaUsbCProbe &probe,
+                       const Sm8750ChargeContract &c, uint64_t now, bool allowPromote = true) {
+        const bool digestChanged = !digest || !hasDigest_ || !sameDigest(digest_, digest);
+        const Event ev = observeDigest(digest);
+        if (digestChanged || ev != Event::None) return ev;
+        const Source cur = source();
+        if (cur == Source::Allowlist) return Event::None;
+        if (probe.contradictsOs4()) {
+            disqualified_ = true;
+            if (cur == Source::ProbeOs4) {
+                setSource(Source::None);
+                return Event::Contradicted;
+            }
+            return Event::None;
+        }
+        if (cur == Source::None && allowPromote && !disqualified_ &&
+            probe.candidate() == McaUsbCProbe::Candidate::Os4 && isFreshPdSink(c, now)) {
+            setSource(Source::ProbeOs4);
+            return Event::PromotedOs4;
+        }
+        return Event::None;
     }
 };
 }
