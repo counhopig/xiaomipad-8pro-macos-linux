@@ -20,10 +20,16 @@ constexpr uint64_t gPhysBase = 0x900000000, gPhysSize = 0x10000000;
 unsigned budget = 4, allocated, completed, released, attempts, lowAttempts;
 bool allowLow, failPrepare, shortSegment, unalignedLow, expectDirtyReject;
 uint64_t scriptedLowPa = 0xe3800000ULL;
+std::vector<uint64_t> scriptedLowQueue;
+size_t scriptedLowPos = 0;
 std::vector<AddrSpan> outsideSpans = {
-    {0x89d80000ULL, 0x9b000000ULL}, {0x9ee00000ULL, 0xa3400000ULL},
-    {0xa8000000ULL, 0xb8000000ULL}, {0xbd980000ULL, 0xd4e23000ULL},
+    {0x89d80000ULL, 0x9b000000ULL}, {0x9ee00000ULL, 0xa3500000ULL},
+    {0xa6180000ULL, 0xa7601000ULL}, {0xa7602000ULL, 0xa7605000ULL},
+    {0xa760d000ULL, 0xb8000000ULL}, {0xbd980000ULL, 0xd497f000ULL},
+    {0xd4991000ULL, 0xd49cb000ULL}, {0xd49cf000ULL, 0xd49ed000ULL},
+    {0xd4a5d000ULL, 0xd4b11000ULL}, {0xd4cd3000ULL, 0xd4e23000ULL},
     {0xd5100000ULL, 0xd7f00000ULL}, {0xe3720000ULL, 0xf3800000ULL},
+    {0xfc400000ULL, 0xfc800000ULL}, {0xff300000ULL, 0xff800000ULL},
 };
 uint64_t invalidOutsidePage = 0;
 bool hostOutsideRange(unsigned index, uint64_t *from, uint64_t *to) {
@@ -46,10 +52,21 @@ struct IOBufferMemoryDescriptor {
             if (!allowLow) return nullptr;
         }
         if (!budget) return nullptr;
+        uint64_t pa = 0;
+        if (low) {
+            if (!scriptedLowQueue.empty()) {
+                if (scriptedLowPos >= scriptedLowQueue.size()) return nullptr;
+                pa = scriptedLowQueue[scriptedLowPos++];
+                if (!pa) return nullptr;
+            } else {
+                pa = scriptedLowPa;
+            }
+            pa += unalignedLow ? 0x100ULL : 0ULL;
+        }
         --budget;
         ++allocated;
         return new IOBufferMemoryDescriptor{std::vector<uint8_t>(n, 0xa5),
-            low ? scriptedLowPa + (unalignedLow ? 0x100ULL : 0ULL) : gPhysBase + ((allocated - 1) % 12 + 1) * 0x1000000};
+            low ? pa : gPhysBase + ((allocated - 1) % 12 + 1) * 0x1000000};
     }
     int prepare() {
         assert(!prepared);
@@ -467,8 +484,9 @@ void testLow32Allocation() {
     const auto savedSpans = outsideSpans;
     allowLow = true;
 
-    // Every verified sub-4 GiB adopted span (including Kernel and DXE_Heap) allocates low32.
-    for (uint64_t pa : {0x89d80000ULL, 0x9ee00000ULL, 0xa8000000ULL, 0xbd980000ULL,
+    // Every verified sub-4 GiB adopted span (including span #1, gap+BsData, BsData+Kernel, and DXE_Heap) allocates low32.
+    for (uint64_t pa : {0x89d80000ULL, 0x9ee00000ULL, 0xa6180000ULL, 0xa7000000ULL,
+                        0xa760d000ULL, 0xa8000000ULL, 0xbd980000ULL,
                         0xd5100000ULL, 0xe3720000ULL, 0xe3800000ULL}) {
         logs.clear();
         scriptedLowPa = pa;
@@ -477,8 +495,9 @@ void testLow32Allocation() {
         assert(q.preallocateTaBuffer(ta));
         assert(q.payloadClass() == AddrClass::Low32 && q.payloadCapacity() == capacity);
         assert(q.payloadLowReason() == Reason::Ok && q.payloadHighReason() == Reason::NotTried);
+        assert(q.payloadLowCarveoutTag() == nullptr && q.payloadLowSkipped() == 0 && !q.payloadLowSkipTag());
         assert(logs.size() == 1 && logs[0].find("payloadClass=low32") != std::string::npos);
-        assert(logs[0].find("lowReason=ok highReason=none") != std::string::npos);
+        assert(logs[0].find("lowReason=ok highReason=none lowSkip=0 lowSkipTag=none") != std::string::npos);
         char hex[32];
         snprintf(hex, sizeof(hex), "%llx", static_cast<unsigned long long>(pa));
         assert(logs[0].find(hex) == std::string::npos);
@@ -486,7 +505,22 @@ void testLow32Allocation() {
         q.releasePreallocatedTaBuffer();
     }
 
-    // Valid adopted range outside arm_vm_outside_range fails closed to high64 with safe-not-adopted.
+    // Valid adopted range outside arm_vm_outside_range (including live DXE_Heap gap past 0xd497f000)
+    // fails closed to high64 with safe-not-adopted.
+    logs.clear();
+    scriptedLowPa = 0xd497f000ULL;
+    budget = 5;
+    expectDirtyReject = true;
+    Qtee gapOutside;
+    assert(gapOutside.preallocateTaBuffer(ta));
+    expectDirtyReject = false;
+    assert(gapOutside.payloadClass() == AddrClass::High64);
+    assert(gapOutside.payloadLowReason() == Reason::SafeNotAdopted);
+    assert(gapOutside.payloadHighReason() == Reason::Ok);
+    assert(logs[0].find("lowReason=safe-not-adopted highReason=ok") != std::string::npos);
+    gapOutside.shutdown();
+    gapOutside.releasePreallocatedTaBuffer();
+
     logs.clear();
     scriptedLowPa = 0xa8000000ULL;
     outsideSpans = {{0xe3800000ULL, 0xf3800000ULL}};
@@ -517,21 +551,176 @@ void testLow32Allocation() {
     badPage.releasePreallocatedTaBuffer();
     invalidOutsidePage = 0;
 
-    // Carveouts are rejected with safe-carveout even if mistakenly listed in arm_vm_outside_range.
+    // Permanent carveouts fail fast on 1 attempt with exact redacted safe-carveout:<tag>
+    // even if mistakenly listed in arm_vm_outside_range.
     outsideSpans = {{0x80000000ULL, 0x100000000ULL}};
-    for (uint64_t pa : {0xbd930000ULL, 0xd4e23000ULL, 0xd7f00000ULL, 0xd8000000ULL, 0xa7601000ULL}) {
-        scriptedLowPa = pa;
+    struct PermCase { uint64_t pa; const char *tag; };
+    const PermCase permCases[] = {
+        {0x81d00000ULL, "gunyah-tz"}, {0x82800000ULL, "qdss"}, {0x84a00000ULL, "dsm"},
+        {0x9b000000ULL, "pil-subsys"}, {0x9cb00000ULL, "pil-subsys"},
+        {0xa3500000ULL, "demura"}, {0xa7601000ULL, "uefi-rt"},
+        {0xb8200000ULL, "xbl-slpi"}, {0xbd930000ULL, "xbl-slpi"},
+        {0xd4e23000ULL, "hwfence"}, {0xd7f00000ULL, "piano-log"},
+        {0xd8000000ULL, "tz-hole"}, {0xf3800000ULL, "vms"},
+        {0xfc800000ULL, "splash"}, {0xff800000ULL, "llcc-lpi"},
+    };
+    for (const auto &pc : permCases) {
+        logs.clear();
+        const unsigned beforeLow = lowAttempts;
+        scriptedLowPa = pc.pa;
         budget = 5;
         expectDirtyReject = true;
         Qtee carved;
         assert(carved.preallocateTaBuffer(ta));
         expectDirtyReject = false;
+        assert(lowAttempts == beforeLow + 1);
         assert(carved.payloadClass() == AddrClass::High64);
         assert(carved.payloadLowReason() == Reason::SafeCarveout);
+        assert(carved.payloadLowCarveoutTag() && std::string(carved.payloadLowCarveoutTag()) == pc.tag);
+        assert(carved.payloadLowSkipped() == 0 && !carved.payloadLowSkipTag());
         assert(carved.payloadHighReason() == Reason::Ok);
+        const std::string want = std::string("lowReason=safe-carveout:") + pc.tag + " highReason=ok";
+        assert(logs.size() == 1 && logs[0].find(want) != std::string::npos);
+        char hex[32];
+        snprintf(hex, sizeof(hex), "%llx", static_cast<unsigned long long>(pc.pa));
+        assert(logs[0].find(hex) == std::string::npos);
         carved.shutdown();
         carved.releasePreallocatedTaBuffer();
     }
+
+    // Skippable live gaps (ramoops, eva-lo, eva-hi) stay strictly denied, are held untouched
+    // and released, and allow allocation to advance into verified kLow32Adopted memory.
+    outsideSpans = savedSpans;
+    const unsigned allocatedBeforeSkip = allocated, completedBeforeSkip = completed;
+    logs.clear();
+    scriptedLowQueue = {0xa3400000ULL, 0xa347e000ULL, 0xa6180000ULL};
+    scriptedLowPos = 0;
+    budget = 6;
+    expectDirtyReject = true;
+    Qtee skipRamoops;
+    assert(skipRamoops.preallocateTaBuffer(ta));
+    expectDirtyReject = false;
+    assert(skipRamoops.payloadClass() == AddrClass::Low32 && skipRamoops.stagedPayload_.pa == 0xa6180000ULL);
+    assert(skipRamoops.payloadLowReason() == Reason::Ok && !skipRamoops.payloadLowCarveoutTag());
+    assert(skipRamoops.payloadLowSkipped() == 2 && std::string(skipRamoops.payloadLowSkipTag()) == "ramoops");
+    assert(logs[0].find("lowReason=ok highReason=none lowSkip=2 lowSkipTag=ramoops") != std::string::npos);
+    assert(logs[0].find("a3400000") == std::string::npos && logs[0].find("a6180000") == std::string::npos);
+    skipRamoops.shutdown();
+    skipRamoops.releasePreallocatedTaBuffer();
+    assert(released == allocated && completed == completedBeforeSkip + 6 && allocated == allocatedBeforeSkip + 6);
+
+    // Exhaust both eva-lo (8 runs) and eva-hi (10 runs) before landing in 0xbd980000.
+    logs.clear();
+    scriptedLowQueue.clear();
+    for (uint64_t i = 0; i < 8; ++i) scriptedLowQueue.push_back(0xfc400000ULL + i * capacity);
+    for (uint64_t i = 0; i < 10; ++i) scriptedLowQueue.push_back(0xff300000ULL + i * capacity);
+    scriptedLowQueue.push_back(0xbd980000ULL);
+    scriptedLowPos = 0;
+    budget = 22;
+    expectDirtyReject = true;
+    Qtee skipEva;
+    assert(skipEva.preallocateTaBuffer(ta));
+    expectDirtyReject = false;
+    assert(skipEva.payloadClass() == AddrClass::Low32 && skipEva.stagedPayload_.pa == 0xbd980000ULL);
+    assert(skipEva.payloadLowSkipped() == 18 && std::string(skipEva.payloadLowSkipTag()) == "eva-lo");
+    assert(logs[0].find("lowReason=ok highReason=none lowSkip=18 lowSkipTag=eva-lo") != std::string::npos);
+    skipEva.shutdown();
+    skipEva.releasePreallocatedTaBuffer();
+    assert(released == allocated && completed + 1 == allocated);
+
+    // Skippable gap followed by nullptr preserves safe-carveout:ramoops (not null-alloc).
+    logs.clear();
+    scriptedLowQueue = {0xa3400000ULL, 0ULL};
+    scriptedLowPos = 0;
+    budget = 5;
+    expectDirtyReject = true;
+    Qtee skipThenNull;
+    assert(skipThenNull.preallocateTaBuffer(ta));
+    expectDirtyReject = false;
+    assert(skipThenNull.payloadClass() == AddrClass::High64);
+    assert(skipThenNull.payloadLowReason() == Reason::SafeCarveout);
+    assert(std::string(skipThenNull.payloadLowCarveoutTag()) == "ramoops");
+    assert(skipThenNull.payloadLowSkipped() == 1 && std::string(skipThenNull.payloadLowSkipTag()) == "ramoops");
+    assert(logs[0].find("lowReason=safe-carveout:ramoops highReason=ok lowSkip=1 lowSkipTag=ramoops") != std::string::npos);
+    skipThenNull.shutdown();
+    skipThenNull.releasePreallocatedTaBuffer();
+    assert(released == allocated && completed + 1 == allocated);
+
+    // Duplicate skippable PA breaks immediately without looping.
+    logs.clear();
+    scriptedLowQueue = {0xa3400000ULL, 0xa3400000ULL, 0xa6180000ULL};
+    scriptedLowPos = 0;
+    budget = 6;
+    expectDirtyReject = true;
+    Qtee skipDup;
+    assert(skipDup.preallocateTaBuffer(ta));
+    expectDirtyReject = false;
+    assert(skipDup.payloadClass() == AddrClass::High64);
+    assert(skipDup.payloadLowReason() == Reason::SafeCarveout);
+    assert(std::string(skipDup.payloadLowCarveoutTag()) == "ramoops");
+    assert(skipDup.payloadLowSkipped() == 1 && scriptedLowPos == 2);
+    skipDup.shutdown();
+    skipDup.releasePreallocatedTaBuffer();
+    assert(released == allocated && completed + 1 == allocated);
+
+    // Skippable gap followed by permanent carveout fails fast and reports the permanent tag.
+    outsideSpans = {{0x80000000ULL, 0x100000000ULL}};
+    logs.clear();
+    scriptedLowQueue = {0xa3400000ULL, 0xa3500000ULL, 0xa6180000ULL};
+    scriptedLowPos = 0;
+    budget = 6;
+    expectDirtyReject = true;
+    Qtee skipThenPerm;
+    assert(skipThenPerm.preallocateTaBuffer(ta));
+    expectDirtyReject = false;
+    assert(skipThenPerm.payloadClass() == AddrClass::High64);
+    assert(skipThenPerm.payloadLowReason() == Reason::SafeCarveout);
+    assert(std::string(skipThenPerm.payloadLowCarveoutTag()) == "demura");
+    assert(skipThenPerm.payloadLowSkipped() == 1 && std::string(skipThenPerm.payloadLowSkipTag()) == "ramoops");
+    assert(logs[0].find("lowReason=safe-carveout:demura highReason=ok lowSkip=1 lowSkipTag=ramoops") != std::string::npos);
+    skipThenPerm.shutdown();
+    skipThenPerm.releasePreallocatedTaBuffer();
+    assert(released == allocated && completed + 1 == allocated);
+
+    // More than kLow32SkipMax skippable hits stops cleanly at the cap and releases every descriptor.
+    outsideSpans = savedSpans;
+    logs.clear();
+    scriptedLowQueue.clear();
+    for (uint64_t i = 0; i < Qtee::kLow32SkipMax + 1u; ++i)
+        scriptedLowQueue.push_back(0xff300000ULL + i * 0x1000ULL);
+    scriptedLowPos = 0;
+    budget = 30;
+    expectDirtyReject = true;
+    Qtee skipCap;
+    assert(skipCap.preallocateTaBuffer(ta));
+    expectDirtyReject = false;
+    assert(skipCap.payloadClass() == AddrClass::High64);
+    assert(skipCap.payloadLowReason() == Reason::SafeCarveout);
+    assert(std::string(skipCap.payloadLowCarveoutTag()) == "eva-hi");
+    assert(skipCap.payloadLowSkipped() == Qtee::kLow32SkipMax && scriptedLowPos == Qtee::kLow32SkipMax + 1u);
+    skipCap.shutdown();
+    skipCap.releasePreallocatedTaBuffer();
+    assert(released == allocated && completed + 1 == allocated);
+    scriptedLowQueue.clear();
+    scriptedLowPos = 0;
+
+    // formatReserveReason() bounds, truncation, and non-carveout tag suppression.
+    char rbuf[20];
+    Qtee::formatReserveReason(Reason::SafeCarveout, "pil-subsys", rbuf, 0);
+    Qtee::formatReserveReason(Reason::SafeCarveout, "pil-subsys", nullptr, sizeof(rbuf));
+    Qtee::formatReserveReason(Reason::SafeCarveout, "pil-subsys", rbuf, 1);
+    assert(rbuf[0] == '\0');
+    Qtee::formatReserveReason(Reason::SafeCarveout, "pil-subsys", rbuf, sizeof(rbuf));
+    assert(std::string(rbuf) == "safe-carveout:pil-s");
+    char rfull[48];
+    Qtee::formatReserveReason(Reason::SafeCarveout, "ramoops", rfull, sizeof(rfull));
+    assert(std::string(rfull) == "safe-carveout:ramoops");
+    Qtee::formatReserveReason(Reason::SafeCarveout, nullptr, rfull, sizeof(rfull));
+    assert(std::string(rfull) == "safe-carveout");
+    Qtee::formatReserveReason(Reason::SafeCarveout, "", rfull, sizeof(rfull));
+    assert(std::string(rfull) == "safe-carveout");
+    Qtee::formatReserveReason(Reason::NullAlloc, "ramoops", rfull, sizeof(rfull));
+    assert(std::string(rfull) == "null-alloc");
 
     // Above-4 GiB, unaligned, prepare-fail, and bad-extent diagnostics report exact reasons.
     outsideSpans = savedSpans;

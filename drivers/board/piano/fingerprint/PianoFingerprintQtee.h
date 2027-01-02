@@ -38,7 +38,7 @@ public:
         int32_t lastRefusalStatus;
         const char *lastErrorClass, *lastMissingClass;
     };
-    static constexpr uint32_t kDiagLogLimit = 16u, kGpfsMissingOp = 0xcu;
+    static constexpr uint32_t kDiagLogLimit = 16u, kGpfsMissingOp = 0xcu, kLow32SkipMax = 24u;
     static constexpr int32_t kMissingError = 2;
     static constexpr AddrClass addrClassFor(uint64_t pa, uint32_t size) {
         if (!pa || !size) return AddrClass::Unallocated;
@@ -80,6 +80,17 @@ public:
             default: return "none";
         }
     }
+    static void formatReserveReason(ReserveReason r, const char *tag, char *out, size_t cap) {
+        if (!out || !cap) return;
+        size_t pos = 0;
+        const char *base = reserveReasonName(r);
+        while (base[pos] && pos + 1 < cap) { out[pos] = base[pos]; ++pos; }
+        if (r == ReserveReason::SafeCarveout && tag && tag[0] && pos + 1 < cap) {
+            out[pos++] = ':';
+            for (size_t i = 0; tag[i] && pos + 1 < cap; ++i) out[pos++] = tag[i];
+        }
+        out[pos] = '\0';
+    }
     static constexpr ReserveReason reasonFromRegionCheck(RegionCheck c) {
         switch (c) {
             case RegionCheck::Ok: return ReserveReason::Ok;
@@ -117,6 +128,9 @@ public:
     uint32_t payloadCapacity() const { return payloadCapacity_; }
     ReserveReason payloadLowReason() const { return payloadLowReason_; }
     ReserveReason payloadHighReason() const { return payloadHighReason_; }
+    const char *payloadLowCarveoutTag() const { return payloadLowCarveoutTag_; }
+    const char *payloadLowSkipTag() const { return payloadLowSkipTag_; }
+    uint32_t payloadLowSkipped() const { return payloadLowSkipped_; }
     const Diag &diag() const { return diag_; }
     const Diag &lastRunDiag() const { return runDiag_; }
 
@@ -156,6 +170,9 @@ private:
     uint32_t payloadCapacity_ = 0;
     ReserveReason payloadLowReason_ = ReserveReason::NotTried;
     ReserveReason payloadHighReason_ = ReserveReason::NotTried;
+    const char *payloadLowCarveoutTag_ = nullptr;
+    const char *payloadLowSkipTag_ = nullptr;
+    uint32_t payloadLowSkipped_ = 0;
     Diag diag_ = {}, runDiag_ = {};
     bool available_ = false, faulted_ = false, controllerReady_ = false;
 

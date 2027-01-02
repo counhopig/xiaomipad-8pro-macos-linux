@@ -119,58 +119,124 @@ void Qtee::probe() {
 static_assert(Qtee::kMissingError == listener::kMissing, "missing error mismatch");
 
 bool Qtee::reserve(Region &region, uint32_t size, bool low) {
-    auto recordReason = [&](ReserveReason reason) {
-        if (&region == &stagedPayload_) (low ? payloadLowReason_ : payloadHighReason_) = reason;
+    const bool trackPayload = &region == &stagedPayload_;
+    auto recordReason = [&](ReserveReason reason, const char *tag = nullptr) {
+        if (!trackPayload) return;
+        if (low) {
+            payloadLowReason_ = reason;
+            payloadLowCarveoutTag_ = reason == ReserveReason::SafeCarveout ? tag : nullptr;
+        } else {
+            payloadHighReason_ = reason;
+        }
     };
+    if (trackPayload && low) {
+        payloadLowCarveoutTag_ = nullptr;
+        payloadLowSkipTag_ = nullptr;
+        payloadLowSkipped_ = 0;
+    }
     if (region.inUse()) { recordReason(ReserveReason::InUse); return false; }
     if (!size || size > PIANO_FP_IMAGE_MAX) { recordReason(ReserveReason::BadSize); return false; }
     // Both address classes require descriptor-owned pages validated by checkRegion.
     // Low32 additionally confirms XNU outside-memory adoption on every 4 KiB page.
+    // For the three live-adopted legacy/unconfirmed gaps (ramoops, eva-lo, eva-hi),
+    // keep them strictly denied and hold rejected descriptors untouched while retrying
+    // so an ascending allocator advances into a verified kLow32Adopted span.
     const uint64_t mask = low ? 0xfffff000ULL : 0xfffffffff000ULL;
-    auto *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task, IOOptionBits(kIODirectionInOut) | kIOMemoryPhysicallyContiguous, size, mask);
-    if (!memory) { recordReason(ReserveReason::NullAlloc); return false; }
-    if (memory->prepare() != kIOReturnSuccess) {
-        memory->release();
-        recordReason(ReserveReason::PrepareFail);
-        return false;
-    }
-    IOByteCount extent = 0;
-    const auto pa = memory->getPhysicalSegment(0, &extent, kIOMemoryMapperNone);
-    auto *va = static_cast<uint8_t *>(memory->getBytesNoCopy());
-    ReserveReason failReason = ReserveReason::Ok;
-    if (!va || extent < size) {
-        failReason = ReserveReason::BadExtent;
-    } else if (pa & 0xfff) {
-        failReason = ReserveReason::Unaligned;
-    } else {
-        const auto check = checkRegion(pa, size, gPhysBase, gPhysSize, low);
-        if (check != RegionCheck::Ok) {
-            failReason = reasonFromRegionCheck(check);
-        } else if (low) {
-#ifdef KERNEL
-            const bool adopted = isAdoptedOutside(
-                pa, size, arm_vm_outside_range,
-                [](uint64_t page) { return pmap_valid_page(ppnum_t(page >> 12)) != 0; });
-#else
-            const bool adopted = isAdoptedOutside(pa, size, hostOutsideRange, hostOutsideValid);
-#endif
-            if (!adopted) failReason = ReserveReason::SafeNotAdopted;
+    const uint32_t maxAttempts = low ? (kLow32SkipMax + 1u) : 1u;
+    IOBufferMemoryDescriptor *skipped[kLow32SkipMax] = {};
+    uint64_t skippedPa[kLow32SkipMax] = {};
+    uint32_t skippedCount = 0;
+    const char *firstSkipTag = nullptr;
+    ReserveReason failReason = ReserveReason::NullAlloc;
+    const char *failTag = nullptr;
+    bool reserved = false;
+
+    for (uint32_t attempt = 0; attempt < maxAttempts; ++attempt) {
+        auto *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task, IOOptionBits(kIODirectionInOut) | kIOMemoryPhysicallyContiguous, size, mask);
+        if (!memory) {
+            if (!skippedCount) { failReason = ReserveReason::NullAlloc; failTag = nullptr; }
+            break;
         }
-    }
-    if (failReason != ReserveReason::Ok) {
+        if (memory->prepare() != kIOReturnSuccess) {
+            memory->release();
+            failReason = ReserveReason::PrepareFail;
+            failTag = nullptr;
+            break;
+        }
+        IOByteCount extent = 0;
+        const auto pa = memory->getPhysicalSegment(0, &extent, kIOMemoryMapperNone);
+        auto *va = static_cast<uint8_t *>(memory->getBytesNoCopy());
+        const char *carveoutTag = nullptr;
+        bool skippable = false;
+        ReserveReason reason = ReserveReason::Ok;
+        if (!va || extent < size) {
+            reason = ReserveReason::BadExtent;
+        } else if (pa & 0xfff) {
+            reason = ReserveReason::Unaligned;
+        } else {
+            const auto check = checkRegion(pa, size, gPhysBase, gPhysSize, low, &carveoutTag);
+            if (check != RegionCheck::Ok) {
+                reason = reasonFromRegionCheck(check);
+                if (low && check == RegionCheck::Carveout) {
+                    const auto *hit = low32CarveoutHit(pa, size);
+                    skippable = hit && hit->skippable;
+                }
+            } else if (low) {
+#ifdef KERNEL
+                const bool adopted = isAdoptedOutside(
+                    pa, size, arm_vm_outside_range,
+                    [](uint64_t page) { return pmap_valid_page(ppnum_t(page >> 12)) != 0; });
+#else
+                const bool adopted = isAdoptedOutside(pa, size, hostOutsideRange, hostOutsideValid);
+#endif
+                if (!adopted) reason = ReserveReason::SafeNotAdopted;
+            }
+        }
+        if (reason == ReserveReason::Ok) {
+            region.memory = memory;
+            region.va = va;
+            region.pa = pa;
+            region.size = region.capacity = size;
+            region.addrClass = addrClassFor(pa, size);
+            reserved = true;
+            break;
+        }
+        if (skippable && skippedCount < kLow32SkipMax) {
+            bool duplicate = false;
+            for (uint32_t i = 0; i < skippedCount; ++i)
+                if (skippedPa[i] == pa) { duplicate = true; break; }
+            if (!duplicate) {
+                skipped[skippedCount] = memory;
+                skippedPa[skippedCount] = pa;
+                if (!firstSkipTag) firstSkipTag = carveoutTag;
+                ++skippedCount;
+                failReason = reason;
+                failTag = carveoutTag;
+                continue;
+            }
+        }
         memory->complete();
         memory->release();
-        recordReason(failReason);
+        failReason = reason;
+        failTag = carveoutTag;
+        break;
+    }
+
+    for (uint32_t i = 0; i < skippedCount; ++i) {
+        skipped[i]->complete();
+        skipped[i]->release();
+    }
+    if (trackPayload && low) {
+        payloadLowSkipped_ = skippedCount;
+        payloadLowSkipTag_ = firstSkipTag;
+    }
+    if (!reserved) {
+        recordReason(failReason, failTag);
         return false;
     }
-    region.memory = memory;
-    region.va = va;
-    region.pa = pa;
-    region.size = region.capacity = size;
-    region.addrClass = addrClassFor(pa, size);
     recordReason(ReserveReason::Ok);
-    if (&region == &stagedPayload_) {
+    if (trackPayload) {
         payloadClass_ = region.addrClass;
         payloadCapacity_ = size;
     }
@@ -265,6 +331,9 @@ void Qtee::logRefusal(uint32_t command, uint32_t payloadBytes, uint32_t reqOutBy
 bool Qtee::preallocateTaBuffer(uint32_t bytes) {
     payloadLowReason_ = ReserveReason::NotTried;
     payloadHighReason_ = ReserveReason::NotTried;
+    payloadLowCarveoutTag_ = nullptr;
+    payloadLowSkipTag_ = nullptr;
+    payloadLowSkipped_ = 0;
     const bool ok = reserve(stagedTa_, wire::sharedBytes(bytes), false);
     const bool invokeOk = reserve(stagedInvoke_, wire::kInvokeBytes, false);
     const bool gpfsOk = reserve(stagedGpfs_, wire::sharedBytes(wire::kGpfsBytes), false);
@@ -278,11 +347,14 @@ bool Qtee::preallocateTaBuffer(uint32_t bytes) {
         payloadClass_ = AddrClass::Unallocated;
         payloadCapacity_ = 0;
     }
+    char lowReasonBuf[48];
+    formatReserveReason(payloadLowReason_, payloadLowCarveoutTag_, lowReasonBuf, sizeof(lowReasonBuf));
     IOLog("PianoFingerprint: prealloc ta=%u invoke=%u gpfs=%u payload=%u payloadClass=%s payloadCap=%u "
-          "lowReason=%s highReason=%s\n",
+          "lowReason=%s highReason=%s lowSkip=%u lowSkipTag=%s\n",
           unsigned(ok), unsigned(invokeOk), unsigned(gpfsOk), unsigned(reserved),
           addrClassName(payloadClass_), payloadCapacity_,
-          reserveReasonName(payloadLowReason_), reserveReasonName(payloadHighReason_));
+          lowReasonBuf, reserveReasonName(payloadHighReason_),
+          payloadLowSkipped_, payloadLowSkipTag_ ? payloadLowSkipTag_ : "none");
     return ok && reserved;
 }
 

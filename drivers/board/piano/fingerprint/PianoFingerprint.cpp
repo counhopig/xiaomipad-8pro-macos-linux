@@ -397,8 +397,13 @@ void PianoFingerprint::publishDiag() {
     const auto &d = qtee_.diag();
     setProperty("PianoFingerprintPayloadClass", Qtee::addrClassName(qtee_.payloadClass()));
     setProperty("PianoFingerprintPayloadCap", qtee_.payloadCapacity(), 32);
-    setProperty("PianoFingerprintLowReason", Qtee::reserveReasonName(qtee_.payloadLowReason()));
+    char lowReasonBuf[48];
+    Qtee::formatReserveReason(qtee_.payloadLowReason(), qtee_.payloadLowCarveoutTag(),
+                              lowReasonBuf, sizeof(lowReasonBuf));
+    setProperty("PianoFingerprintLowReason", lowReasonBuf);
     setProperty("PianoFingerprintHighReason", Qtee::reserveReasonName(qtee_.payloadHighReason()));
+    setProperty("PianoFingerprintLowSkip", qtee_.payloadLowSkipped(), 32);
+    setProperty("PianoFingerprintLowSkipTag", qtee_.payloadLowSkipTag() ? qtee_.payloadLowSkipTag() : "none");
     setProperty("PianoFingerprintCallbacks", d.callbacks, 32);
     setProperty("PianoFingerprintFsCalls", d.fsCalls, 32);
     setProperty("PianoFingerprintGpfsCalls", d.gpfsCalls, 32);
