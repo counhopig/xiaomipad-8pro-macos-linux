@@ -24,6 +24,12 @@ sed -n '/^static bool is_delete(/,/^}/p; /^static FpCode send_fingers(/,/^}/p; /
 sed -n '/^static pthread_cond_t released/,/^static pthread_mutex_t operation/p;
     /^static uint64_t last_used/p; /^typedef struct {$/,/^static bool deleting/p' piano_fpd.c > "$out/ownership.inc"
 sed -n '/^static bool preempt_verify(/,/^}/p; /^static FpCode dispatch_request(/,/^}/p' piano_fpd.c >> "$out/dispatcher.inc"
+sed -n '/^void piano_fp_wipe_bio_request(/,/^}/p' piano_fp_client.c > "$out/wipe.inc"
+sed -n '/^kern_return_t piano_fp_arm_bio_unlock(/,/^}/p' piano_fp_client.c > "$out/arm.inc"
+sed -n '/^static FpCode report_gf(/,/^}/p; /^static FpCode verify(/,/^}/p;
+    /^static FpCode cancel_active(/,/^}/p; /^static FpCode verify_lock(/,/^}/p' piano_fpd.c > "$out/verify.inc"
+clang -std=gnu17 "${flags[@]}" -pthread -I"$out" tests/test_bio_unlock.c "$out"/*.o -o "$out/test_bio_unlock"
+"$out/test_bio_unlock"
 sed -n '/^static GfTransport transport/,/^}/p; /^static GfResult prepare_sensor(/,/^}/p; /^static FpCode enumerate(/,/^}/p;
     /^static bool rollback_owner(/,/^}/p; /^static GfResult recover_enrollment(/,/^}/p; /^static FpCode enroll(/,/^}/p; /^static FpCode remove_owned(/,/^}/p' piano_fpd.c > "$out/sensor.inc"
 sed -n '/^static uint32_t get32(/,/^}/p; /^static void put32(/,/^}/p;

@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # Piano Goodix fingerprint authentication
 
-Experimental Route B (Issue #41) supports only local `sudo` in the owner's GUI session with password fallback. [Native Touch ID (Route C) remains disabled](../../docs/FAQ.en.md#why-is-touch-id-missing-from-system-settings-on-piano).
+Experimental Route B (Issue #41) supports only local `sudo` in the owner's GUI session with password fallback. [Native Touch ID (Route C) defaults off](../../docs/FAQ.en.md#why-is-touch-id-missing-from-system-settings-on-piano).
 
 Default and public desktop builds omit the helpers. For personal desktop builds, adding `--fingerprint-helpers` to `tools/build` signs and stages `piano_fpd`, `piano-fp-cli`, `piano_lock_agent` and `pam_piano_fp.so` under `/opt/piano/fingerprint/bin` with installation resources in the parent directory. Staging leaves PAM and authentication disabled. Installation, enrollment and owner opt-in are separate steps.
 
@@ -21,7 +21,16 @@ before locking. It exits successfully for other users. It reports lock state
 and requests lock before sleep and again after wake when password-on-wake is
 enabled. This depends on the login framework's SACLockScreenImmediate symbol.
 Keep macOS password-on-wake enabled. There is no HUD or synthetic keyboard.
-Fingerprint screen unlock is disabled.
+The resident agent never starts a scan. While the owner's local GUI session is
+locked and the agent is reporting state, an explicit `piano-fp-cli bio-unlock`
+or `piano_lock_agent --bio-unlock` requests one match. This requires
+`piano-fp=1 piano-fp-native=1` and a password-authorized kernel binding.
+Cancellation accepted before the broker commits to selector 10 prevents the
+call. Once committed, cancel returns `FP_NOT_FOUND` and the selector result stands.
+Success means AKS accepted the receipt. This does not install a login bridge
+or dismiss the lock screen. The result frame carries the selector's IOReturn
+in `value` when called. Unsupported and not-ready return `FP_UNAVAILABLE`,
+and a refusal returns `FP_DENIED`. Plain verify and sudo never arm unlock.
 
 Trust extends to the kernel, root broker, console session and owner-extracted
 Goodix gfpia QTEE TA. A match must carry a fresh 64-bit operation challenge,

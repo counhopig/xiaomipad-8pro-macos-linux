@@ -40,7 +40,7 @@ bool fp_name_valid(const char name[FP_NAME_BYTES]) {
 }
 
 FpCode fp_authorize(const FpRequest *req, uid_t peer, uid_t owner) {
-    if (req->version != FP_VERSION || req->action < FP_PING || req->action > FP_SUMMARY ||
+    if (req->version != FP_VERSION || req->action < FP_PING || req->action > FP_BIO_UNLOCK ||
         !fp_name_valid(req->name)) return FP_INVALID;
     FpAction action = (FpAction)req->action;
     bool pam_auth = action == FP_SUDO_CHECK || action == FP_SUDO_VERIFY || action == FP_LOCK_VERIFY;
@@ -60,7 +60,7 @@ FpCode fp_authorize(const FpRequest *req, uid_t peer, uid_t owner) {
 bool fp_peer_policy_allows(FpAction action, bool local_gui, bool is_lock_agent, bool screen_locked) {
     if (action == FP_LOCK_EVENT) return local_gui && is_lock_agent;
     if (!local_gui) return false;
-    if (action == FP_LOCK_VERIFY) return screen_locked;
+    if (action == FP_LOCK_VERIFY || action == FP_BIO_UNLOCK) return screen_locked;
     return !screen_locked || action == FP_PING || action == FP_CANCEL;
 }
 bool fp_requires_auth(uint32_t action) {

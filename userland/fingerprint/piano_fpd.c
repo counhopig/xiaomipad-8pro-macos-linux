@@ -59,7 +59,7 @@ typedef struct {
     int fd;
     uid_t peer, actor;
     unsigned epoch, lock_epoch;
-    bool verifying;
+    bool verifying, arm_committed;
     atomic_bool cancelled;
 } Task;
 static Task *active;
@@ -159,10 +159,8 @@ static bool pam_installed(void) {
 static bool lock_pam_installed(void) {
     return pam_entry_installed(LOCK_PAM_PATH) || pam_entry_installed("/etc/pam.d/screensaver_new");
 }
-static uint64_t new_challenge(void) {
-    uint64_t challenge;
-    do { arc4random_buf(&challenge, sizeof(challenge)); } while (!challenge);
-    return challenge;
+static void new_challenge(uint64_t *challenge) {
+    do { arc4random_buf(challenge, sizeof(*challenge)); } while (!*challenge);
 }
 static bool emit(Task *task, FpReply reply) {
     reply.version = FP_VERSION;
@@ -268,12 +266,14 @@ static FpCode enumerate(const FpDb *db, FpReply *reply) {
 static FpCode verify(Task *task, FpDb *db, bool sudo_auth, FpReply *reply) {
     if (!db->count || !console_owner() || atomic_load(&screen_locked) ||
         (sudo_auth && (!(db->flags & FP_SUDO_ENABLED) || !pam_installed()))) return FP_DENIED;
-    uint64_t challenge = new_challenge();
     if (!emit(task, (FpReply){.frame = FP_PROMPT, .message = "Touch the fingerprint sensor."}))
         return FP_CANCELLED;
     GfFinger matched;
+    uint64_t challenge;
+    new_challenge(&challenge);
     GfResult r = gf_verify(&engine, sudo_auth ? 8000 : 25000, challenge, keep_going,
                            sudo_auth ? NULL : progress, task, &matched);
+    *(volatile uint64_t *)&challenge = 0;
     if (r != GF_OK) return report_gf(r, reply);
     if (!keep_going(task) || !same_owner() || !console_owner() || atomic_load(&screen_locked))
         return FP_CANCELLED;
@@ -287,18 +287,56 @@ static FpCode verify(Task *task, FpDb *db, bool sudo_auth, FpReply *reply) {
     return FP_SUCCESS;
 }
 static FpCode verify_lock(Task *task, FpDb *db, FpReply *reply) {
-    if (!atomic_load(&screen_locked) || !(reply->flags & FP_LOCK_READY) || !(db->flags & FP_LOCK_REQUESTED) ||
-        !db->count || !console_owner()) return FP_DENIED;
+    if (!atomic_load(&screen_locked) || !db->count || !console_owner()) return FP_DENIED;
     if (!keep_going(task)) return FP_CANCELLED;
     GfResult r = prepare_sensor(keep_going, task);
     if (r != GF_OK) return report_gf(r, reply);
     FpCode code = enumerate(db, reply);
     if (code != FP_SUCCESS) return code;
     GfFinger matched;
-    r = gf_verify(&engine, 10000, new_challenge(), keep_going, NULL, task, &matched);
-    if (r != GF_OK) return report_gf(r, reply);
-    if (!keep_going(task) || !same_owner() || !console_owner()) return FP_CANCELLED;
-    return fp_db_find(db, matched) ? FP_SUCCESS : FP_NO_MATCH;
+    PianoFpBioRequest bio = {.uid = owner};
+    new_challenge(&bio.challenge);
+    r = gf_verify(&engine, 10000, bio.challenge, keep_going, NULL, task, &matched);
+    if (r != GF_OK) code = report_gf(r, reply);
+    else if (!fp_db_find(db, matched)) code = FP_NO_MATCH;
+    else if (!same_owner() || !console_owner() || !atomic_load(&screen_locked) || !keep_going(task))
+        code = FP_CANCELLED;
+    if (code == FP_SUCCESS) {
+        // Serialize the last cancellation check with FP_CANCEL and delete.
+        // Keep the selector itself outside the ownership lock.
+        pthread_mutex_lock(&operation);
+        if (atomic_load(&task->cancelled)) code = FP_CANCELLED;
+        else task->arm_committed = true;
+        pthread_mutex_unlock(&operation);
+    }
+    if (code != FP_SUCCESS) {
+        piano_fp_wipe_bio_request(&bio);
+        return code;
+    }
+
+    // The kernel retains the match across gf_verify's final Cancel. No retry.
+    bio.fid = matched.fid;
+    kern_return_t result = piano_fp_arm_bio_unlock(&client, &bio);
+    reply->value = (uint32_t)result;
+    const char *message;
+    switch (result) {
+        case KERN_SUCCESS: message = "Native biometric unlock armed."; break;
+        case kIOReturnUnsupported:
+            message = "Native biometric unlock unsupported. Check driver and piano-fp-native=1.";
+            code = FP_UNAVAILABLE;
+            break;
+        case kIOReturnNotPermitted:
+            message = "Native biometric unlock denied. Use your password.";
+            code = FP_DENIED;
+            break;
+        case kIOReturnNotReady:
+            message = "Native biometric unlock not ready. Use your password.";
+            code = FP_UNAVAILABLE;
+            break;
+        default: message = "Native biometric unlock failed."; code = FP_FAILED; break;
+    }
+    snprintf(reply->message, sizeof(reply->message), "%s", message);
+    return code;
 }
 // Reconciliation remains under exclusive ownership even if the peer left.
 static bool rollback_owner(void *ctx) {
@@ -490,7 +528,10 @@ static FpCode perform(Task *task, const FpRequest *req, FpReply *reply) {
         reply->flags = db.flags | (reply->flags & (FP_PAM_INSTALLED | FP_LOCK_READY));
         return code;
     }
-    if (req->action == FP_LOCK_VERIFY) return verify_lock(task, &db, reply);
+    if (req->action == FP_LOCK_VERIFY && (!(reply->flags & FP_LOCK_READY) || !(db.flags & FP_LOCK_REQUESTED)))
+        return FP_DENIED;
+    if (req->action == FP_LOCK_VERIFY || req->action == FP_BIO_UNLOCK)
+        return verify_lock(task, &db, reply);
     if (req->action == FP_SUDO_VERIFY && (!(db.flags & FP_SUDO_ENABLED) || !db.count ||
                                           !pam_installed())) return FP_DENIED;
     GfResult r = prepare_sensor(keep_going, task);
@@ -549,7 +590,7 @@ static int32_t sensor_call(void *ctx, uint32_t selector, const void *in, size_t 
 // Reserve the next turn before prompting so enrollment cannot race a delete.
 static bool preempt_verify(void) {
     uint64_t deadline = now_ms() + 45;
-    atomic_store(&active->cancelled, true);
+    if (!active->arm_committed) atomic_store(&active->cancelled, true);
     while (active) {
         uint64_t now = now_ms();
         if (now >= deadline) return false;
@@ -589,17 +630,29 @@ static FpCode dispatch_request(Task *task, const FpRequest *req, FpReply *reply)
     }
     bool pam = req->action == FP_SUDO_VERIFY || req->action == FP_LOCK_VERIFY;
     task->actor = pam ? owner : task->peer;
-    task->verifying = pam || req->action == FP_VERIFY;
+    task->verifying = pam || req->action == FP_VERIFY || req->action == FP_BIO_UNLOCK;
+    task->arm_committed = false;
     active = task;
     pthread_mutex_unlock(&operation);
 
     FpCode code = perform(task, req, reply);
-    if (task->verifying && code == FP_SUCCESS && !keep_going(task)) code = FP_CANCELLED;
+    if (task->verifying && !task->arm_committed && code == FP_SUCCESS && !keep_going(task)) code = FP_CANCELLED;
     pthread_mutex_lock(&operation);
-    if (task->verifying && atomic_load(&task->cancelled)) code = FP_CANCELLED;
+    if (task->verifying && !task->arm_committed && atomic_load(&task->cancelled)) code = FP_CANCELLED;
     if (req->action != FP_SUMMARY) last_used = now_ms();
     active = NULL;
     pthread_cond_signal(&released);
+    pthread_mutex_unlock(&operation);
+    return code;
+}
+
+static FpCode cancel_active(uid_t peer) {
+    FpCode code = FP_NOT_FOUND;
+    pthread_mutex_lock(&operation);
+    if (active && !active->arm_committed && fp_cancel_allowed(peer, active->actor, true)) {
+        atomic_store(&active->cancelled, true);
+        code = FP_SUCCESS;
+    }
     pthread_mutex_unlock(&operation);
     return code;
 }
@@ -622,10 +675,7 @@ static void *serve(void *descriptor) {
         }
     }
     if (reply.code == FP_SUCCESS && req.action == FP_CANCEL) {
-        pthread_mutex_lock(&operation);
-        if (active && fp_cancel_allowed(task.peer, active->actor, true)) atomic_store(&active->cancelled, true);
-        else reply.code = FP_NOT_FOUND;
-        pthread_mutex_unlock(&operation);
+        reply.code = cancel_active(task.peer);
     } else if (reply.code == FP_SUCCESS && req.action == FP_PING) {
         strlcpy(reply.message, "piano-fpd is reachable.", sizeof(reply.message));
     } else if (reply.code == FP_SUCCESS && req.action == FP_LOCK_EVENT) {

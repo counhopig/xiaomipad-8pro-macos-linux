@@ -40,7 +40,8 @@ static bool read_fixture(const char *path, uid_t uid, FpDb *db) {
 #define console_owner() true
 #define pam_installed() installed
 #define set_policy(req, db, reply) (++writes, FP_SUCCESS)
-#define verify_lock(task, db, reply) FP_FAILED
+static unsigned lock_calls;
+#define verify_lock(task, db, reply) (++lock_calls, FP_SUCCESS)
 #define prepare_sensor(go, task) (++sensor, GF_OK)
 #define report_gf(r, reply) FP_FAILED
 #define gf_probe_irq(e, ms, irq) ((void)(e), memset(irq, 0, sizeof(*(irq))), GF_OK)
@@ -108,5 +109,19 @@ int main(void) {
         assert(dispatch_request(&task, &req, &reply) == FP_DENIED);
         assert(prompts == 3 && writes == 1);
     }
+    req = (FpRequest){.version = FP_VERSION, .action = FP_LOCK_VERIFY, .uid = owner};
+    reply = (FpReply){0};
+    assert(dispatch_request(&task, &req, &reply) == FP_DENIED && !lock_calls);
+    fixture.flags |= FP_LOCK_REQUESTED;
+    assert(dispatch_request(&task, &req, &reply) == FP_DENIED && !lock_calls);
+    reply.flags = FP_LOCK_READY;
+    assert(dispatch_request(&task, &req, &reply) == FP_SUCCESS && lock_calls == 1);
+    fixture.flags = 0;
+    reply = (FpReply){0};
+    req.action = FP_BIO_UNLOCK;
+    assert(fp_authorize(&req, owner, owner) == FP_INVALID);
+    req.uid = 0;
+    assert(fp_authorize(&req, owner, owner) == FP_SUCCESS);
+    assert(dispatch_request(&task, &req, &reply) == FP_SUCCESS && lock_calls == 2 && task.verifying);
     puts("PASS test_management");
 }
