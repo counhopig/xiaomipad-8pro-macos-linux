@@ -41,7 +41,7 @@ static PianoFpClient client;
 static GfEngine engine;
 static uid_t owner;
 static uuid_t owner_uuid;
-static pthread_mutex_t hardware = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t released = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t operation = PTHREAD_MUTEX_INITIALIZER;
 static atomic_bool sleeping;
 static atomic_bool screen_locked = true;
@@ -59,9 +59,11 @@ typedef struct {
     int fd;
     uid_t peer, actor;
     unsigned epoch, lock_epoch;
+    bool verifying;
     atomic_bool cancelled;
 } Task;
 static Task *active;
+static bool deleting, maintaining;
 
 static uint64_t now_ms(void) {
     return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000;
@@ -228,6 +230,13 @@ static FpCode metadata_error(FpReply *reply) {
     strlcpy(reply->message, "Could not read or commit fingerprint metadata.", sizeof(reply->message));
     return FP_FAILED;
 }
+// Only the engine owner reads or advances this process-local high-water mark.
+static uint64_t metadata_generation;
+static bool commit_metadata(FpDb *db) {
+    bool durable = fp_db_write(DB_PATH, db);
+    metadata_generation = db->generation;
+    return durable;
+}
 static FpCode set_policy(const FpRequest *req, FpDb *db, FpReply *reply) {
     if (!console_owner() || atomic_load(&screen_locked)) return FP_DENIED;
     uint32_t flag = req->action == FP_SUDO_SET ? FP_SUDO_ENABLED
@@ -244,17 +253,16 @@ static FpCode set_policy(const FpRequest *req, FpDb *db, FpReply *reply) {
     FpDb updated = *db;
     if (req->value) updated.flags |= flag;
     else updated.flags &= ~flag;
-    if (!fp_db_write(DB_PATH, &updated)) return metadata_error(reply);
+    if (!commit_metadata(&updated)) return metadata_error(reply);
     *db = updated;
     return FP_SUCCESS;
 }
-static FpCode enumerate(FpDb *db, FpReply *reply, size_t *count) {
+static FpCode enumerate(const FpDb *db, FpReply *reply) {
+    size_t count;
     GfFinger ids[GF_MAX_FINGERS];
-    GfResult r = gf_list(&engine, ids, count);
+    GfResult r = gf_list(&engine, ids, &count);
     if (r != GF_OK) return report_gf(r, reply);
-    if (fp_db_reconcile(db, ids, *count)) {
-        if (!fp_db_write(DB_PATH, db)) return metadata_error(reply);
-    }
+    if (!fp_db_matches(db, ids, count)) return metadata_error(reply);
     return FP_SUCCESS;
 }
 static FpCode verify(Task *task, FpDb *db, bool sudo_auth, FpReply *reply) {
@@ -284,41 +292,81 @@ static FpCode verify_lock(Task *task, FpDb *db, FpReply *reply) {
     if (!keep_going(task)) return FP_CANCELLED;
     GfResult r = prepare_sensor(keep_going, task);
     if (r != GF_OK) return report_gf(r, reply);
+    FpCode code = enumerate(db, reply);
+    if (code != FP_SUCCESS) return code;
     GfFinger matched;
     r = gf_verify(&engine, 10000, new_challenge(), keep_going, NULL, task, &matched);
     if (r != GF_OK) return report_gf(r, reply);
     if (!keep_going(task) || !same_owner() || !console_owner()) return FP_CANCELLED;
     return fp_db_find(db, matched) ? FP_SUCCESS : FP_NO_MATCH;
 }
+// Reconciliation remains under exclusive ownership even if the peer left.
+static bool rollback_owner(void *ctx) {
+    (void)ctx;
+    return same_owner();
+}
+static GfResult recover_enrollment(bool *reopened) {
+    bool connected = client.connection != 0;
+    GfResult r = prepare_sensor(rollback_owner, NULL);
+    // DbSave may have reached the sensor before the old handle died.
+    // Only retry if preparation closed that handle, once per enrollment.
+    if (r == GF_IO && connected && !client.connection && !*reopened) {
+        *reopened = true;
+        return prepare_sensor(rollback_owner, NULL);
+    }
+    return r;
+}
 static FpCode enroll(Task *task, const FpRequest *req, FpDb *db, FpReply *reply) {
     if (db->count >= GF_MAX_FINGERS) return FP_FULL;
     if (!console_owner()) return FP_DENIED;
     if (!emit(task, (FpReply){.frame = FP_PROMPT, .message = "Touch and lift your finger repeatedly."}))
         return FP_CANCELLED;
-    GfFinger id;
+    // enumerate() established an exact baseline under exclusive ownership.
+    GfFinger id = {0};
+    engine.last_command = 0;
     GfResult r = gf_enroll(&engine, 180000, keep_going, progress, task, &id);
-    if (r != GF_OK) return report_gf(r, reply);
-    GfFinger stored[GF_MAX_FINGERS];
-    size_t count = 0;
-    r = gf_list(&engine, stored, &count);
-    bool present = false;
-    for (size_t i = 0; r == GF_OK && i < count; ++i)
-        if (stored[i].gid == id.gid && stored[i].fid == id.fid) present = true;
-    if (r != GF_OK || !present) {
-        FpCode code = report_gf(r == GF_OK ? GF_PROTOCOL : r, reply);
-        if (gf_delete(&engine, id) != GF_OK) syslog(LOG_WARNING, "Could not roll back unconfirmed enrollment");
-        return code;
-    }
-    FpRecord *record = &db->records[db->count++];
+    FpCode failure = r == GF_OK ? FP_SUCCESS : report_gf(r, reply);
+    // gf_enroll checks its own list before DbSave. finish_operation preserves
+    // the failing command across cancel, even when capture already filled id.
+    if (engine.last_command != PianoFpDbSave || !id.fid || id.gid != GF_GROUP || fp_db_find(db, id))
+        return r == GF_OK ? report_gf(GF_PROTOCOL, reply) : failure;
+
+    FpDb updated = *db;
+    FpRecord *record = &updated.records[updated.count++];
     record->uid = owner;
     record->id = id;
     if (req->name[0]) memcpy(record->name, req->name, sizeof(record->name));
     else snprintf(record->name, sizeof(record->name), "Fingerprint %u", id.fid);
-    bool authorized = keep_going(task) && same_owner() && console_owner();
-    if (!authorized || !fp_db_write(DB_PATH, db)) {
-        if (gf_delete(&engine, id) != GF_OK) syslog(LOG_WARNING, "Could not roll back unowned GID %u FID %u", id.gid, id.fid);
-        return authorized ? metadata_error(reply) : FP_CANCELLED;
+
+    // A failed save command may still have reached the TA. Compensate only
+    // when the entire observed delta is the one new enrollment.
+    bool reopened = false;
+    if (!engine.ready) {
+        GfResult recovery = recover_enrollment(&reopened);
+        if (recovery != GF_OK) return r == GF_OK ? report_gf(recovery, reply) : failure;
     }
+    FpCode code = enumerate(&updated, reply);
+    if (code != FP_SUCCESS && !engine.ready && recover_enrollment(&reopened) == GF_OK)
+        code = enumerate(&updated, reply);
+    if (code != FP_SUCCESS) return r == GF_OK ? code : failure;
+    if (r == GF_OK) {
+        if (!keep_going(task) || !same_owner() || !console_owner() || atomic_load(&screen_locked))
+            failure = FP_CANCELLED;
+        else if (!commit_metadata(&updated)) {
+            failure = metadata_error(reply);
+            // Never undo a published record after a directory fsync failure.
+            if (updated.generation != db->generation) return failure;
+        }
+    }
+    if (failure != FP_SUCCESS) {
+        FpDb current;
+        if (!same_owner() || !fp_db_read(DB_PATH, owner, &current) ||
+            current.generation != db->generation || fp_db_find(&current, id) ||
+            gf_delete(&engine, id) != GF_OK || enumerate(db, reply) != FP_SUCCESS)
+            syslog(LOG_WARNING, "Could not confirm enrollment rollback for FID %u", id.fid);
+        return failure;
+    }
+    *db = updated;
     reply->gid = id.gid;
     reply->fid = id.fid;
     memcpy(reply->name, record->name, sizeof(reply->name));
@@ -333,14 +381,10 @@ static FpCode remove_owned(Task *task, FpDb *db, const FpRequest *req, FpReply *
         if (!keep_going(task) || !console_owner()) return FP_CANCELLED;
         GfResult r = gf_delete(&engine, id);
         if (r != GF_OK) return report_gf(r, reply);
-        GfFinger remaining[GF_MAX_FINGERS];
-        size_t count;
-        r = gf_list(&engine, remaining, &count);
-        if (r != GF_OK) return report_gf(r, reply);
-        for (size_t n = 0; n < count; ++n)
-            if (remaining[n].gid == id.gid && remaining[n].fid == id.fid) return report_gf(GF_PROTOCOL, reply);
         fp_db_remove(db, i - 1);
-        if (!fp_db_write(DB_PATH, db)) return metadata_error(reply);
+        FpCode code = enumerate(db, reply);
+        if (code != FP_SUCCESS) return code;
+        if (!commit_metadata(db)) return metadata_error(reply);
         if (req->action == FP_DELETE) return FP_SUCCESS;
     }
     return req->action == FP_DELETE ? FP_NOT_FOUND : FP_SUCCESS;
@@ -414,14 +458,20 @@ static bool authenticate(const FpRequest *req) {
     CFRelease(record);
     return ok && same_owner() && console_owner() && !atomic_load(&screen_locked);
 }
+static bool is_delete(uint32_t action) {
+    return action == FP_DELETE || action == FP_DELETE_ALL;
+}
+
 static FpCode perform(Task *task, const FpRequest *req, FpReply *reply) {
     if (!keep_going(task)) return FP_CANCELLED;
     if (req->action == FP_LOCK_SET && req->value) return FP_DENIED;
-    if (fp_requires_auth(req->action) && !authenticate(req)) return FP_DENIED;
+    if (!is_delete(req->action) && fp_requires_auth(req->action) && !authenticate(req)) return FP_DENIED;
     if (!keep_going(task)) return FP_CANCELLED;
     if (req->action == FP_STATUS) return status(reply);
     FpDb db;
-    if (!fp_db_read(DB_PATH, owner, &db)) return metadata_error(reply);
+    if (!fp_db_read(DB_PATH, owner, &db) || db.generation < metadata_generation)
+        return metadata_error(reply);
+    metadata_generation = db.generation;
     reply->flags |= db.flags;
     if (req->action == FP_SUMMARY) {
         reply->value = db.count;
@@ -447,13 +497,11 @@ static FpCode perform(Task *task, const FpRequest *req, FpReply *reply) {
                                  irq.level, irq.count, irq.flags, irq.generation);
         return report_gf(r, reply);
     }
-    size_t actual;
-    FpCode code = enumerate(&db, reply, &actual);
+    FpCode code = enumerate(&db, reply);
     if (code != FP_SUCCESS) return code;
     reply->flags = db.flags | (reply->flags & (FP_PAM_INSTALLED | FP_LOCK_READY));
     switch (req->action) {
         case FP_LIST:
-            reply->value = (uint32_t)(actual - db.count);
             return send_fingers(task, &db);
         case FP_VERIFY: return verify(task, &db, false, reply);
         case FP_SUDO_VERIFY: return verify(task, &db, true, reply);
@@ -469,11 +517,87 @@ static FpCode perform(Task *task, const FpRequest *req, FpReply *reply) {
             FpRecord *record = fp_db_find(&db, (GfFinger){GF_GROUP, req->fid});
             if (!record) return FP_NOT_FOUND;
             memcpy(record->name, req->name, sizeof(record->name));
-            return fp_db_write(DB_PATH, &db) ? FP_SUCCESS : metadata_error(reply);
+            return commit_metadata(&db) ? FP_SUCCESS : metadata_error(reply);
         }
         default: return FP_INVALID;
     }
 }
+// The verify loop normally sleeps for up to 200 ms. Shorten only its IRQ
+// waits, leaving cancellation and all cleanup on the engine owner thread.
+static GfTransport transport;
+static int32_t sensor_call(void *ctx, uint32_t selector, const void *in, size_t in_size,
+                           void *out, size_t out_size) {
+    // piano_gfpia.c capture() checks cancellation between waits. Reserve
+    // the rest of the 45 ms budget for finish_operation() and scheduling.
+    enum { VERIFY_POLL_MS = 10 };
+    PianoFpIrqWaitRequest wait;
+    if (selector == PianoFpIrqWait && in_size == sizeof(wait) && active && active->verifying) {
+        memcpy(&wait, in, sizeof(wait));
+        if (wait.timeoutMs > VERIFY_POLL_MS) wait.timeoutMs = VERIFY_POLL_MS;
+        in = &wait;
+    }
+    return transport.call(ctx, selector, in, in_size, out, out_size);
+}
+
+// operation protects ownership, never held across I/O or password prompts.
+// Reserve the next turn before prompting so enrollment cannot race a delete.
+static bool preempt_verify(void) {
+    uint64_t deadline = now_ms() + 45;
+    atomic_store(&active->cancelled, true);
+    while (active) {
+        uint64_t now = now_ms();
+        if (now >= deadline) return false;
+#ifdef __APPLE__
+        struct timespec delay = {0, (long)(deadline - now) * 1000000};
+        int rc = pthread_cond_timedwait_relative_np(&released, &operation, &delay);
+#else
+        struct timespec end = {deadline / 1000, (long)(deadline % 1000) * 1000000};
+        int rc = pthread_cond_clockwait(&released, &operation, CLOCK_MONOTONIC, &end);
+#endif
+        if (rc) return false;
+    }
+    return now_ms() <= deadline;
+}
+
+static FpCode dispatch_request(Task *task, const FpRequest *req, FpReply *reply) {
+    bool remove = is_delete(req->action);
+    pthread_mutex_lock(&operation);
+    if (maintaining || deleting || (active && !(remove && active->verifying))) {
+        pthread_mutex_unlock(&operation);
+        return FP_BUSY;
+    }
+    if (remove) {
+        deleting = true;
+        pthread_mutex_unlock(&operation);
+        FpCode code = FP_SUCCESS;
+        if (!keep_going(task)) code = FP_CANCELLED;
+        else if (!authenticate(req)) code = FP_DENIED;
+        else if (!keep_going(task)) code = FP_CANCELLED;
+        pthread_mutex_lock(&operation);
+        if (code == FP_SUCCESS && active && !preempt_verify()) code = FP_TIMEOUT;
+        deleting = false;
+        if (code != FP_SUCCESS) {
+            pthread_mutex_unlock(&operation);
+            return code;
+        }
+    }
+    bool pam = req->action == FP_SUDO_VERIFY || req->action == FP_LOCK_VERIFY;
+    task->actor = pam ? owner : task->peer;
+    task->verifying = pam || req->action == FP_VERIFY;
+    active = task;
+    pthread_mutex_unlock(&operation);
+
+    FpCode code = perform(task, req, reply);
+    if (task->verifying && code == FP_SUCCESS && !keep_going(task)) code = FP_CANCELLED;
+    pthread_mutex_lock(&operation);
+    if (task->verifying && atomic_load(&task->cancelled)) code = FP_CANCELLED;
+    if (req->action != FP_SUMMARY) last_used = now_ms();
+    active = NULL;
+    pthread_cond_signal(&released);
+    pthread_mutex_unlock(&operation);
+    return code;
+}
+
 static void *serve(void *descriptor) {
     int fd = (int)(intptr_t)descriptor;
     Task task = {.fd = fd, .epoch = atomic_load(&power_epoch), .lock_epoch = atomic_load(&lock_epoch)};
@@ -509,22 +633,7 @@ static void *serve(void *descriptor) {
                 atomic_fetch_add(&lock_epoch, 1);
         }
     } else if (reply.code == FP_SUCCESS) {
-        if (pthread_mutex_trylock(&hardware)) reply.code = FP_BUSY;
-        else {
-            task.actor = (req.action == FP_SUDO_VERIFY || req.action == FP_LOCK_VERIFY) ? owner : task.peer;
-            pthread_mutex_lock(&operation);
-            active = &task;
-            pthread_mutex_unlock(&operation);
-            reply.code = perform(&task, &req, &reply);
-            if ((req.action == FP_SUDO_VERIFY || req.action == FP_LOCK_VERIFY) &&
-                reply.code == FP_SUCCESS && !keep_going(&task))
-                reply.code = FP_CANCELLED;
-            pthread_mutex_lock(&operation);
-            active = NULL;
-            pthread_mutex_unlock(&operation);
-            if (req.action != FP_SUMMARY) last_used = now_ms();
-            pthread_mutex_unlock(&hardware);
-        }
+        reply.code = dispatch_request(&task, &req, &reply);
     }
     (void)emit(&task, reply);
 done:
@@ -557,7 +666,13 @@ static void power_changed(void *ref, io_service_t service, natural_t type, void 
     }
 }
 static void maintain(void) {
-    if (pthread_mutex_trylock(&hardware)) return;
+    pthread_mutex_lock(&operation);
+    if (active || deleting || maintaining) {
+        pthread_mutex_unlock(&operation);
+        return;
+    }
+    maintaining = true;
+    pthread_mutex_unlock(&operation);
     uint64_t now = now_ms();
     if (client.connection && now - last_used >= IDLE_MS) {
         if (engine.ready && !atomic_load(&sleeping) && gf_release(&engine) != GF_OK)
@@ -565,7 +680,9 @@ static void maintain(void) {
         piano_fp_close(&client);
         engine.ready = false;
     }
-    pthread_mutex_unlock(&hardware);
+    pthread_mutex_lock(&operation);
+    maintaining = false;
+    pthread_mutex_unlock(&operation);
 }
 
 int main(void) {
@@ -585,7 +702,9 @@ int main(void) {
     int listener = listeners[0];
     free(listeners);
     if (fcntl(listener, F_SETFD, FD_CLOEXEC) || fcntl(listener, F_SETFL, O_NONBLOCK)) return 1;
-    engine.io = piano_fp_transport(&client);
+    transport = piano_fp_transport(&client);
+    engine.io = transport;
+    engine.io.call = sensor_call;
     IONotificationPortRef notify = NULL;
     io_object_t registration = IO_OBJECT_NULL;
     power_port = IORegisterForSystemPower(NULL, &notify, power_changed, &registration);
