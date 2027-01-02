@@ -166,6 +166,8 @@ void testCmcmAndEntitlements() {
         kCmdGetSKSLockState, kCmdGetBiometrickitdInfo, kCmdRequestMessageData,
         kCmdGetEnabledForUnlock, kCmdGetSensorInfo, kCmdGetLastMatchEvent,
         kCmdGetBioDeviceList, kCmdIsSensorReady, kCmdGetProtectedConfig,
+        kCmdGetCatacombId, kCmdGetCatacombHash, kCmdGetFreeIdentityCount,
+        kCmdGetCatacombGroupState, kCmdGetBioDeviceInfo,
         kCmdCancel, kCmdGetCatacombState, kCmdNoCatacomb,
         kCmdDisplayStatusChanged, kCmdSystemSleepStateChanged,
         kCmdGetLastWakeFromHibernation, kCmdSetLoggingDataCommand,
@@ -628,6 +630,286 @@ void testHandshakeOpcodes() {
     assert(logger.logged() == 0u && logger.suppressed() == 0u);
 }
 
+void testEnrollPrepOpcodes() {
+    State state;
+    state.initDefaults();
+    std::unique_ptr<Queue> queue(new Queue(Queue::OverflowPolicy::RejectNew, 1));
+    DryRunLogger logger;
+
+    uint8_t inBuf[64] = {};
+    uint8_t outBuf[128] = {};
+    uint8_t payload[32] = {};
+    size_t inLen = 0;
+
+    // All 6 opcodes stay inert when disabled and fail closed without applemesa.allow.
+    const struct { uint16_t cmd; uint16_t ver; size_t pLen; size_t outCap; } cases[] = {
+        {kCmdGetCatacombGroupState, 1u, 0u, 0u},
+        {kCmdGetBioDeviceInfo, 1u, sizeof(BioDeviceQueryV1), sizeof(BioDeviceInfoV1)},
+        {kCmdGetProtectedConfig, 1u, 4u, sizeof(ProtectedConfigPairV1)},
+        {kCmdGetFreeIdentityCount, 1u, 4u, 4u},
+        {kCmdGetFreeIdentityCount, 2u, sizeof(FreeIdentityCountReqV2), 4u},
+        {kCmdGetCatacombId, 1u, 4u, kUuidSize},
+        {kCmdGetCatacombHash, 1u, 4u, sizeof(CatacombHashV1)},
+    };
+    for (const auto &tc : cases) {
+        assert(encodeBmRequest(inBuf, sizeof(inBuf), tc.cmd, tc.ver, 0, payload, tc.pLen, inLen));
+        fillCanary(outBuf, sizeof(outBuf));
+        auto off = dispatchRequest(false, true, inBuf, inLen, inLen,
+                                   tc.outCap ? outBuf : nullptr, tc.outCap,
+                                   kBaseNs, state, queue.get(), logger);
+        assert(off.status == Status::Offline && off.outLen == 0 && !off.dryRunLogged);
+        assertTailClean(outBuf, 0, sizeof(outBuf));
+
+        auto denied = dispatchRequest(true, false, inBuf, inLen, inLen,
+                                      tc.outCap ? outBuf : nullptr, tc.outCap,
+                                      kBaseNs, state, queue.get(), logger);
+        assert(denied.status == Status::NotPermitted && denied.outLen == 0 && !denied.dryRunLogged);
+        assertTailClean(outBuf, 0, sizeof(outBuf));
+    }
+
+    // 0x50 GetCatacombGroupState: ver==1, 0 B payload, returns 0 B even with outCap==0/null.
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetCatacombGroupState, 1u, 0, nullptr, 0, inLen));
+    auto res = dispatchRequest(true, true, inBuf, inLen, inLen, nullptr, 0,
+                               kBaseNs, state, queue.get(), logger);
+    assert(res.status == Status::Ok && res.outLen == 0 && !res.dryRunLogged);
+    fillCanary(outBuf, sizeof(outBuf));
+    res = dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, kCatacombGroupStateEntrySize,
+                          kBaseNs, state, queue.get(), logger);
+    assert(res.status == Status::Ok && res.outLen == 0 && !res.dryRunLogged);
+    assertTailClean(outBuf, 0, sizeof(outBuf));
+    assert(dispatchRequest(true, true, inBuf, inLen, inLen, nullptr, kCatacombGroupStateEntrySize,
+                           kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    for (uint16_t badVer : {uint16_t(0u), uint16_t(2u)}) {
+        assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetCatacombGroupState, badVer, 0, nullptr, 0, inLen));
+        assert(dispatchRequest(true, true, inBuf, inLen, inLen, nullptr, 0,
+                               kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    }
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetCatacombGroupState, 1u, 0, payload, 1, inLen));
+    assert(dispatchRequest(true, true, inBuf, inLen, inLen, nullptr, 0,
+                           kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetCatacombGroupState, 1u, 0, nullptr, 0, inLen));
+    assert(dispatchRequest(true, true, inBuf, inLen, inLen + 4u, nullptr, 0,
+                           kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+
+    // 0x54 GetBioDeviceInfo: ver==1, >=20 B payload, exact 83 B zeroed output (valid=0).
+    put32(payload, kBioDeviceTypeBuiltin);
+    for (size_t i = 0; i < kUuidSize; ++i) payload[4u + i] = uint8_t(0x10u + i);
+    for (uint16_t badVer : {uint16_t(0u), uint16_t(2u)}) {
+        assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetBioDeviceInfo, badVer, 0,
+                               payload, sizeof(BioDeviceQueryV1), inLen));
+        assert(dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, sizeof(BioDeviceInfoV1),
+                               kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    }
+    for (size_t badLen : {size_t(0u), size_t(4u), sizeof(BioDeviceQueryV1) - 1u}) {
+        assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetBioDeviceInfo, 1u, 0, payload, badLen, inLen));
+        assert(dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, sizeof(BioDeviceInfoV1),
+                               kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    }
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetBioDeviceInfo, 1u, 0,
+                           payload, sizeof(BioDeviceQueryV1), inLen));
+    assert(dispatchRequest(true, true, inBuf, inLen - 1u, inLen, outBuf, sizeof(BioDeviceInfoV1),
+                           kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    assert(dispatchRequest(true, true, inBuf, inLen, inLen, nullptr, 0,
+                           kBaseNs, state, queue.get(), logger).status == Status::NoSpace);
+    assert(dispatchRequest(true, true, inBuf, inLen, inLen, nullptr, sizeof(BioDeviceInfoV1),
+                           kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    for (size_t shortCap : {size_t(0u), sizeof(BioDeviceInfoV1) - 1u}) {
+        fillCanary(outBuf, sizeof(outBuf));
+        res = dispatchRequest(true, true, inBuf, inLen, inLen, shortCap ? outBuf : nullptr, shortCap,
+                              kBaseNs, state, queue.get(), logger);
+        assert(res.status == Status::NoSpace && res.outLen == 0);
+        assertTailClean(outBuf, 0, sizeof(outBuf));
+    }
+    for (size_t validLen : {sizeof(BioDeviceQueryV1), sizeof(BioDeviceQueryV1) + 4u}) {
+        assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetBioDeviceInfo, 1u, 0, payload, validLen, inLen));
+        fillCanary(outBuf, sizeof(outBuf));
+        res = dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, sizeof(BioDeviceInfoV1),
+                              kBaseNs, state, queue.get(), logger);
+        assert(res.status == Status::Ok && res.outLen == sizeof(BioDeviceInfoV1) && !res.dryRunLogged);
+        for (size_t i = 0; i < sizeof(BioDeviceInfoV1); ++i) assert(outBuf[i] == 0u);
+        assertTailClean(outBuf, sizeof(BioDeviceInfoV1), sizeof(outBuf));
+    }
+
+    // 0x2e GetProtectedConfig: ver==1, >=4 B payload, exact 32 B {setCfg, effectiveCfg}.
+    put32(payload, 501u);
+    for (uint16_t badVer : {uint16_t(0u), uint16_t(2u)}) {
+        assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetProtectedConfig, badVer, 0, payload, 4u, inLen));
+        assert(dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, sizeof(ProtectedConfigPairV1),
+                               kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    }
+    for (size_t badLen : {size_t(0u), size_t(3u)}) {
+        assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetProtectedConfig, 1u, 0, payload, badLen, inLen));
+        assert(dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, sizeof(ProtectedConfigPairV1),
+                               kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    }
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetProtectedConfig, 1u, 0, payload, 4u, inLen));
+    assert(dispatchRequest(true, true, inBuf, inLen - 1u, inLen, outBuf, sizeof(ProtectedConfigPairV1),
+                           kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    for (size_t shortCap : {size_t(0u), sizeof(ProtectedConfigPairV1) - 1u}) {
+        fillCanary(outBuf, sizeof(outBuf));
+        res = dispatchRequest(true, true, inBuf, inLen, inLen, shortCap ? outBuf : nullptr, shortCap,
+                              kBaseNs, state, queue.get(), logger);
+        assert(res.status == Status::NoSpace && res.outLen == 0);
+        assertTailClean(outBuf, 0, sizeof(outBuf));
+    }
+    // Honest default: all 8 fields zeroed (disabled/unenrolled).
+    fillCanary(outBuf, sizeof(outBuf));
+    res = dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, sizeof(ProtectedConfigPairV1),
+                          kBaseNs, state, queue.get(), logger);
+    assert(res.status == Status::Ok && res.outLen == sizeof(ProtectedConfigPairV1) && !res.dryRunLogged);
+    for (size_t i = 0; i < sizeof(ProtectedConfigPairV1); ++i) assert(outBuf[i] == 0u);
+    assertTailClean(outBuf, sizeof(ProtectedConfigPairV1), sizeof(outBuf));
+
+    // Populated 0x2e verifies exact LE field order: unlock, identification, login, applePay.
+    state.protectedConfig.setConfig = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+    state.protectedConfig.effectiveConfig = {0x55555555u, 0x66666666u, 0x77777777u, 0x88888888u};
+    fillCanary(outBuf, sizeof(outBuf));
+    res = dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, sizeof(ProtectedConfigPairV1),
+                          kBaseNs, state, queue.get(), logger);
+    assert(res.status == Status::Ok && res.outLen == sizeof(ProtectedConfigPairV1));
+    assert(get32(outBuf + 0x00) == 0x11111111u && get32(outBuf + 0x04) == 0x22222222u &&
+           get32(outBuf + 0x08) == 0x33333333u && get32(outBuf + 0x0c) == 0x44444444u);
+    assert(get32(outBuf + 0x10) == 0x55555555u && get32(outBuf + 0x14) == 0x66666666u &&
+           get32(outBuf + 0x18) == 0x77777777u && get32(outBuf + 0x1c) == 0x88888888u);
+    assertTailClean(outBuf, sizeof(ProtectedConfigPairV1), sizeof(outBuf));
+
+    // 0x41 GetFreeIdentityCount: v1 (>=4 B) and v2 (>=24 B) return kMaxIdentityCount - enrolled.
+    for (uint16_t badVer : {uint16_t(0u), uint16_t(3u)}) {
+        assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetFreeIdentityCount, badVer, 0,
+                               payload, sizeof(FreeIdentityCountReqV2), inLen));
+        assert(dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, 4u,
+                               kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    }
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetFreeIdentityCount, 1u, 0, payload, 3u, inLen));
+    assert(dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, 4u,
+                           kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetFreeIdentityCount, 2u, 0, payload, 4u, inLen));
+    assert(dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, 4u,
+                           kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetFreeIdentityCount, 2u, 0,
+                           payload, sizeof(FreeIdentityCountReqV2) - 1u, inLen));
+    assert(dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, 4u,
+                           kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetFreeIdentityCount, 2u, 0,
+                           payload, sizeof(FreeIdentityCountReqV2), inLen));
+    assert(dispatchRequest(true, true, inBuf, inLen - 1u, inLen, outBuf, 4u,
+                           kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetFreeIdentityCount, 1u, 0, payload, 4u, inLen));
+    assert(dispatchRequest(true, true, inBuf, inLen - 1u, inLen, outBuf, 4u,
+                           kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    for (size_t shortCap : {size_t(0u), size_t(3u)}) {
+        fillCanary(outBuf, sizeof(outBuf));
+        res = dispatchRequest(true, true, inBuf, inLen, inLen, shortCap ? outBuf : nullptr, shortCap,
+                              kBaseNs, state, queue.get(), logger);
+        assert(res.status == Status::NoSpace && res.outLen == 0);
+        assertTailClean(outBuf, 0, sizeof(outBuf));
+    }
+    const struct { uint32_t enrolled; uint32_t expectedFree; } countCases[] = {
+        {0u, 5u}, {1u, 4u}, {3u, 2u}, {5u, 0u}, {9u, 0u},
+    };
+    for (const auto &cc : countCases) {
+        state.enrolledIdentityCount = cc.enrolled;
+        for (const auto &vc : {std::pair<uint16_t, size_t>{1u, 4u},
+                               {2u, sizeof(FreeIdentityCountReqV2)}}) {
+            assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetFreeIdentityCount,
+                                   vc.first, 0, payload, vc.second, inLen));
+            fillCanary(outBuf, sizeof(outBuf));
+            res = dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, 4u,
+                                  kBaseNs, state, queue.get(), logger);
+            assert(res.status == Status::Ok && res.outLen == 4u &&
+                   get32(outBuf) == cc.expectedFree && !res.dryRunLogged);
+            assertTailClean(outBuf, 4u, sizeof(outBuf));
+        }
+    }
+
+    // 0x38 GetCatacombId: ver==1, >=4 B payload, exact 16 B UUID (default UUID_NULL).
+    for (uint16_t badVer : {uint16_t(0u), uint16_t(2u)}) {
+        assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetCatacombId, badVer, 0, payload, 4u, inLen));
+        assert(dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, kUuidSize,
+                               kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    }
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetCatacombId, 1u, 0, payload, 3u, inLen));
+    assert(dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, kUuidSize,
+                           kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetCatacombId, 1u, 0, payload, 4u, inLen));
+    assert(dispatchRequest(true, true, inBuf, inLen - 1u, inLen, outBuf, kUuidSize,
+                           kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    assert(dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, kUuidSize - 1u,
+                           kBaseNs, state, queue.get(), logger).status == Status::NoSpace);
+    fillCanary(outBuf, sizeof(outBuf));
+    res = dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, kUuidSize,
+                          kBaseNs, state, queue.get(), logger);
+    assert(res.status == Status::Ok && res.outLen == kUuidSize && !res.dryRunLogged);
+    for (size_t i = 0; i < kUuidSize; ++i) assert(outBuf[i] == 0u);
+    assertTailClean(outBuf, kUuidSize, sizeof(outBuf));
+
+    // 0x3a GetCatacombHash: ver==1, >=4 B payload, exact 33 B {valid, sha256[32]}.
+    for (uint16_t badVer : {uint16_t(0u), uint16_t(2u)}) {
+        assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetCatacombHash, badVer, 0, payload, 4u, inLen));
+        assert(dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, sizeof(CatacombHashV1),
+                               kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    }
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetCatacombHash, 1u, 0, payload, 3u, inLen));
+    assert(dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, sizeof(CatacombHashV1),
+                           kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetCatacombHash, 1u, 0, payload, 4u, inLen));
+    assert(dispatchRequest(true, true, inBuf, inLen - 1u, inLen, outBuf, sizeof(CatacombHashV1),
+                           kBaseNs, state, queue.get(), logger).status == Status::BadArgument);
+    assert(dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, sizeof(CatacombHashV1) - 1u,
+                           kBaseNs, state, queue.get(), logger).status == Status::NoSpace);
+
+    // Dirty hash bytes must NOT leak when catacombHashValid == false.
+    memset(state.catacombHash, 0x5au, sizeof(state.catacombHash));
+    state.catacombHashValid = false;
+    fillCanary(outBuf, sizeof(outBuf));
+    res = dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, sizeof(CatacombHashV1),
+                          kBaseNs, state, queue.get(), logger);
+    assert(res.status == Status::Ok && res.outLen == sizeof(CatacombHashV1) && !res.dryRunLogged);
+    for (size_t i = 0; i < sizeof(CatacombHashV1); ++i) assert(outBuf[i] == 0u);
+    assertTailClean(outBuf, sizeof(CatacombHashV1), sizeof(outBuf));
+
+    // Populated hash and UUID returned verbatim; NoCatacomb specific UID preserves global values,
+    // wildcard 0xffffffff clears both.
+    for (size_t i = 0; i < kUuidSize; ++i) state.catacombUuid[i] = uint8_t(0xc0u + i);
+    for (size_t i = 0; i < kCatacombHashSize; ++i) state.catacombHash[i] = uint8_t(0x30u + i);
+    state.catacombHashValid = true;
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetCatacombId, 1u, 0, payload, 4u, inLen));
+    fillCanary(outBuf, sizeof(outBuf));
+    res = dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, kUuidSize,
+                          kBaseNs, state, queue.get(), logger);
+    assert(res.status == Status::Ok && res.outLen == kUuidSize);
+    assert(memcmp(outBuf, state.catacombUuid, kUuidSize) == 0);
+    assertTailClean(outBuf, kUuidSize, sizeof(outBuf));
+
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetCatacombHash, 1u, 0, payload, 4u, inLen));
+    fillCanary(outBuf, sizeof(outBuf));
+    res = dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, sizeof(CatacombHashV1),
+                          kBaseNs, state, queue.get(), logger);
+    assert(res.status == Status::Ok && res.outLen == sizeof(CatacombHashV1) && outBuf[0] == 1u);
+    assert(memcmp(outBuf + 1u, state.catacombHash, kCatacombHashSize) == 0);
+    assertTailClean(outBuf, sizeof(CatacombHashV1), sizeof(outBuf));
+
+    put32(payload, 501u);
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdNoCatacomb, 1u, 0, payload, 4u, inLen));
+    assert(dispatchRequest(true, true, inBuf, inLen, inLen, nullptr, 0,
+                           kBaseNs, state, queue.get(), logger).status == Status::Ok);
+    assert(state.catacombHashValid && state.catacombUuid[0] == 0xc0u);
+
+    put32(payload, kNoCatacombAllUsers);
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdNoCatacomb, 1u, 0, payload, 4u, inLen));
+    assert(dispatchRequest(true, true, inBuf, inLen, inLen, nullptr, 0,
+                           kBaseNs, state, queue.get(), logger).status == Status::Ok);
+    assert(!state.catacombHashValid);
+    for (uint8_t b : state.catacombHash) assert(b == 0u);
+    for (uint8_t b : state.catacombUuid) assert(b == 0u);
+    assert(encodeBmRequest(inBuf, sizeof(inBuf), kCmdGetCatacombId, 1u, 0, payload, 4u, inLen));
+    res = dispatchRequest(true, true, inBuf, inLen, inLen, outBuf, kUuidSize,
+                          kBaseNs, state, queue.get(), logger);
+    assert(res.status == Status::Ok && res.outLen == kUuidSize);
+    for (size_t i = 0; i < kUuidSize; ++i) assert(outBuf[i] == 0u);
+    assert(logger.logged() == 0u && logger.suppressed() == 0u);
+}
+
 void testRequestMessageDataPullAndExpiry() {
     State state;
     state.initDefaults();
@@ -749,7 +1031,10 @@ void testDryRunLoggerAndMalformedFrames() {
             cmd == kCmdDisplayStatusChanged || cmd == kCmdNoCatacomb ||
             cmd == kCmdGetCatacombState || cmd == kCmdIsXARTAvailable ||
             cmd == kCmdGetLastWakeFromHibernation || cmd == kCmdSystemSleepStateChanged ||
-            cmd == kCmdSetLoggingDataCommand) {
+            cmd == kCmdSetLoggingDataCommand || cmd == kCmdGetProtectedConfig ||
+            cmd == kCmdGetCatacombId || cmd == kCmdGetCatacombHash ||
+            cmd == kCmdGetFreeIdentityCount || cmd == kCmdGetCatacombGroupState ||
+            cmd == kCmdGetBioDeviceInfo) {
             continue;
         }
         assert(encodeBmRequest(inBuf, sizeof(inBuf), cmd, 1, 0, nullptr, 0, inLen));
@@ -770,6 +1055,7 @@ int main() {
     testCmcmAndEntitlements();
     testBmReadOnlyCommands();
     testHandshakeOpcodes();
+    testEnrollPrepOpcodes();
     testRequestMessageDataPullAndExpiry();
     testDryRunLoggerAndMalformedFrames();
     puts("AppleBiometricServices & AppleBiometricSensor checks: PASS");

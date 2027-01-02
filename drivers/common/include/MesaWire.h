@@ -31,6 +31,9 @@ constexpr size_t kSetSysProtCfgTailSize = 40u;
 constexpr uint32_t kNoCatacombAllUsers = 0xffffffffu;
 constexpr uint16_t kLoggingCmdEnableBit = 0x0001u;
 constexpr uint16_t kLoggingStateNonSepMask = 0x0002u;
+constexpr size_t kCatacombGroupStateEntrySize = 0x1cu; // 28 B stride for opcode 0x50.
+constexpr size_t kBioDeviceInfoTransportSize = 16u;
+constexpr size_t kBioDeviceInfoSerialSize = 64u;
 
 // 0x52 GetBioDeviceList built-in internal sensor record constants (26C62).
 constexpr uint32_t kBioDeviceTypeBuiltin = 1u;
@@ -256,6 +259,66 @@ struct __attribute__((packed)) CatacombStateV1 {
 static_assert(sizeof(CatacombStateV1) == 8, "CatacombStateV1 must be 8 bytes");
 static_assert(offsetof(CatacombStateV1, state) == 0x00, "CatacombStateV1.state offset");
 static_assert(offsetof(CatacombStateV1, userId) == 0x04, "CatacombStateV1.userId offset");
+
+// Opaque 28-byte (0x1c) entry stride expected by 26C62 opcode 0x50 (GetCatacombGroupState).
+struct __attribute__((packed)) CatacombGroupStateV1 {
+    uint8_t opaque[kCatacombGroupStateEntrySize];
+};
+static_assert(sizeof(CatacombGroupStateV1) == 0x1c, "CatacombGroupStateV1 must be 28 bytes");
+
+// 20-byte (0x14) device selector payload for opcode 0x54 (GetBioDeviceInfo).
+struct __attribute__((packed)) BioDeviceQueryV1 {
+    uint32_t type;
+    uint8_t uuid[kUuidSize];
+};
+static_assert(sizeof(BioDeviceQueryV1) == 0x14, "BioDeviceQueryV1 must be 20 bytes");
+static_assert(offsetof(BioDeviceQueryV1, type) == 0x00, "BioDeviceQueryV1.type offset");
+static_assert(offsetof(BioDeviceQueryV1, uuid) == 0x04, "BioDeviceQueryV1.uuid offset");
+
+// Packed 83-byte (0x53) external accessory metadata payload returned by opcode 0x54.
+struct __attribute__((packed)) BioDeviceInfoV1 {
+    uint8_t valid;
+    uint16_t productId;
+    char transport[kBioDeviceInfoTransportSize];
+    char serialNumber[kBioDeviceInfoSerialSize];
+};
+static_assert(sizeof(BioDeviceInfoV1) == 0x53, "BioDeviceInfoV1 must be 83 bytes");
+static_assert(offsetof(BioDeviceInfoV1, valid) == 0x00, "BioDeviceInfoV1.valid offset");
+static_assert(offsetof(BioDeviceInfoV1, productId) == 0x01, "BioDeviceInfoV1.productId offset");
+static_assert(offsetof(BioDeviceInfoV1, transport) == 0x03, "BioDeviceInfoV1.transport offset");
+static_assert(offsetof(BioDeviceInfoV1, serialNumber) == 0x13, "BioDeviceInfoV1.serialNumber offset");
+
+// 16-byte per-user protected configuration returned twice (set, effective) by opcode 0x2e.
+struct __attribute__((packed)) ProtectedConfigV1 {
+    uint32_t unlockEnabled;
+    uint32_t identificationEnabled;
+    uint32_t loginEnabled;
+    uint32_t applePayEnabled;
+};
+static_assert(sizeof(ProtectedConfigV1) == 0x10, "ProtectedConfigV1 must be 16 bytes");
+static_assert(offsetof(ProtectedConfigV1, unlockEnabled) == 0x00, "ProtectedConfigV1.unlockEnabled offset");
+static_assert(offsetof(ProtectedConfigV1, identificationEnabled) == 0x04, "ProtectedConfigV1.identificationEnabled offset");
+static_assert(offsetof(ProtectedConfigV1, loginEnabled) == 0x08, "ProtectedConfigV1.loginEnabled offset");
+static_assert(offsetof(ProtectedConfigV1, applePayEnabled) == 0x0c, "ProtectedConfigV1.applePayEnabled offset");
+
+struct __attribute__((packed)) ProtectedConfigPairV1 {
+    ProtectedConfigV1 setConfig;
+    ProtectedConfigV1 effectiveConfig;
+};
+static_assert(sizeof(ProtectedConfigPairV1) == 0x20, "ProtectedConfigPairV1 must be 32 bytes");
+static_assert(offsetof(ProtectedConfigPairV1, setConfig) == 0x00, "ProtectedConfigPairV1.setConfig offset");
+static_assert(offsetof(ProtectedConfigPairV1, effectiveConfig) == 0x10, "ProtectedConfigPairV1.effectiveConfig offset");
+
+// 24-byte (0x18) version-2 request payload for opcode 0x41 (GetFreeIdentityCount).
+struct __attribute__((packed)) FreeIdentityCountReqV2 {
+    uint32_t userId;
+    uint8_t groupUuid[kUuidSize];
+    uint32_t groupType;
+};
+static_assert(sizeof(FreeIdentityCountReqV2) == 0x18, "FreeIdentityCountReqV2 must be 24 bytes");
+static_assert(offsetof(FreeIdentityCountReqV2, userId) == 0x00, "FreeIdentityCountReqV2.userId offset");
+static_assert(offsetof(FreeIdentityCountReqV2, groupUuid) == 0x04, "FreeIdentityCountReqV2.groupUuid offset");
+static_assert(offsetof(FreeIdentityCountReqV2, groupType) == 0x14, "FreeIdentityCountReqV2.groupType offset");
 
 // Packed 44-byte (0x2c) device entry returned by opcode 0x52 (GetBioDeviceList).
 struct __attribute__((packed)) BioDeviceRecordV1 {

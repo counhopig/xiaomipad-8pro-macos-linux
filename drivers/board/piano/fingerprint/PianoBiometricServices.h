@@ -118,6 +118,11 @@ struct State {
     uint64_t lastWakeFromHibernation = 0;
     uint16_t loggingState = 0;
     bool xartAvailable = false;
+    mesawire::ProtectedConfigPairV1 protectedConfig = {};
+    uint32_t enrolledIdentityCount = 0;
+    bool catacombHashValid = false;
+    uint8_t catacombHash[mesawire::kCatacombHashSize] = {};
+    uint8_t catacombUuid[mesawire::kUuidSize] = {};
 
     void initDefaults() {
         *this = {};
@@ -126,12 +131,24 @@ struct State {
     }
 };
 
+inline void writeProtectedConfig(uint8_t *out, const mesawire::ProtectedConfigV1 &cfg) {
+    mesawire::put32(out + offsetof(mesawire::ProtectedConfigV1, unlockEnabled), cfg.unlockEnabled);
+    mesawire::put32(out + offsetof(mesawire::ProtectedConfigV1, identificationEnabled),
+                    cfg.identificationEnabled);
+    mesawire::put32(out + offsetof(mesawire::ProtectedConfigV1, loginEnabled), cfg.loginEnabled);
+    mesawire::put32(out + offsetof(mesawire::ProtectedConfigV1, applePayEnabled),
+                    cfg.applePayEnabled);
+}
+
 inline void clearCatacombState(State &state, uint32_t userId) {
     state.lastNoCatacombUser = userId;
     if (userId == mesawire::kNoCatacombAllUsers) {
         state.noCatacombGlobal = true;
         mesawire::wipe(state.catacombStates, sizeof(state.catacombStates));
         state.catacombStateCount = 0;
+        state.catacombHashValid = false;
+        mesawire::wipe(state.catacombHash, sizeof(state.catacombHash));
+        mesawire::wipe(state.catacombUuid, sizeof(state.catacombUuid));
         return;
     }
     const size_t count = state.catacombStateCount <= kMaxCatacombStates
@@ -368,6 +385,22 @@ inline DispatchOutput dispatchRequest(bool nativeEnabled, bool hasMesaEntitlemen
             res.status = Status::Ok;
             return res;
         }
+        case mesawire::kCmdGetProtectedConfig:
+            if (req.version != 1u || payloadLen < 4u || payloadAvail < 4u) {
+                res.status = Status::BadArgument;
+                return res;
+            }
+            if (!outBuf || outCap < sizeof(mesawire::ProtectedConfigPairV1)) {
+                res.status = Status::NoSpace;
+                return res;
+            }
+            writeProtectedConfig(outBuf + offsetof(mesawire::ProtectedConfigPairV1, setConfig),
+                                 state.protectedConfig.setConfig);
+            writeProtectedConfig(outBuf + offsetof(mesawire::ProtectedConfigPairV1, effectiveConfig),
+                                 state.protectedConfig.effectiveConfig);
+            res.outLen = sizeof(mesawire::ProtectedConfigPairV1);
+            res.status = Status::Ok;
+            return res;
         case mesawire::kCmdGetEnabledForUnlock:
             if (!outBuf || outCap < 1u) {
                 res.status = Status::NoSpace;
@@ -397,6 +430,38 @@ inline DispatchOutput dispatchRequest(bool nativeEnabled, bool hasMesaEntitlemen
             res.outLen = sizeof(mesawire::SensorInfoV1);
             res.status = Status::Ok;
             return res;
+        case mesawire::kCmdGetCatacombId:
+            if (req.version != 1u || payloadLen < 4u || payloadAvail < 4u) {
+                res.status = Status::BadArgument;
+                return res;
+            }
+            if (!outBuf || outCap < mesawire::kUuidSize) {
+                res.status = Status::NoSpace;
+                return res;
+            }
+            memcpy(outBuf, state.catacombUuid, mesawire::kUuidSize);
+            res.outLen = mesawire::kUuidSize;
+            res.status = Status::Ok;
+            return res;
+        case mesawire::kCmdGetCatacombHash:
+            if (req.version != 1u || payloadLen < 4u || payloadAvail < 4u) {
+                res.status = Status::BadArgument;
+                return res;
+            }
+            if (!outBuf || outCap < sizeof(mesawire::CatacombHashV1)) {
+                res.status = Status::NoSpace;
+                return res;
+            }
+            // Clear the full 33 B output so valid=0 never leaks stale hash bytes.
+            memset(outBuf, 0, sizeof(mesawire::CatacombHashV1));
+            if (state.catacombHashValid) {
+                outBuf[0] = 1u;
+                memcpy(outBuf + offsetof(mesawire::CatacombHashV1, hash),
+                       state.catacombHash, mesawire::kCatacombHashSize);
+            }
+            res.outLen = sizeof(mesawire::CatacombHashV1);
+            res.status = Status::Ok;
+            return res;
         case mesawire::kCmdGetCatacombState: {
             if (req.version != 1u) {
                 res.status = Status::BadArgument;
@@ -417,6 +482,25 @@ inline DispatchOutput dispatchRequest(bool nativeEnabled, bool hasMesaEntitlemen
                 mesawire::put32(outBuf + off + 4u, state.catacombStates[i].userId);
             }
             res.outLen = needed;
+            res.status = Status::Ok;
+            return res;
+        }
+        case mesawire::kCmdGetFreeIdentityCount: {
+            const size_t minPayload = req.version == 1u ? 4u
+                : (req.version == 2u ? sizeof(mesawire::FreeIdentityCountReqV2) : 0u);
+            if (minPayload == 0u || payloadLen < minPayload || payloadAvail < minPayload) {
+                res.status = Status::BadArgument;
+                return res;
+            }
+            if (!outBuf || outCap < 4u) {
+                res.status = Status::NoSpace;
+                return res;
+            }
+            const uint32_t freeCount = state.enrolledIdentityCount < mesawire::kMaxIdentityCount
+                ? (mesawire::kMaxIdentityCount - state.enrolledIdentityCount)
+                : 0u;
+            mesawire::put32(outBuf, freeCount);
+            res.outLen = 4u;
             res.status = Status::Ok;
             return res;
         }
@@ -464,6 +548,16 @@ inline DispatchOutput dispatchRequest(bool nativeEnabled, bool hasMesaEntitlemen
             res.outLen = sizeof(uint64_t);
             res.status = Status::Ok;
             return res;
+        case mesawire::kCmdGetCatacombGroupState:
+            if (req.version != 1u || payloadLen != 0u) {
+                res.status = Status::BadArgument;
+                return res;
+            }
+            // No catacomb group entries exist in the read-only stand-in; 0 B is a valid
+            // multiple of the 28 B entry stride even when the caller passes outCap == 0.
+            res.outLen = 0u;
+            res.status = Status::Ok;
+            return res;
         case mesawire::kCmdGetBioDeviceList:
             if (req.version != 1u || payloadLen != 0u) {
                 res.status = Status::BadArgument;
@@ -491,6 +585,22 @@ inline DispatchOutput dispatchRequest(bool nativeEnabled, bool hasMesaEntitlemen
             }
             outBuf[0] = state.sensorReady ? 1u : 0u;
             res.outLen = 1u;
+            res.status = Status::Ok;
+            return res;
+        case mesawire::kCmdGetBioDeviceInfo:
+            if (req.version != 1u ||
+                payloadLen < sizeof(mesawire::BioDeviceQueryV1) ||
+                payloadAvail < sizeof(mesawire::BioDeviceQueryV1)) {
+                res.status = Status::BadArgument;
+                return res;
+            }
+            if (!outBuf || outCap < sizeof(mesawire::BioDeviceInfoV1)) {
+                res.status = Status::NoSpace;
+                return res;
+            }
+            // Built-in sensor has no external HID accessory metadata; return 83 zero bytes (valid=0).
+            memset(outBuf, 0, sizeof(mesawire::BioDeviceInfoV1));
+            res.outLen = sizeof(mesawire::BioDeviceInfoV1);
             res.status = Status::Ok;
             return res;
         case mesawire::kCmdSystemSleepStateChanged:
