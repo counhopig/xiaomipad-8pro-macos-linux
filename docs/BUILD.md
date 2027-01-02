@@ -194,7 +194,7 @@ Linux 构建主机需要 x86_64 QEMU、可访问的 `/dev/kvm`、busybox-static�
 
 实验性 [ARM64 组装器](../tools/build-support/arm64_bundle.py) 在 `/work/bundle` 生成私有 `android-macos` 包。调用方须隔离进程并提供可信只读输入。`assemble` 使用已校验的系统盘，`assemble_from_apple` 从七项固定的 Apple 成员生成系统盘。两者都需要匹配的发布产物和固件。
 
-在 `aarch64` Linux 上，非 root 用户可用 Python 3.12+ 和 Bubblewrap（`bwrap`）在隔离环境中实验性离线组装预构建包。原生执行仍待验证。
+在 `aarch64` Linux 上，非 root 用户可用 Python 3.12+ 和 Bubblewrap（`bwrap`）在隔离环境中实验性离线组装预构建包。先在 Ubuntu 26.04 arm64（GCC 15、binutils、`/usr/bin/bwrap`、`dpkg-deb`、`build-essential`、`libelf-dev`、`zstd`、`tar`、`patch` 及在线模式的 `git`）下运行 `tools/prepare-arm64-kit --output "$INPUTS/kit"`（默认联网获取 11 个固定 Ubuntu 包与 2 个固定 Git 提交，也可用 `--offline DIR` 传入预备的 `.debs` 与源码包）生成 14 个文件的离线工具包（目录 `0700`、文件 `0500`/`0400`），宿主机 QEMU 运行时库须另行提供。原生执行仍待验证。
 
 ```sh
 tools/build bundle --board piano --prebuilt "$DIST" --arm64-release "$RELEASE" \
@@ -219,7 +219,7 @@ tools/build volumes --inputs /path/to/inputs --output /path/to/build
 tools/build graphics --inputs /path/to/inputs --output /path/to/build
 ```
 
-`graphics` 构建 [TurnipMetal](METAL.md)、进程外 `MTLCompiler` 插件、诊断探针和固件加载器。已签名的驱动包放在 `graphics/TurnipMetal.bundle`。完整 `desktop` 构建会把它安装到 `/System/Library/Extensions`，并将可执行文件和插件纳入信任清单。 当前为 TurnipMetal 1.0.0，GPU ABI 2（7 是提交方法编号）。[独立测试](../userland/bench/README.md)另在容器内编译。平台、相机及其他 kext 均启用 `-Wframe-larger-than=2048` 和 `-Werror`，只限制单帧，不证明总栈深安全。
+`graphics` 构建 [TurnipMetal](METAL.md)、进程外 `MTLCompiler` 插件、诊断探针和固件加载器。已签名的驱动包放在 `graphics/TurnipMetal.bundle`。完整 `desktop` 构建会把它安装到 `/System/Library/Extensions`，并将可执行文件和插件纳入信任清单。 当前为 TurnipMetal 1.1.0，GPU ABI 2（7 是提交方法编号）。[独立测试](../userland/bench/README.md)另在容器内编译。平台、相机及其他 kext 均启用 `-Wframe-larger-than=2048` 和 `-Werror`，只限制单帧，不证明总栈深安全。
 
 私有源码桌面需要视频、Adreno830 和 WCN7860 文件。`tools/piano-doctor.py` 的 `feat/turnipmetal` 是流程名。它检查这些文件和部分可选项是否存在，不能认证完整私有代。
 
@@ -333,7 +333,7 @@ python3 tools/build-support/release_manifest.py verify /path/to/build/bundle-and
 
 桌面、安装包和带种子启动默认启用 NCM 和控制台，裸启动不同。开发模式开放无认证 USB shell 与远程 HID，仅桌面和安装包加入 piano-bt-probe 和 piano-abi-probe。只连接隔离可信主机。见[安全说明](../SECURITY.md)。
 
-开发构建的 `boot` 与 `desktop` 还接受 `--boot-arg NAME[=VALUE]`（可重复）：追加一个内核启动参数，与默认参数同名时替换默认值。
+开发构建的 `boot` 与 `desktop` 还接受 `--boot-arg NAME[=VALUE]`（可重复）：追加一个内核启动参数，与默认参数同名时替换默认值。常用实验参数包括默认关闭的 `sm8750-wifi-peerflush=0`（拆链前冲刷 TID）与 `native-ufs-rpmb-ro=0`（只读 RPMB LU `0xC4` 会话边界），以及当 `/chosen/piano-cover-auth` 缺失时默认启用（`1`）、可传 `piano-keyboard-auth=0` 关闭的 WN8030 离线认证会话状态机。
 
 安装包可能很大，且含 Apple 文件和本机输入，始终留在本地。使用方法见[安装](INSTALL.md#主机预览)。离线回归不触碰设备：
 
@@ -344,7 +344,7 @@ python3 tests/installer/test_transport.py -v
 
 第一条还可用 `--recorded-gpt /path/to/private-gpt-capture.txt` 输入同机 `sgdisk --print`、`--info` 和 `lsblk` 读数；源码夹具仅保留通用几何，真实设备 GUID 留在本地日志。
 
-**安装器回归（v2.1.1，#27）**　在 `test_install.py` 和 `test_transport.py` 之外，用 `tests/image/test_system_disk.py` 检查目录权限，用 `tests/installer/test_stock.py` 模拟合并后占位和非空快照拒绝，用 `tests/installer/test_installer_image.py` 检查无 Git 解析。另验打包镜像的身份文件和导出值。HyperOS 4.0.6.0 真机只读 RAM 和 ARM64 tmpfs 验证通过。主机新装仅预览，真机擦盘新装须机主确认，仍待验。
+**安装器回归测试**　在 `test_install.py` 和 `test_transport.py` 之外，用 `tests/image/test_system_disk.py` 检查目录权限，用 `tests/installer/test_stock.py` 模拟合并后占位和非空快照拒绝，用 `tests/installer/test_installer_image.py` 检查无 Git 解析。另验打包镜像的身份文件和导出值。HyperOS 4.0.6.0 真机只读 RAM 和 ARM64 tmpfs 验证通过。主机新装仅预览，真机擦盘新装须机主确认，仍待验。
 
 ### 分步构建（开发者）
 

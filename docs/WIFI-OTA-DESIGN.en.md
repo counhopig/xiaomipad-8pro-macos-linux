@@ -109,4 +109,4 @@ Both proofs require traces on the target board. Host fixtures and restart models
 - Demonstrate provisioned, authenticated access shared by the authorized updater and preboot consumer, independent of ordinary UFS restore.
 - Test serialization, atomic commits and lost replies at reserve, publish and take, including cuts around each record flush.
 - Exercise warm reset, total rail loss and full-media restore. Record monotonic floors, at most one handoff and later higher-generation success.
-- SDAM guards, DRAM, ordinary UFS and OS selection lack this proof. RPMB or a firmware service remains hypothetical until demonstrated.
+- SDAM guards, DRAM, ordinary UFS and OS selection lack this proof. `drivers/soc/ufs/UfsRpmbSession.h` adds only a default-off (`native-ufs-rpmb-ro=0`) read-only LU `0xC4` session boundary and slot escrow state machine with pure-state host tests and no write authority; a provisioned rollback-resistant RPMB or firmware service remains unverified on hardware.

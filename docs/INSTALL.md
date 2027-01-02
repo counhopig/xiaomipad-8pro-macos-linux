@@ -93,7 +93,7 @@ fastboot -s "$SERIAL" boot installer.img
 
 ### 选择升级路径
 
-PianoStatus 从 main 的双语更新日志提示版本，有对应入口时可选择重启。安装器另查发布资产。禁止使用 Apple 系统更新或降级。新装和仅升级 ESP 后启动时，piano 在 `/Library/Preferences/com.apple.SoftwareUpdate.plist` 中关闭自动下载、macOS 升级、系统数据与关键安全更新及后台安全改进，并通过 `/Library/Managed Preferences/com.apple.SoftwareUpdate.plist` 设置 CFPreferences 强制策略，同时请求关闭检查。macOS 27.3（`26C62`）强制启用 `autoCheckForUpdates`，因此 `softwareupdate --schedule` 仍可能显示检查已开启。如需[退出](FAQ.md#怎么检查和安装更新)，运行 `sudo touch /var/db/piano-allow-macos-updates` 并重启，即可移除 piano 策略并停止重设默认值。
+PianoStatus 从 main 的双语更新日志提示版本，有对应入口时可选择重启。安装器另查发布资产。禁止使用 Apple 系统更新或降级。piano 默认通过 `uchg` 保护的受管 plist 与更新任务抑制阻止自动更新及红点（`26C62` 仍强制开启 `autoCheckForUpdates`），退出方式（`sudo touch /private/var/db/piano-allow-macos-updates` 并重启）与细节见[常见问题](FAQ.md#怎么检查和安装更新)。
 
 | 当前情况 | 路径 |
 |---|---|
@@ -113,7 +113,7 @@ python3 tools/install update-installer --serial "$SERIAL" \
 
 返回 Fastboot 后重新核对设备、代次和空间，单独授权后加 `--execute`，只在 `macos_esp` 发布原始组件。重启后从 EFI 再进该项确认。Android v4 可从已验证的 `bootconfig` 恢复序列号，身份重复或状态冲突即停。安装器 Wi-Fi 下载与[实验性 SSH OTA](WIFI-OTA-DESIGN.md)分开，后者 `write_provider=unsupported`、`trial=NULL`。
 
-**安装环境。** 菜单切换到已校验的 `EFI/installer/<version>-<manifest-sha256>/{Image,initramfs.img,piano.dtb,cmdline,.installer-manifest.json}`。这四个启动部件来自镜像。从匹配的 EFI 入口启动后，安装器核验待确认记录并确认当前版本。若无法安全解析菜单中的任一 ESP 路径，安装器会保留 `confirmed-installer.json`，下次匹配启动时重试。若两种记录都已丢失，必须取得 GitHub 对应版本的发布摘要并核验运行中的安装器，才会清理旧版本。启动确认只使用本地记录。记录丢失时，仅在用户发起系统或安装环境更新后、检查可用空间前联网核验发布摘要。菜单引用、内容已改或无法识别的目录都会保留。即使未安装系统也可能写 ESP。直接 Fastboot 启动不能确认。该 Linux 类型入口不消耗已装系统尝试次数。macOS 暂停且入口可用时可停在该项等待选择，不承诺自动恢复。单有主机安装包不能保证此入口存在。
+**安装环境。** 菜单切换到已校验的 `EFI/installer/<version>-<manifest-sha256>/{Image,initramfs.img,piano.dtb,cmdline,.installer-manifest.json}`。这四个启动部件来自镜像。从匹配的 EFI 入口启动后，安装器核验待确认记录并确认当前版本。三系统布局下，仅对 `scope=("entry",)`、`type=="linux"`、`volume==LINUX_ROOTFS_NAME` 且操作数为合法可打印 ASCII 绝对路径的 `linux_rootfs` 条目豁免 ESP 查验，畸形路径仍失败关闭。若无法安全解析菜单中的任一 ESP 路径，安装器会保留 `confirmed-installer.json`，下次匹配启动时重试。若两种记录都已丢失，必须取得 GitHub 对应版本的发布摘要并核验运行中的安装器，才会清理旧版本。启动确认只使用本地记录。记录丢失时，仅在用户发起系统或安装环境更新后、检查可用空间前联网核验发布摘要。菜单引用、内容已改或无法识别的目录都会保留。即使未安装系统也可能写 ESP。直接 Fastboot 启动不能确认。该 Linux 类型入口不消耗已装系统尝试次数。macOS 暂停且入口可用时可停在该项等待选择，不承诺自动恢复。单有主机安装包不能保证此入口存在。
 
 已有 ESP 的预检下限为更新安装器 128 MiB、重装 256 MiB、普通更新 320 MiB、恢复已暂存更新 4 MiB。发布新安装环境时可用空间还须严格大于四个部件总大小加 4 MiB。暂存实际文件和回退副本另有容量检查。
 

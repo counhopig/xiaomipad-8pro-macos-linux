@@ -93,6 +93,13 @@ Adapted from yzddmr6/onepluspad-2pro-macos PR #1164 at `b426ffda6bc8c50d0e957619
   boot and defaults below level 8. Mode 2 defaults at level 8, restarts
   from level 2 and rejoins. Without restart support mode 2 becomes 1.
 
+### Control TX reserves and diagnostics
+
+- **Dedicated control headroom** (`WifiDp.h`, `WifiNet.h`): reserves 16 TX DMA cookies (`kDpTxControlReserve`) and 4 TCL descriptor slots (`kDpTclControlReserve`) exclusively for control frames (EAPOL-Key, native EAP) so stalled data traffic cannot starve handshakes or rekeys on 2.4 GHz or during 5 GHz switches.
+- **Priority control queue & reaping**: splits control frames into `gCtrlTxQueue` (16 slots, 15 usable), drained strictly ahead of `gTxQueue` via `netDrainPriority()`. Reaps `WBM2SW0` completions before locking whenever `dpTxDataFree(dp) == 0`.
+- **Exact busy accounting & teardown drain**: tracks `txBusy` / `txControlBusy` directly (immune to `txBadCookie`). `dpTeardownDrain()` waits up to 500 ms for completions after teardown, skipping pinned-cookie restart on stop, radio-off, or chip death, and restarting otherwise when `dpTxPinnedNeedsRestart()` stays true.
+- **Read-only diagnostics & peer flush**: `machdep.sm8750_wifi_txstats` exposes a cached 1024-byte read-only TX report (zero MMIO) alongside extended `level8Status()`. Opt-in `sm8750-wifi-peerflush=1` (default `0`) sends `WMI_PEER_FLUSH_TIDS` before `WMI_PEER_DELETE` on STA teardown for A/B testing.
+
 Architecture and security details: [docs/ARCHITECTURE.en.md](../../../../docs/ARCHITECTURE.en.md) and [SECURITY.en.md](../../../../SECURITY.en.md).
 
 | File | What |

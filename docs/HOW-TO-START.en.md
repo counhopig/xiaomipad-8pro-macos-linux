@@ -39,7 +39,7 @@ Toggle the bundled `PianoTouchKeyboard` in PianoStatus. Choose docked or split, 
 ## 2. Host & Device Preparation
 
 ### 2.1 Linux Host (x86_64)
-These requirements cover standard host assembly, including prebuilt bundles. See also [experimental offline assembly on aarch64 Linux](BUILD.en.md#apfs-volumes). Mac Fastboot support does not establish an Apple Silicon build path. Use x86_64 Linux with read/write KVM, Docker, Python 3.12+, file, adb and fastboot. Eight CPUs are recommended. Reserve 75 GiB fresh or 25 GiB with the disk image plus 8 GiB for uncached Docker.
+These requirements cover standard host assembly, including prebuilt bundles. For [experimental offline assembly on `aarch64` Linux](BUILD.en.md#apfs-volumes), prepare `inputs/kit/` first with `tools/prepare-arm64-kit`. Mac Fastboot support does not establish an Apple Silicon build path. Use x86_64 Linux with read/write KVM, Docker, Python 3.12+, file, adb and fastboot. Eight CPUs are recommended. Reserve 75 GiB fresh or 25 GiB with the disk image plus 8 GiB for uncached Docker.
 
 ### 2.2 External Inputs (No Proprietary Binaries in This Repo)
 Stage private host inputs outside the checkout. With `--prebuilt` add zstd/libzstd, keep Docker and KVM and use a fresh empty output. This route skips SDK/KDK checks.
@@ -61,7 +61,7 @@ Stage private host inputs outside the checkout. With `--prebuilt` add zstd/libzs
    - The build fetches the maintenance image automatically. Offline, place `piano-ubuntu-v1.6.7-boot.zip` or the extracted `piano-ubuntu-v1.6.7-maintenance-boot.img` under `inputs/`.
    - Offline installer builds also need matching Linux source, module package and pinned runtime, UI, THP and APFS inputs. See [dependencies](BUILD.en.md#inputs).
 
-The host prefers read-only capture of `persist.tar`, SoC attributes and `rom.tar`. Only a missing ROM archive calls for local aliases in `firmware/vendor/piano/sensors/` (`sns_reg.conf`, `config/` and `odm-config/`). The OS3.0.303.0.WPYCNXM pins cover 66 ODM and vendor records, including plural `/odm/etc/sensors/config/json.lst` and `sns_reg_config`. Local installation needs a bound cache or validated live archive. [Independent host repair](INSTALL.en.md#upgrade) works with an unchanged boot payload. On OS4 the owner confirmed live lux, automatic brightness and four-way gravity rotation that pauses with the keyboard cover attached.
+The host prefers read-only capture of `persist.tar`, SoC attributes and `rom.tar`. Only a missing ROM archive calls for a user-created local alias directory at `firmware/vendor/piano/sensors/` (not tracked in the repository; `sns_reg.conf`, `config/` and `odm-config/`). The OS3.0.303.0.WPYCNXM pins cover 66 ODM and vendor records, including plural `/odm/etc/sensors/config/json.lst` and `sns_reg_config`. Local installation needs a bound cache or validated live archive. [Independent host repair](INSTALL.en.md#upgrade) works with an unchanged boot payload. On OS4 the owner confirmed live lux, automatic brightness and four-way gravity rotation that pauses with the keyboard cover attached.
 
 ## 3. Daily use
 
@@ -70,7 +70,8 @@ The host prefers read-only capture of `persist.tar`, SoC attributes and `rom.tar
 - PianoStatus can notify you of a newer version and offer a restart if the update entry exists. The installer checks release assets separately.
 - **Interactive tests** in `/Applications/HardwareDiag.app` cover touch, buttons, display, left and right audio, microphone loopback, Wi-Fi and BLE scans. HardwareDiag requests Bluetooth access at launch. Pen Hall readings come from the boot probe. Bluetooth service registration alone does not establish pairing or connectivity. SC96231 hardware is probe-only. Power arbitration and shutdown on fault are host models. Boot Hall readings and pen input do not establish wireless charging. There is no charging switch.
 - **Reports** from `hardware-diag` contain a snapshot. Use `--json` for JSON and `--bench` for additional Metal copy and 64 MiB temporary file tests. Desktop snapshots exclude audio recordings, key logs and nearby device lists. Review before sharing. Inspect `metal_test` and `storage_bench` in `hardware-diag --json --bench` even on exit 0.
-- **Wi-Fi power saving** defaults to `sm8750-wifi-ps=1`. Check the runtime setting with `sysctl machdep.sm8750_wifi_ps`.
+- **Wi-Fi power saving and TX diagnostics** default to `sm8750-wifi-ps=1`; check runtime state with `sysctl machdep.sm8750_wifi_ps`. Inspect control reserves and queue stalls with read-only `sysctl machdep.sm8750_wifi_txstats`; `sm8750-wifi-peerflush=1` (default `0`) enables teardown A/B testing.
+- **Keyboard cover offline auth** defaults enabled (`piano-keyboard-auth=1`) when `/chosen/piano-cover-auth` is absent (no repository file sets it to `0`); override with `piano-keyboard-auth=0` or the DT property. The session lifecycle currently has synthetic host tests only without a live provider backend.
 
 ### Charging readings
 Connect the charger, open the power and thermal panel in `HardwareDiag.app` and let it refresh a few times. Compare **USB input** (USB 输入) with **net battery power** (电池净功率). For example, 8 W in and +3 W into the battery leave about 5 W for the system and conversion losses. A negative net value means the battery is still discharging. The **contract** (协商档位) describes the agreed voltage and current. Actual input varies with load.
@@ -86,7 +87,7 @@ If input stays low, keep the same charger and cable connected, wait about 30 sec
 - In PD mode, **USB power mode** may be accompanied by a **PD request object (RDO)**. Check the contract row for the voltage and current the driver could verify. A request can appear without a verified contract.
 - The optional JSON keys, in order, are `inputLimitRequestMa`, `aiclStatusRaw`, `usbPowerOperationMode` and `activeRdo`. The first key keeps its original name for compatibility.
 
-Public builds default to pump off. Charging supervision can prevent idle sleep. The revised 67 W policy awaits hardware retest. See [bypass and limits](FAQ.en.md#how-do-smart-power-path-bypass-and-charge-limits-work).
+Public builds default to pump off. Unlisted ADSP firmware promotes dynamically to `probe-os4` after two clean, consistent `os4-candidate` rounds (revoked and locked out on contradiction). Charging supervision can prevent idle sleep. The revised 67 W policy awaits hardware retest. See [bypass and limits](FAQ.en.md#how-do-smart-power-path-bypass-and-charge-limits-work).
 
 ### Camera and light checks
 

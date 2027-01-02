@@ -51,7 +51,7 @@ Distinguish source budget, negotiated contract, measured input and signed net ba
 
 See the [PianoStatus FAQ](../../../docs/FAQ.en.md) for presets and saved settings.
 
-### Troubleshooting Xiaomi 67 W charging (v2.4.5)
+### Troubleshooting Xiaomi 67 W charging
 
 1. For an initial 5 V / 3 A request (`rdo=0x1304b12c`), [McaPump.h](McaPump.h) permits one bounded MiPPS authentication probe. Check normal eligibility and fresh, validated fixed 5 V and 9 V offers (100–5000 mA) from the same generation.
 2. During voluntary `cc->cv` taper, [ChargePumpSession.c](PianoCharging/PianoPower/ChargePumpSession.c) unloads the parallel buck in stages with guarded 20 mV PPS pullbacks. Thermal protection, faults, disconnects, sleep and mandatory cuts still take effect immediately.

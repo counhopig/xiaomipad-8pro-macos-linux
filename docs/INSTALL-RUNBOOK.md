@@ -163,7 +163,7 @@ python3 tools/install update --serial "$SERIAL" --bundle "$BUNDLE" --work "$UPDA
 
 `boot_a: unchanged` 跳过试启和刷写。重新挂接需匹配 Android v4。另核对传感器包和 `firmware/current/COMPLETE` 的 17 个长度及摘要，保留 `previous/`、`update.new/`、`update.old/`。保留 `EFI/DARWIN/BOOT.PREV.BIN` 与 `EFI/DARWIN/BOOT.PREV.ID`。轮换有条件，仅兼容且 64 位十六进制根哈希匹配才允许第 3、4 次尝试，否则两次未确认即暂停。切勿清零修复。
 
-平板升级（含续作）另按顺序写入的分配峰值加 32 MiB 检查。峰值计入重命名前临时文件与旧文件共存、按条件轮换启动文件、保留固件和重写事务记录。保留恢复副本。余量仅对峰值加一次，固定门槛与主机工作区另算。
+平板升级（含续作）另按顺序写入的分配峰值加 32 MiB 检查。峰值计入重命名前临时文件与旧文件共存、按条件轮换启动文件、保留固件和重写事务记录。保留恢复副本。余量仅对峰值加一次，固定门槛与主机工作区另算。三系统布局下清理旧安装环境时仅豁免合法的 `linux_rootfs` 绝对路径条目，畸形路径失败关闭并保留 `confirmed-installer.json`。
 
 **停止并单独取得执行授权。** 核对预览、备份、供电与操作范围。保持 USB 供电，首次启动可能需 5–6 分钟。
 
@@ -187,7 +187,7 @@ python3 tools/piano-doctor.py --output "$OUT" --work-dir "$UPDATE_WORK" --collec
 
 ### Phase 6 · 冷启动与可选恢复
 
-核实 macOS 桌面、触控、Wi-Fi 和蓝牙。新 Data 无自定义配方默认 admin/admin 自动登录，平板自定义账户也默认自动登录。首次登录改密，另行关闭自动登录。启动更新保留账户。另选 Android，重复 Phase 1 的 ADB 检查。 分开记录蓝牙 H4 注册、配对和音频串流。此前实测仅覆盖注册。新装和仅升级 ESP 后启动时，piano 在 `/Library/Preferences/com.apple.SoftwareUpdate.plist` 中关闭自动下载、macOS 升级、系统数据与关键安全更新及后台安全改进，并通过 `/Library/Managed Preferences/com.apple.SoftwareUpdate.plist` 设置 CFPreferences 强制策略，同时请求关闭检查。macOS 27.3（`26C62`）强制启用 `autoCheckForUpdates`，因此 `softwareupdate --schedule` 仍可能显示检查已开启。如需[退出](FAQ.md#怎么检查和安装更新)，运行 `sudo touch /var/db/piano-allow-macos-updates` 并重启，即可移除 piano 策略并停止重设默认值。
+核实 macOS 桌面、触控、Wi-Fi 和蓝牙。新 Data 无自定义配方默认 admin/admin 自动登录，平板自定义账户也默认自动登录。首次登录改密，另行关闭自动登录。启动更新保留账户。另选 Android，重复 Phase 1 的 ADB 检查。分开记录蓝牙 H4 注册、配对和音频串流。此前实测仅覆盖注册。默认通过 `uchg` 保护的受管 plist 与更新任务抑制阻止 macOS 自动更新及红点（`26C62` 仍强制开启 `autoCheckForUpdates`），退出方式（`sudo touch /private/var/db/piano-allow-macos-updates` 并重启）见[常见问题](FAQ.md#怎么检查和安装更新)。
 
 恢复前复查机外原厂备份、版本匹配、OTA 完全合并及 Android A 启动。每次模式变化重新确认设备、序列号和槽位。回到已解锁的引导加载程序 Fastboot，复查成功、可启动和重试数后只读预览。
 

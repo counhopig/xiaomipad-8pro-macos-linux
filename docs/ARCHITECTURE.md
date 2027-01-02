@@ -102,7 +102,7 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 
 平板更新仅支持同一 macOS 构建。机主数据和引导须匹配，ESP 扫描须与实时 APFS 的 System、Preboot UUID 及事务检查点一致。缺扫描、损坏或变更引导、跨构建保 Data 均交主机。主机按 System UUID 和根代码决定是否在不重叠空间旁装 System/Preboot。Stage 0 或 UEFI 需重建时，另试启、验证 ACK 后才写 `boot_a` 并完整回读。独立检查 ESP 固件代、传感器修复和 LUN4 槽位标记。
 
-一次性目标（`0x50`）、阶段（`0x4b`）、试启动 ACK（`0x45`）和 Fastboot（`0x48`）分开处理。PianoStatus 取消重启后重开面板检查「下次启动」，必要时点「取消」。PianoStatus 直接读 main 的双语更新日志，仅显示版本和说明。安装器另查发布资产。新装和仅升级 ESP 后启动时，piano 在 `/Library/Preferences/com.apple.SoftwareUpdate.plist` 中关闭自动下载、macOS 升级、系统数据与关键安全更新及后台安全改进，并通过 `/Library/Managed Preferences/com.apple.SoftwareUpdate.plist` 设置 CFPreferences 强制策略，同时请求关闭检查。macOS 27.3（`26C62`）强制启用 `autoCheckForUpdates`，因此 `softwareupdate --schedule` 仍可能显示检查已开启。如需[退出](FAQ.md#怎么检查和安装更新)，运行 `sudo touch /var/db/piano-allow-macos-updates` 并重启，即可移除 piano 策略并停止重设默认值。
+一次性目标（`0x50`）、阶段（`0x4b`）、试启动 ACK（`0x45`）和 Fastboot（`0x48`）分开处理。PianoStatus 取消重启后重开面板检查「下次启动」，必要时点「取消」。PianoStatus 直接读 main 的双语更新日志，仅显示版本和说明。安装器另查发布资产。默认启动时通过 `uchg` 保护的受管 plist 与更新任务抑制阻止 macOS 自动更新及红点（`26C62` 仍强制开启 `autoCheckForUpdates`），退出方式（`sudo touch /private/var/db/piano-allow-macos-updates` 并重启）见[常见问题](FAQ.md#怎么检查和安装更新)。
 
 [Wi-Fi OTA 设计](WIFI-OTA-DESIGN.md)仅供只读诊断，不授权写入待更新包或试启动。
 
@@ -112,7 +112,7 @@ UniXNU 从 Android v4 bootconfig 恢复身份时，`lfdt_records()` 按 Linux �
 
 ### 启动守卫与回退
 
-「安装与更新」是 Linux 类型菜单项，不占已装系统尝试次数。macOS 暂停且该项可用时可停在该项，等待选择。更新安装环境时先验证 `EFI/installer/<version>-<manifest-sha256>/{Image,initramfs.img,piano.dtb,cmdline,.installer-manifest.json}` 再切换菜单。从匹配的 EFI 入口启动后，安装器确认当前版本，并在持有写锁和菜单锁时清理通过校验且未被引用的其他版本。ESP 路径无法解析时延后清理。两种记录都缺失时，仅清理较旧版本，且当前清单必须通过 GitHub 发布元数据的独立校验。直接 Fastboot 启动不能确认。系统更新另行选择，主机包本身不保证创建该入口。
+「安装与更新」是 Linux 类型菜单项，不占已装系统尝试次数。macOS 暂停且该项可用时可停在该项，等待选择。更新安装环境时先验证 `EFI/installer/<version>-<manifest-sha256>/{Image,initramfs.img,piano.dtb,cmdline,.installer-manifest.json}` 再切换菜单。从匹配的 EFI 入口启动后，安装器确认当前版本，并在持有写锁和菜单锁时清理通过校验且未被引用的其他版本。三系统布局下，菜单路径解析仅对 `scope=("entry",)`、`type=="linux"`、`volume==LINUX_ROOTFS_NAME` 且操作数为合法可打印 ASCII 绝对路径的条目豁免 ESP 查验，畸形路径仍失败关闭。ESP 路径无法解析时延后清理并保留 `confirmed-installer.json`。两种记录都缺失时，仅清理较旧版本，且当前清单必须通过 GitHub 发布元数据的独立校验。直接 Fastboot 启动不能确认。系统更新另行选择，主机包本身不保证创建该入口。
 
 平板升级（含续作）另按顺序写入的分配峰值加 32 MiB 检查。峰值计入重命名前临时文件与旧文件共存、按条件轮换启动文件、保留固件和重写事务记录。保留恢复副本。余量仅对峰值加一次，固定门槛与主机工作区另算。
 
@@ -150,17 +150,17 @@ UniXNU 从 Android v4 bootconfig 恢复身份时，`lfdt_records()` 按 Linux �
 | 子系统 | 参照 | 实现 | 代码所在 |
 | --- | --- | --- | --- |
 | CPU、内存与温度 | macOS: XNU、`IOPlatformExpert`；Linux: `scmi-cpufreq`、`tsens-v2`、`qcom-spmi-adc5-gen3` | 八个 CPU 核心启用；开机时由 UEFI/DarwinLoader 从 ABL 实时设备树动态计算内存表，16 GB 机型约 14.8 GiB 可用；Sm8750Thermal 采用对称 cpufreq 限速并在抢占间保留 `UTIL_EST`，按负载经 `Sm8750BandwidthVotes` 汇总 split-BCM DDR 投票（8 ms 升频防抖、64 ms 降频回滞，支持 `WAKE_UNSAFE` 延迟执行），保留温度保护 | `kernel/`、`boot/darwin/`、`drivers/soc/thermal/` |
-| 系统根卷 | macOS: `IOBlockStorageDevice`；Linux: `ufs-qcom` | 从内部 UFS 读取 macOS 系统；`HostLifecycle.h` 状态机安全回滚部分 `hostBringUp()` 失败状态，并校验 GPT 条目几何与隔离存活 DMA 阶段 | `drivers/soc/ufs/`、`drivers/common/ramblock/` |
+| 系统根卷 | macOS: `IOBlockStorageDevice`；Linux: `ufs-qcom` | 从内部 UFS 读取 macOS 系统；`HostLifecycle.h` 状态机安全回滚部分 `hostBringUp()` 失败状态，并校验 GPT 条目几何与隔离存活 DMA 阶段；`UfsRpmbSession.h` 新增默认关闭（`native-ufs-rpmb-ro=0`）的只读 RPMB（W-LUN `0xC4`）会话边界与槽位托管（排除槽 31，隐藏私有符号，纯状态主机测试） | `drivers/soc/ufs/`、`drivers/common/ramblock/` |
 | 显示与图形 | [TurnipMetal](METAL.md) | Adreno 830 四个硬件环（WindowServer 独占环 0，应用使用环 1–3）、桌面预留 1536 MiB、进程外 `MTLCompiler`、按帧调频的 `A830Governor`、触摸预唤醒和逐表面扫描同步。双混合器 BOE 面板默认 `native-gop-display-hw-cursor=0`，由 WindowServer 合成软件指针。只有启用四混合器硬件光标路径，缩放后的指针才可能在等待 GPU 时独立移动。桌面翻转须另验。公开预编译版用线性 QSEED。见[测试](../userland/bench/README.md)。 | `drivers/soc/gpu/`、`drivers/soc/display/`、`userland/metal/` |
-| 应用 | macOS: XNU、AppKit | arm64 命令行程序与 AppKit 图形应用，包括 ad-hoc 签名应用；`KeyStoreStandIn` 支持 26C62 selector 142/150/`device.uuid` 查询及 selector 43 软件 NIST P-256/P-384 与 Kyber/ML-KEM 引用密钥 | `kernel/`、`image/`、`drivers/common/platform/` |
+| 应用 | macOS: XNU、AppKit | arm64 命令行程序与 AppKit 图形应用，包括 ad-hoc 签名应用；`KeyStoreStandIn` 支持 26C62 selector 142/150/`device.uuid` 查询、selector 42 纯密码校验（16 槽真实 UID 退避隔离，原生模式下满足条件时刷新 `fEnrollDeadline`）及 selector 43 软件 NIST P-256/P-384 与 Kyber/ML-KEM 引用密钥 | `kernel/`、`image/`、`drivers/common/platform/` |
 | 触屏 | macOS: `IOHIDDevice`；Linux: `nt36532` | 控制器初始化、固件通信、默认纯原生多点直触（`piano-touch-mt=0`，1–10 指直通 `PianoTouchScreen`、`piano-touch-mt=1` 显式开启）、默认 `19.2 MHz` GENI SPI（`piano-touch-khz=19200`、`9600` 回退）、预分配 HID 缓冲复用（`fScreenReportBuf`）、`handleReport()` 前 GPU 预唤醒。单个电极的信号低于连通区域阈值的四倍时，不能开始或确认新触点。触点结束且丢帧后确认触屏已松开，基线才可继续更新。弱单点轻触可能漏报，电极持续偏高可能让丢帧后的输入一直无法恢复。 | `drivers/board/piano/touch/` |
 | 屏幕键盘 | macOS | `piano-osk` 按会话控制 `PianoTouchKeyboard`。桌面默认由 PianoStatus 手动显示或隐藏。开启自动显示后，未接实体键盘时可用手指或笔轻点文本框唤起，鼠标点击不唤起。登录和锁屏时无实体键盘则直接显示。等待 5 秒仍无可用键盘时回退到辅助功能键盘。横屏长按隐藏键可切换分体布局，双击修饰键发送两次按键。 | `userland/osk/`、`userland/menubar/` |
 | 主动笔 | NT36532 | 默认关闭笔扫描，调试模式仅记录笔数据。尚未向 macOS 发布独立的 HID 笔设备。SC96231 硬件仅探测。供电仲裁与故障关断仅在主机建模。启动时的霍尔读数和笔输入均不能证明无线充电可用，也没有充电开关。 | `drivers/board/piano/touch/`, `drivers/board/piano/pen-charger/` |
-| WN8030 | [PianoKeyboard](../drivers/board/piano/keyboard/README.md) | 三槽触控板，确认写入后重放，输入排空后刷新定时器。 `piano-keyboard-backlight=50` (0–100), `piano-keyboard-backlight-idle=30` (0–3600 s, 0 关闭超时) | `drivers/board/piano/keyboard/` |
-| Wi‑Fi | macOS CoreWLAN，Linux `ath12k` | 特权加载器分块提交 `/Library/Firmware/WCN7860/` 六项私有文件，Sm8750Wifi 完整核验后启动工作线程。用户空间提供 supplicant、桌面开关和 CoreWLAN 入网程序。根端口 iMSI-RX（GIC SPI 141）中断驱动收发环，收到对端帧后才开启 AWDL RX 选择（`reo_rx`）。覆盖 5 GHz WPA2/WPA3、系统接口关联、DHCP、DNS 和 HTTPS 访问。 | `drivers/soc/wifi/`、`userland/wifi-services/` |
+| WN8030 | [PianoKeyboard](../drivers/board/piano/keyboard/README.md) | 三槽触控板，确认写入后重放，输入排空后刷新定时器。`piano-keyboard-backlight=50` (0–100)、`piano-keyboard-backlight-idle=30` (0–3600 s, 0 关闭超时)；`CoverAuth.h` 离线认证会话生命周期（4 槽信箱、5000 ms 超时，主机测试，无实时后端）在 `/chosen/piano-cover-auth` 缺失时默认启用（`1`），可用 `piano-keyboard-auth=0` 或设备树属性关闭 | `drivers/board/piano/keyboard/` |
+| Wi‑Fi | macOS CoreWLAN，Linux `ath12k` | 特权加载器分块提交 `/Library/Firmware/WCN7860/` 六项私有文件，Sm8750Wifi 完整核验后启动工作线程。用户空间提供 supplicant、桌面开关和 CoreWLAN 入网程序。根端口 iMSI-RX（GIC SPI 141）中断驱动收发环，收到对端帧后才开启 AWDL RX 选择（`reo_rx`）。预留 16 个控制 TX cookie 和 4 个 TCL 槽位（`gCtrlTxQueue` 优先排空，500 ms `dpTeardownDrain()`），暴露只读 `machdep.sm8750_wifi_txstats` 与默认关闭的 `sm8750-wifi-peerflush=0`。覆盖 5 GHz WPA2/WPA3、系统接口关联、DHCP、DNS 和 HTTPS 访问。 | `drivers/soc/wifi/`、`userland/wifi-services/` |
 | 蓝牙 | macOS: `IOBluetooth`；Linux: `hci_qca` | WCN7860 驱动从原厂 `bluetooth_a` 加载固件（FAT 读取器可回退到 B，发布采集只用 A）。NVM 上限 16,384 字节。内核通过 POSIX H4 UART 接入 `BlueTool` 与 `bluetoothd`。已在 OS4 真机注册 H4，配对及音频串流未实测。 | `drivers/soc/bluetooth/`、`userland/bt-probe/` |
 | 声音 | CoreAudio、ADSP | 四路 FS19xx 功放（`SpeakerRoute.h` 随屏幕旋转映射声道）与 VA DMIC 输入路径（启动稳定 300 ms 后恢复 150 Hz HPF） | `drivers/board/piano/audio/`、`drivers/soc/audio/` |
-| PianoPower | BQ27Z561 × 2 + SC8541 | 公开无密钥版保留 5/9/12 V PD、QC、9 V PPS、上限、旁路与 `piano-power-policy=1`。电荷泵默认关闭，`piano-power-cp=1` 且准入后标准 PPS 2:1 预算 5000 mA。仅私有 MiPPS 认证成功可扩至 6000 mA。CV、热旁路、floorSync 和 grouped-list 见 [FAQ](FAQ.md)。 | `drivers/soc/power/` |
+| PianoPower | BQ27Z561 × 2 + SC8541 | 公开无密钥版保留 5/9/12 V PD、QC、9 V PPS、上限、旁路与 `piano-power-policy=1`。未列入白名单的 ADSP 固件可通过两轮一致且无错误的 `os4-candidate` 探测动态提升为 `probe-os4`（矛盾时撤回锁定）。电荷泵默认关闭，`piano-power-cp=1` 且准入后标准 PPS 2:1 预算 5000 mA。仅私有 MiPPS 认证成功可扩至 6000 mA。CV、热旁路、floorSync 和 grouped-list 见 [FAQ](FAQ.md)。 | `drivers/soc/power/` |
 | 背光 | Linux: `ktz8866` | 系统亮度调节、两颗 KTZ8866 双背光同步与显示熄屏/唤醒 | `drivers/board/piano/backlight/` |
 | 环境光与旋转 | `IOHIDEventService`、`sm8750-rotated` | 桌面 `sm8750-sensors=4 sm8750-rotate=3 piano-touch-flip=2 piano-touch-rotate=1`。面板校正与随屏变换分开。亮屏按流截止时间等待，结合加速度计、键盘盖与霍尔状态和旋转锁。机主确认 `Sm8750AlsService` 实时光照驱动自动亮度，四向重力旋转正常，接键盘盖时暂停。 | `drivers/soc/sensors/`、`drivers/board/piano/touch/`、`drivers/soc/adsp/` |
 | 六路 HID 监测 | `Sm8750ThermalHidService`、`PowerHidService` | 前者报告两个 CPU 簇与 GPU 温度（°C），缺样即撤下。后者报告电池温度（°C）、净电流（A，充入为正）、电压（V），与 USB 输入分开。电量计失败或充电服务复位后撤下三项，等有效采样恢复。 | `drivers/common/hid/`、`drivers/soc/thermal/`、`drivers/soc/power/` |
@@ -176,7 +176,7 @@ QSEED4 几何条件、光标要求和冷唤醒检查见[功耗和扫描输出](M
 
 Apple 账户已可登录，但不支持「查找我的 Mac」、FileVault 或 iCloud 高级数据保护。软件密钥包和 SecureToken 无法提供 SEP 支持的 LocalPolicy 和设备所有者凭据。没有持久硬件 NVRAM 控制器，预留的 `macos_nvram` 也不提供此能力。`piano-persist.sh` 仅从 Data 回放部分变量。App Store 下载与 iCloud 同步待验。
 
-[Route C](../SECURITY.md) 仅在 `piano-fp=1 piano-fp-native=1` 下通过选择器 10 显式提交一次性 AKS 收据。Data 可回放用 `InstallationSecret` 认证的 `sm8750-keystore-fp-bindings`。重启后首次解锁必须输入密码，无 ACM 或登录桥接，也不会自动解除图形锁屏。
+[Route C](../SECURITY.md) 仅在 `piano-fp=1 piano-fp-native=1` 下发布 `/arm-io/mesa`（含 `gIONameKey` `"mesa"`、`0x52` 及 `0x50`/`0x54`/`0x2e`/`0x41`/`0x38`/`0x3a` 诚实零录入只读查询）、纳入 7 段低 32 位内存（1306.461 MiB）与 XNU radix 页查找（最多跳过 32 个未预留空隙描述符），并通过选择器 10 显式提交一次性 AKS 收据。`KeyStoreStandIn` 选择器 42 在满足条件时刷新 `fEnrollDeadline`；合成 `cmd 1014` 统一为 `GF_GROUP = 0` 且 `cmd 1113` 按固定 `1111` 请求装帧。Data 可回放用 `InstallationSecret` 认证的 `sm8750-keystore-fp-bindings`。重启后首次解锁必须输入密码，无 ACM 或登录桥接，也不会自动解除图形锁屏；系统设置端到端录入与解锁仍待实机验证。
 
 睡眠策略最多接受 2048 字节，含预留终止符共分配 2049 字节。挂起前用户取消时，对未完成的 `WillSleep` 只配对处理一次，接电或重复按键也一样。取消不能证明睡眠成功。
 

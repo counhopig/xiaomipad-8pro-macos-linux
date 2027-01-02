@@ -20,7 +20,7 @@ Route B 需[机主单独配置](../userland/fingerprint/README.md)代理、私�
 
 手动安装脚本仅接受 `none` 或 `sudo`。每次录入、重命名、删除指纹或更改策略时，代理服务都会通过 OpenDirectory 验证本机所有者的密码。
 
-**Route C。** 仅同时设置 `piano-fp=1 piano-fp-native=1` 才发布 `/arm-io/mesa` 并启用内核接口。用非空密码解锁后须在 30 秒内完成一次录入与保存。“Fingerprint saved. Native unlock unavailable.” 表示已保存但未绑定。已有授权绑定、机主图形会话已锁定且代理正在上报状态时，`piano-fp-cli bio-unlock` 或 `piano_lock_agent --bio-unlock` 可请求[一次匹配](../userland/fingerprint/README.md#trust-and-limits)。成功仅表示 AKS 在 10 秒内接受了单次收据，令牌最长有效 30 秒。普通 verify 和 sudo 均不会触发。无自动扫描、ACM 或登录桥接、图形解锁、SEP 保护或 KeyMint MAC 校验。
+**Route C。** 仅同时设置 `piano-fp=1 piano-fp-native=1` 才发布 `/arm-io/mesa`（补齐默认 `gIONameKey` `"mesa"`、`0x52` 内置传感器记录及 `0x50`/`0x54`/`0x2e`/`0x41`/`0x38`/`0x3a` 只读握手与诚实的零录入查询处理，受 `com.apple.private.applemesa.allow` 门控）并启用内核接口。低 32 位 QTEE 预留已纳入采纳的 7 段内存（1306.461 MiB）与 XNU radix 连续页查找，并将未预留空隙（`low-gap`、`qdss-gap`、`ramoops`、`eva-lo`、`eva-hi`）保持严格拒绝、最多跳过 32 个未触碰描述符。合成初始化包将 `cmd 1014` 统一为 `GF_GROUP = 0`，并在分片为三包 `cmd 1113` 前按固定 `1111` 请求装帧（失败仅报告脱敏步骤与长度）。`KeyStoreStandIn` 选择器 42（`kSelVerifyPassword`）始终启用并隔离 16 槽真实 UID 退避，在显式开启原生模式且满足解锁与会话快照条件时，非空密码匹配可刷新 30 秒录入窗口（`fEnrollDeadline`）。用非空密码解锁后须在 30 秒内完成一次录入与保存。“Fingerprint saved. Native unlock unavailable.” 表示已保存但未绑定。已有授权绑定、机主图形会话已锁定且代理正在上报状态时，`piano-fp-cli bio-unlock` 或 `piano_lock_agent --bio-unlock` 可请求[一次匹配](../userland/fingerprint/README.md#trust-and-limits)。成功仅表示 AKS 在 10 秒内接受了单次收据，令牌最长有效 30 秒。普通 verify 和 sudo 均不会触发。当前无自动扫描、ACM 或登录桥接、图形解锁、SEP 保护或 KeyMint MAC 校验；系统设置端到端录入与原生解锁仍待完成与实机验证。
 
 [/options 绑定](../SECURITY.md)最多保存十组 UID 与指纹 ID，用 `InstallationSecret` 认证。Data 回放无硬件防回滚保护。每次重启后首次解锁须用密码。删除或覆盖前先撤销绑定，操作失败也不恢复。应在功能开启时删除录入，避免残留过期绑定。卸载保留状态，原生与驱动参数须分别移除。重启持久性及实际认证仍待实机验证。
 
@@ -81,13 +81,13 @@ Apple OTA 更新可能导致固定在 `26C62` 的内核和驱动失效。仍不�
 
 新装和每次启动时（含仅升级 ESP 后），piano 将 `/Library/Preferences/com.apple.SoftwareUpdate.plist` 中的五项设为 `false`，分别控制自动下载（`AutomaticDownload`）、macOS 升级（`AutomaticallyInstallMacOSUpdates`）、系统数据（`ConfigDataInstall`）、关键安全更新（`CriticalUpdateInstall`）和后台安全改进（`SplatEnabled`，RSR）。这可能导致安全修复未安装。
 
-可用 `plutil -p` 查看两个文件，含空格的路径需加引号。piano 在 `/Library/Managed Preferences/com.apple.SoftwareUpdate.plist` 中另加 `AutomaticCheckEnabled`。macOS 27.3（`26C62`）实测 CFPreferences 将这六项均读为强制的假值。Apple 在启动时强制启用 `autoCheckForUpdates`，并删除普通偏好中的 `AutomaticCheckEnabled`。因此即使已禁用自动下载和安装，`softwareupdate --schedule` 仍可能显示检查已开启。冷启动后的执行效果仍待验证。
+可用 `plutil -p` 查看两个文件，含空格的路径需加引号。piano 在 `/Library/Managed Preferences/com.apple.SoftwareUpdate.plist` 中另加 `AutomaticCheckEnabled`。macOS 27.3（`26C62`）实测 CFPreferences 将这六项均读为强制的假值。Apple 在启动时强制启用 `autoCheckForUpdates`，并删除普通偏好中的 `AutomaticCheckEnabled`。因此即使已禁用自动下载和安装，`softwareupdate --schedule` 仍可能显示检查已开启。标准 XML1 管理文件与 `uchg` 保护已通过跨重启及 `ManagedClient` 验证（无 `cfprefsd` plist 报错）。
 
 启动时，piano 设置不可变标志（`uchg`），防止 ManagedClient 删除文件。可用 `ls -lO "/Library/Managed Preferences/com.apple.SoftwareUpdate.plist"` 检查。piano 逐字节比对 XML（包括空白），完全相同的副本也会被视为 piano 的策略。部署替代策略前请先退出。
 
 在未退出时，piano 还会按 `/private/var/db/piano-macos-update-jobs` 标记条件性禁用 `system/com.apple.softwareupdated` 与各用户的 `com.apple.SoftwareUpdateNotificationManager`，并清理过期的更新缓存与软件更新 FollowUp 徽标记录，避免后台扫描和系统设置红点。`/etc/hosts` 保持不变，MobileAsset 字体、词典、语言数据、信任库和 App Store 均不受影响；`softwareupdate` 命令行查询在退出前暂停。
 
-如需退出，运行 `sudo touch /var/db/piano-allow-macos-updates` 并重启。系统会移除 piano 写入且未经修改的管理文件，重新启用标记文件记录的系统更新任务，停止重设默认值，保留自定义策略与其他用户禁用的任务。旧值不会自动恢复，请自行调整「软件更新」设置。要重新启用保护，运行 `sudo rm /var/db/piano-allow-macos-updates` 并重启。
+如需退出，运行 `sudo touch /private/var/db/piano-allow-macos-updates` 并重启。系统会移除 piano 写入且未经修改的管理文件，重新启用标记文件记录的系统更新任务，停止重设默认值，保留自定义策略与其他用户禁用的任务。旧值不会自动恢复，请自行调整「软件更新」设置。要重新启用保护，运行 `sudo rm /private/var/db/piano-allow-macos-updates` 并重启。
 
 PianoStatus 从根目录 `VERSION` 取得构建版本，与 main 双语日志中最高合格版本比较。版本相同时依次考虑已装版覆盖、条目数和语言偏好。通常每天自动检查一次，也可手动检查。有更新启动项时可选择重启。
 
@@ -135,7 +135,7 @@ grep -E 'SMShoveStep|systemmigrationd' /var/log/install.log | tail -n 200
 
 驱动注册 `AppleMetalOpenGLRenderer` 并包含 drawable 和翻译路径。特定 `NSOpenGLPixelFormat` 或应用仍可能失败，请注明版本与具体现象。WezTerm 可尝试在 `~/.wezterm.lua` 设置 `front_end = 'WebGpu'`。
 
-设备限制见[硬件状态](../README.md#硬件支持状态)。HardwareDiag 未找到外设时，先确认连接和驱动。默认启用内置摄像头与闪光灯（`sm8750-camera=5`、`sm8750-torch=2`）。就绪检查通过不能证明摄像头出帧或闪光灯点亮。蓝牙 H4 注册已确认，配对和音频串流未验证。暂不支持红外发射和 Hexagon NPU。手写笔遥测不会创建设备。Metal 4 与 ICB 的实机验证仍在进行。
+设备限制见[硬件状态](../README.md#硬件支持状态)。HardwareDiag 未找到外设时，先确认连接和驱动。默认启用内置摄像头与闪光灯（`sm8750-camera=5`、`sm8750-torch=2`）。就绪检查通过不能证明摄像头出帧或闪光灯点亮。Wi-Fi 已预留 16 个控制 TX cookie 与 4 个 TCL 槽位保护 EAPOL/EAP 握手，可通过只读 `sysctl machdep.sm8750_wifi_txstats` 排查拥塞，另提供默认关闭的 `sm8750-wifi-peerflush=1` 供拆链 A/B 测试。蓝牙 H4 注册已确认，配对和音频串流未验证。暂不支持红外发射和 Hexagon NPU。手写笔遥测不会创建设备。Metal 4 与 ICB 的实机验证仍在进行。
 
 **实验性 USB-C DisplayPort** 默认开启。影响启动时**先拔掉扩展坞或转接器**再正常启动。仅经授权并备份 `EFI/UniXNU/unixnu.toml` 原件后，在 `id = "macos"` 入口保留所有其他参数，将唯一的 `args` 值内的 DP 参数替换或补成恰好一个 `sm8750-dp=0`。仅缺键时新增 `args = "sm8750-dp=0"`。此方法待实测。保持 KC 与 Project 配套。
 
@@ -167,7 +167,7 @@ docker --context colima run --rm hello-world
 
 PianoStatus 登录时只读。上限为 0（未设）或 55–100%，0 和 100 显示等价。可选 80%、85%、100% 或旁路。上限与手动旁路互相清除，回读确认后才保存。控件可写且无待处理请求时可手动恢复已保存的不同值。未知功率不能当零。
 
-公开版默认关闭充电泵，保留 5 V、符合条件的 9/12 V PD、QC、9 V PPS、上限和旁路。早期私有版测量不能证明新版性能。初始 5 V 有限 MiPPS 探测和 CC/CV 切换调整已通过主机测试，仍待小米 67 W 实机复测。
+公开版默认关闭充电泵，保留 5 V、符合条件的 9/12 V PD、QC、9 V PPS、上限和旁路。早期私有版测量不能证明新版性能。初始 5 V 有限 MiPPS 探测、CC/CV 切换调整以及下方未列入白名单固件的动态 `probe-os4` 识别均已通过主机测试；涉及小米 67 W 充电泵的路径仍待实机复测。
 
 仅在状态一致时显示 `9V PD` 或 `12V PD` 等徽章。区分泵启动、CC/CV 切换运行、停止、失联与故障，以及认证 MiPPS、标准 PPS 与 SC8541 回退。请求、上限保持、抑制、失败或未知均不能证明旁路生效。手动、上限、温控及满电须按已确认原因判断。优先看实测输入，泵 ADC 勿重复相加，协商功率与带符号的电池净功率另计。
 

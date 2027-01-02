@@ -6,6 +6,7 @@
 Git inputs are pinned by URL and commit; downloaded files by SHA-256. SDK settings hashes cover only SDKSettings.json, not the entire SDK. Apple inputs stay outside this repository.
 
 - [apple.lock.toml](apple.lock.toml)
+- [arm64-apfs.lock.toml](arm64-apfs.lock.toml) pins the 14 files and provenance metadata for the experimental offline AArch64 TCG APFS kit, prepared into `inputs/kit/` on native `aarch64` Linux via `tools/prepare-arm64-kit` (online or `--offline DIR`).
 - [firmware.lock.toml](firmware.lock.toml)
 - [gunyah.lock.toml](gunyah.lock.toml) pairs separate driver and VMM commits. The [guest kernel](../docs/GUNYAH.en.md) has its own pin.
 - [image-tools.lock.toml](image-tools.lock.toml)

@@ -3,7 +3,7 @@
 
 [English](README.en.md)
 
-此目录以 Apple 公开 XNU 源码上的补丁序列提供 SM8750 原生启动支持。独立内核扩展在 [drivers](../drivers)。
+此目录以 Apple 公开 XNU 源码上的补丁序列提供 SM8750 原生启动支持。独立内核扩展在 [`../drivers`](../drivers)。
 
 ## 布局
 
@@ -17,7 +17,7 @@ patches/<XNU 版本>/
 config/         内核配置片段
 ```
 
-导入补丁保留作者、日期、说明及标明仓库和提交的 `Origin:`。XNU 版本见 [kernel.lock.toml](../pins/kernel.lock.toml)，导入来源见 [NOTICE](../NOTICE)。
+导入补丁保留作者、日期、说明及标明仓库和提交的 `Origin:`。XNU 版本见 [`../pins/kernel.lock.toml`](../pins/kernel.lock.toml)，导入来源见 [`NOTICE`](../NOTICE)。
 
 在仓库根目录执行 `grep -Ec '^[^#[:space:]]' kernel/patches/xnu-12377.121.6/series` 统计 XNU 序列。`tools/xnu-tree` 的 sync 和 export 仅处理该序列。`tools/build-support/kernel.py` 另将平台补丁应用于 ArmCpu 与 ArmDTPlatform，XNU 检出树不包含这些修改。
 

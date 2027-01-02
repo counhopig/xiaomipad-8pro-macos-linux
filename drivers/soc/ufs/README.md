@@ -22,15 +22,25 @@ SM8750 host controller and bounded macOS store for piano. Firmware consumers use
 | `native-ufs-suspend-abort-test` | `0` | Diagnostic suspend abort hook |
 | `native-ufs-perf` / `native-ufs-diagnostics` | unset | Performance / diagnostic controls |
 | `native-ufs-fault-test` | `0` | `1` registers fault-injection test hook |
+| `native-ufs-rpmb-ro` | `0` | `1` enables scoped read-only RPMB (W-LUN `0xC4`) session boundary (`UfsRpmbSession.h`) |
 
 ## Key Files
 
 - `NativeUfs.cpp`, `Piano.h` — main kext and board configuration.
-- `HostLifecycle.h`, `UfsReset.h`, `UfsSleepClocks.h`, `UfsAsyncQueue.h`, `Sm8750CpuQos.h` — lifecycle, power, and queue control.
+- `HostLifecycle.h`, `UfsReset.h`, `UfsSleepClocks.h`, `UfsAsyncQueue.h`, `UfsRpmbSession.h`, `Sm8750CpuQos.h` — lifecycle, power, queue control, and read-only RPMB session boundary.
 - `SmmuTakeover.h`, `RootLayout.h`, `RootTransportLayout.h`, `RootCommands.h`, `RootQueue.h`, `RootPower.h`, `RootUnmap.h`, `RootDiagnostics.h`, `TransferPoll.h` — root-store transport and SMMU handover.
+
+## Scoped read-only RPMB boundary (opt-in)
+
+`UfsRpmbSession.h` adds a default-off (`native-ufs-rpmb-ro=0`) fail-closed session state machine, dual-layer validator, revoke-synchronized delivery protocol, and DMA slot escrow for Well-Known LU `0xC4` (JEDEC JESD220):
+
+- Synchronized strictly under `gSlotLock` (fail-closed `controllerDown_` / zeroed snapshot if missing); excludes reserved recovery slot 31 (`kSlots - 1`).
+- Keeps private RPMB helpers hidden so the arm64e Mach-O exports zero external `*Rpmb*` symbols.
+- Relaxes no normal LUN partition write/UNMAP policy and preserves `noRecoveryRequeue` semantics across resets.
+- Currently covered by pure-state host tests only (`ufs-rpmb-session`, `ufs-async-queue`); it is not a live provisioned rollback-resistant OTA selector.
 
 ## Host Tests
 
-Registered in `tests/host-tests.toml`: `ramblock-data-unmap`, `ufs-host-lifecycle`, `ufs-root-publication`, `ufs-sleep-clocks`, `ufs-smmu-takeover`, `ufs-async-queue`, `ufs-fault-test-gate`, `ufs-reset`, `ufs-auto-hibern8`, `ufs-coherent-dma`.
+Registered in `tests/host-tests.toml`: `ramblock-data-unmap`, `ufs-host-lifecycle`, `ufs-root-publication`, `ufs-sleep-clocks`, `ufs-smmu-takeover`, `ufs-async-queue`, `ufs-rpmb-session`, `ufs-fault-test-gate`, `ufs-reset`, `ufs-auto-hibern8`, `ufs-coherent-dma`.
 
 See [docs/ARCHITECTURE.en.md](../../../docs/ARCHITECTURE.en.md) for system context.

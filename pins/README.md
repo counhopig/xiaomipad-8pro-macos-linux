@@ -6,6 +6,7 @@
 Git 输入以 URL 和提交固定，下载文件以 SHA-256 固定。SDK settings 哈希只覆盖 SDKSettings.json，不代表整个 SDK。Apple 输入留在仓外。
 
 - [apple.lock.toml](apple.lock.toml)
+- [arm64-apfs.lock.toml](arm64-apfs.lock.toml) 固定实验性离线 AArch64 TCG APFS 工具包的 14 个文件与构源元数据；通过 `tools/prepare-arm64-kit` 在原生 `aarch64` Linux 上在线或 `--offline DIR` 准备 `inputs/kit/`。
 - [firmware.lock.toml](firmware.lock.toml)
 - [gunyah.lock.toml](gunyah.lock.toml) 分别固定配套的驱动和 VMM 提交。[客体内核](../docs/GUNYAH.md)另行锁定。
 - [image-tools.lock.toml](image-tools.lock.toml)

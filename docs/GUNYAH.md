@@ -3,7 +3,7 @@
 
 [English](GUNYAH.en.md)
 
-以下流程以 `dev`（`20102d4f`） 为准。[更新日志](../CHANGELOG.md)记录了 `f51fb109` 上 Stage 16 只读共享的实机验证。本提交的完整流程仍待平板验证。
+以下流程最初按 `dev`（`20102d4f`）编写。[更新日志](../CHANGELOG.md)记录了此前在 `f51fb109` 上 Stage 16 只读共享的实机验证，当前版本的完整流程仍待平板复测。
 
 [随包的 `piano-virt`](ARCHITECTURE.md#gunyah-客体) 使用 vmnet，支持[只读探测 `--probe`](BUILD.md#输入)。本指南要求在运行 macOS 的 piano 上另备 `gh-nat` 和 `gh-linux`。非 root 任务可打开 `Sm8750Gunyah` 的类型 1 客户端。驱动检查调用任务，因此 `gh-linux` 须具备 `com.apple.security.hypervisor` 权限。
 
@@ -78,7 +78,7 @@ mke2fs -t ext4 data.ext4 8G
 
 除根盘和构建时要求的项目盘外，initramfs 必须找到唯一的 `piano-gh-data`，且 `ro=0`。启动时绝不格式化数据盘。缺盘、序列号重复、模式错误、ext4 挂载失败、挂载源或标志不符都会停止启动。正常关机后，重建配套根盘和 initramfs 时复用原数据文件，即可保留 Docker 镜像、容器和本地卷。请保留备份，每次只供一台虚拟机使用。
 
-包含槽 5（MMIO `0x0a005000`、SPI 21、TX 门铃 15）的六设备配置仍待在 `f51fb109` 上进行 SM8750 资源管理器实机验证。
+包含槽 5（MMIO `0x0a005000`、SPI 21、TX 门铃 15）的六设备配置仍待在 SM8750 资源管理器上进行实机验证（此前追踪基线为 `f51fb109`）。
 
 ## Stage 16 只读共享与项目盘
 

@@ -3,7 +3,7 @@
 
 [中文](GUNYAH.md)
 
-This recipe targets `dev` (`20102d4f`). The [changelog](../CHANGELOG.en.md) reports a Stage 16 read-only share test on hardware at `f51fb109`. The full recipe below remains unverified on the tablet at this revision.
+This recipe was originally authored against `dev` (`20102d4f`). The [changelog](../CHANGELOG.en.md) records a prior Stage 16 read-only share test on hardware at `f51fb109`. The full recipe below still awaits tablet retesting on current revisions.
 
 The [packaged `piano-virt`](ARCHITECTURE.en.md#gunyah-guests) uses vmnet and offers a [read-only `--probe`](BUILD.en.md#inputs). For this guide, supply standalone `gh-nat` and `gh-linux` on piano running macOS. A non-root task can open the `Sm8750Gunyah` type-1 client. The driver checks the calling task, so `gh-linux` must have the `com.apple.security.hypervisor` entitlement.
 
@@ -78,7 +78,7 @@ Copy the unmounted image to macOS alongside the VM files. Use a separate writabl
 
 The initramfs requires exactly one `piano-gh-data` with `ro=0` alongside the root and any required seed. It never formats the disk. A missing disk, duplicate serial, wrong mode, failed ext4 mount or incorrect source or flags stops boot. After a clean shutdown, reuse the same data file with a rebuilt matching pair to retain Docker images, containers and local volumes. Keep backups and use one VM at a time.
 
-Live SM8750 resource manager validation on `f51fb109` is pending for the six-device configuration with slot 5 (MMIO `0x0a005000`, SPI 21, TX doorbell 15).
+Live SM8750 resource manager validation remains pending for the six-device configuration with slot 5 (MMIO `0x0a005000`, SPI 21, TX doorbell 15; previously tracked on `f51fb109`).
 
 ## Stage 16 read-only share with a project disk
 

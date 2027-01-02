@@ -194,7 +194,7 @@ For synthetic image tests, explicitly select `Arm64Tools` (single disk) or `Arm6
 
 The experimental [ARM64 assembler](../tools/build-support/arm64_bundle.py) builds a private `android-macos` bundle in `/work/bundle`. In an isolated process with trusted read-only inputs, `assemble` uses a verified system disk and `assemble_from_apple` creates one from seven pinned Apple members. Both require matching release artifacts and firmware.
 
-On `aarch64` Linux, a non-root user can try offline assembly of prebuilt bundles with Python 3.12+ and Bubblewrap (`bwrap`) for isolation. Native execution still awaits validation.
+On `aarch64` Linux, a non-root user can try offline assembly of prebuilt bundles with Python 3.12+ and Bubblewrap (`bwrap`) for isolation. First prepare the 14-file offline kit (`0700` dir, `0500`/`0400` files) on Ubuntu 26.04 arm64 (GCC 15, binutils, `/usr/bin/bwrap`, `dpkg-deb`, `build-essential`, `libelf-dev`, `zstd`, `tar`, `patch`, and `git` for online fetch) with `tools/prepare-arm64-kit --output "$INPUTS/kit"` (fetches 11 pinned Ubuntu packages and 2 pinned Git commits by default, or accepts `--offline DIR` with pre-supplied `.debs` and source tarballs). Supply host QEMU runtime libraries separately. Native execution still awaits validation.
 
 ```sh
 tools/build bundle --board piano --prebuilt "$DIST" --arm64-release "$RELEASE" \
@@ -219,7 +219,7 @@ This writes `volumes/disk.img` (the system disk: an iSC container holding xART, 
 tools/build graphics --inputs /path/to/inputs --output /path/to/build
 ```
 
-`graphics` builds [TurnipMetal](METAL.en.md), its out-of-process `MTLCompiler` plug-in, the probe and the firmware loader. The signed bundle is written to `graphics/TurnipMetal.bundle`. A full `desktop` build installs it under `/System/Library/Extensions` and includes the executable and plug-in in the trust inventory. This is TurnipMetal 1.0.0, GPU ABI 2 (7 selects submit). Compile [standalone tests](../userland/bench/README.en.md) separately in the container. Platform, camera and other kexts enforce `-Wframe-larger-than=2048` with `-Werror`. The limit applies to individual frames and cannot prove total stack safety.
+`graphics` builds [TurnipMetal](METAL.en.md), its out-of-process `MTLCompiler` plug-in, the probe and the firmware loader. The signed bundle is written to `graphics/TurnipMetal.bundle`. A full `desktop` build installs it under `/System/Library/Extensions` and includes the executable and plug-in in the trust inventory. This is TurnipMetal 1.1.0, GPU ABI 2 (7 selects submit). Compile [standalone tests](../userland/bench/README.en.md) separately in the container. Platform, camera and other kexts enforce `-Wframe-larger-than=2048` with `-Werror`. The limit applies to individual frames and cannot prove total stack safety.
 
 A private source desktop requires video, Adreno830 and WCN7860 files. Doctor’s `feat/turnipmetal` is a profile name. `tools/piano-doctor.py` checks presence of these and selected optional files. It cannot certify a complete private generation.
 
@@ -333,7 +333,7 @@ While macOS runs, the USB debug device reports `piano macOS debug` with the fixe
 
 Desktop, bundle and seeded boot enable NCM and console. Bare boot differs. Development enables unauthenticated USB shell and remote HID and adds piano-bt-probe and piano-abi-probe to desktop and bundle only. Restrict access to trusted isolated hosts. See [security](../SECURITY.en.md).
 
-A development `boot` or `desktop` build also accepts `--boot-arg NAME[=VALUE]` (repeatable): it adds a kernel boot argument, or replaces the default of the same name.
+A development `boot` or `desktop` build also accepts `--boot-arg NAME[=VALUE]` (repeatable): it adds a kernel boot argument, or replaces the default of the same name. Notable experimental arguments include default-off `sm8750-wifi-peerflush=0` (flush TIDs before peer delete) and `native-ufs-rpmb-ro=0` (scoped read-only RPMB LU `0xC4` session boundary), plus `piano-keyboard-auth` (defaults enabled to `1` when `/chosen/piano-cover-auth` is absent; pass `piano-keyboard-auth=0` to disable the WN8030 offline auth state machine).
 
 Bundles can be large and contain Apple files and device inputs; keep them local. See [installation](INSTALL.en.md#host-preview). Offline regressions do not touch devices:
 
@@ -344,7 +344,7 @@ python3 tests/installer/test_transport.py -v
 
 The first command also accepts `--recorded-gpt /path/to/private-gpt-capture.txt` containing this tablet's `sgdisk --print`, `--info` and `lsblk` capture. Source fixtures retain only shared geometry; real device GUIDs remain in local logs.
 
-**Installer regressions (v2.1.1, #27)**. Alongside `test_install.py` and `test_transport.py`, check directory modes with `tests/image/test_system_disk.py`, synthetic post-merge placeholders and rejection of allocated snapshots with `tests/installer/test_stock.py`, and Git-free resolution with `tests/installer/test_installer_image.py`. Separately verify the packaged image’s identity file and exported value. Live HyperOS 4.0.6.0 read-only RAM and ARM64 tmpfs checks passed. Host fresh installs stop at preview. Destructive fresh installation requires owner confirmation and remains unverified.
+**Installer regressions**. Alongside `test_install.py` and `test_transport.py`, check directory modes with `tests/image/test_system_disk.py`, synthetic post-merge placeholders and rejection of allocated snapshots with `tests/installer/test_stock.py`, and Git-free resolution with `tests/installer/test_installer_image.py`. Separately verify the packaged image’s identity file and exported value. Live HyperOS 4.0.6.0 read-only RAM and ARM64 tmpfs checks passed. Host fresh installs stop at preview. Destructive fresh installation requires owner confirmation and remains unverified.
 
 ### Step by step (developers)
 

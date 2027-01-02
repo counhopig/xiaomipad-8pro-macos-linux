@@ -43,6 +43,22 @@ cover activity. A permitted GPIO95 wake can start the controller early.
 If the display stays dark the cover blanks again. Resume alone does not
 force the display on. [System wake permission](../../../common/policy/Sm8750Policy/README.md) is separate from display wake.
 
+## Authentication lifecycle
+
+Early device captures showed keyboard and touchpad input stopping together
+after roughly 420 s with repeated authentication challenges unanswered.
+[CoverAuth.h](CoverAuth.h) adds a serving-thread session state machine.
+In `PianoKeyboard.cpp`, `coverAuthFromDeviceTree()` returns `1` when
+`/chosen` or `/chosen/piano-cover-auth` is absent (and no file in the
+repository sets `/chosen/piano-cover-auth` to `0`), so `piano-keyboard-auth`
+defaults enabled unless overridden by `piano-keyboard-auth=0` or the
+`/chosen/piano-cover-auth` device-tree property:
+
+- Attributes every async request by `(instance, connectionGen, requestId, stage)`, advancing `connectionGen` only on validated physical detach-to-attach transitions.
+- Invalidates local state and a bounded 4-slot wait-free mailbox before notifying backend cancel.
+- Resamples the clock immediately before wire delivery against `CoverAuth::kTimeoutMs` (`5000` ms, matching Linux `hid-nanosic-wn8030.c:1075`) and accepts only `status == 0` with a non-zero 16-byte token.
+- Preserves the #298 tap deferral and deadline handling unchanged. No live provider backend is bundled; verification currently covers synthetic host tests (`cover_auth_host`).
+
 ## Backlight
 
 - `piano-keyboard-backlight` selects command 0x23 brightness from 0 to

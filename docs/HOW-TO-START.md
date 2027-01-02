@@ -39,7 +39,7 @@ Apple 账户已可登录，但不支持「查找我的 Mac」、FileVault 或 iC
 ## 2. 宿主机与平板准备
 
 ### 2.1 宿主机（x86_64 Linux）
-以下要求适用于常规主机组装（含预构建组件）。另见[实验性 aarch64 Linux 离线组装](BUILD.md#apfs-系统卷)。Mac 能运行 Fastboot 不代表支持 Apple Silicon 构建。需要 x86_64 Linux、可读写 KVM、Docker、Python 3.12+、file、adb 和 fastboot。建议 8 个 CPU，首次预留 75 GiB，已有磁盘镜像时 25 GiB，Docker 未缓存再加 8 GiB。
+以下要求适用于常规主机组装（含预构建组件）。[实验性 `aarch64` Linux 离线组装](BUILD.md#apfs-系统卷)请先用 `tools/prepare-arm64-kit` 准备 `inputs/kit/`。Mac 能运行 Fastboot 不代表支持 Apple Silicon 构建。需要 x86_64 Linux、可读写 KVM、Docker、Python 3.12+、file、adb 和 fastboot。建议 8 个 CPU，首次预留 75 GiB，已有磁盘镜像时 25 GiB，Docker 未缓存再加 8 GiB。
 
 ### 2.2 外部输入文件（本地提供 Apple 和小米固件）
 主机在仓库外准备私有输入。选择 `--prebuilt` 时须另有 zstd/libzstd，仍需 Docker 和 KVM，跳过 SDK/KDK 检查。预编译模式使用全新空输出目录。
@@ -61,7 +61,7 @@ Apple 账户已可登录，但不支持「查找我的 Mac」、FileVault 或 iC
    - 构建时自动获取维护镜像。离线时将 `piano-ubuntu-v1.6.7-boot.zip` 或已提取的 `piano-ubuntu-v1.6.7-maintenance-boot.img` 放在 `inputs/`。
    - 离线构建安装器另须备齐同版 Linux 源码、模块包及固定的运行库、UI、THP 与 APFS 输入，见[构建依赖](BUILD.md#输入)。
 
-主机优先从平板只读采集 `persist.tar`、SoC 属性和 `rom.tar`。缺少 ROM 归档才用 `firmware/vendor/piano/sensors/` 的本地别名（`sns_reg.conf`、`config/`、`odm-config/`）。OS3.0.303.0.WPYCNXM 固定清单含 ODM 与 vendor 共 66 条，支持复数 `/odm/etc/sensors/config/json.lst` 与 `sns_reg_config`。本机安装要求已绑定的缓存或经校验的实时归档。主机[独立修复](INSTALL.md#升级)不要求引导载荷变化。机主在 OS4 上已确认实时环境光、自动亮度及四向重力旋转，接上键盘盖后旋转暂停。
+主机优先从平板只读采集 `persist.tar`、SoC 属性和 `rom.tar`。缺少 ROM 归档才用用户自建的本地别名目录 `firmware/vendor/piano/sensors/`（不在仓内跟踪；含 `sns_reg.conf`、`config/`、`odm-config/`）。OS3.0.303.0.WPYCNXM 固定清单含 ODM 与 vendor 共 66 条，支持复数 `/odm/etc/sensors/config/json.lst` 与 `sns_reg_config`。本机安装要求已绑定的缓存或经校验的实时归档。主机[独立修复](INSTALL.md#升级)不要求引导载荷变化。机主在 OS4 上已确认实时环境光、自动亮度及四向重力旋转，接上键盘盖后旋转暂停。
 
 ## 3. 日常使用
 
@@ -70,7 +70,8 @@ Apple 账户已可登录，但不支持「查找我的 Mac」、FileVault 或 iC
 - PianoStatus 可提示新版本，有更新入口时可选择重启。安装器另行核验发布文件。
 - **交互测试**　打开 `/Applications/HardwareDiag.app`。逐项测试触控和按键、显示、左右声道、麦克风录音回放及 Wi-Fi 和 BLE 扫描。HardwareDiag 启动时请求蓝牙权限。手写笔霍尔值来自启动时的探测。蓝牙服务已注册只表示驱动可见，配对与连接还需实测。SC96231 硬件仅探测。供电仲裁与故障关断仅在主机建模。启动时的霍尔读数和笔输入均不能证明无线充电可用，也没有充电开关。
 - **命令行与报告**　`hardware-diag` 输出设备快照，`--json` 输出 JSON，`--bench` 加测 Metal 数据拷贝和 64 MiB 临时文件读写。桌面导出的快照不含录音、按键日志和附近设备清单，分享前仍请检查。 即使退出码为 0，也要检查 `hardware-diag --json --bench` 输出中的 `metal_test` 和 `storage_bench`。
-- **Wi-Fi 省电**　默认 `sm8750-wifi-ps=1`。用 `sysctl machdep.sm8750_wifi_ps` 查看运行时设置。
+- **Wi-Fi 省电与 TX 诊断**　默认 `sm8750-wifi-ps=1`，用 `sysctl machdep.sm8750_wifi_ps` 查看运行时设置。用只读 `sysctl machdep.sm8750_wifi_txstats` 查看控制预留与队列拥塞；`sm8750-wifi-peerflush=1`（默认 `0`）供拆链 A/B 测试。
+- **键盘盖离线认证**　当 `/chosen/piano-cover-auth` 缺失时 `PianoKeyboard` 默认启用 `piano-keyboard-auth=1`（仓内无文件设 `0`），可显式传 `piano-keyboard-auth=0` 或设设备树属性关闭。会话生命周期目前仅覆盖合成主机测试，不含实时提供方后端。
 
 ### 充电读数
 接上充电器，在 `HardwareDiag.app` 打开「电源、双电池与温控」，等几次刷新。先比较 **USB 输入** 和 **电池净功率**。例如，输入 8 W、净功率 +3 W 时，约 5 W 用于系统运行和转换损耗。净功率为负表示电池仍在放电。**协商档位**表示电源约定的电压和电流，实际输入会随负载变化。
@@ -86,7 +87,7 @@ Apple 账户已可登录，但不支持「查找我的 Mac」、FileVault 或 iC
 - **USB 供电模式** 为 PD 时可看到 **PD 请求对象（RDO）**。只有「协商档位」能确认驱动核验出的电压和电流。即使有请求对象，协商档位也可能缺失。
 - JSON 中对应的可选字段依次为 `inputLimitRequestMa`、`aiclStatusRaw`、`usbPowerOperationMode` 和 `activeRdo`。第一项沿用旧字段名，以兼容已有工具。
 
-公开版默认关闭充电泵。充电监督可阻止空闲睡眠，67 W 新策略仍待实测。见[旁路与上限](FAQ.md#智能旁路供电与充电上限怎么工作)。
+公开版默认关闭充电泵。未列入白名单的 ADSP 固件在两轮一致且无错误的 `os4-candidate` 探测后动态提升为 `probe-os4`（矛盾时撤回锁定）。充电监督可阻止空闲睡眠，67 W 新策略仍待实测。见[旁路与上限](FAQ.md#智能旁路供电与充电上限怎么工作)。
 
 ### 相机与闪光灯检查
 
