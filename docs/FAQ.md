@@ -85,7 +85,9 @@ Apple OTA 更新可能导致固定在 `26C62` 的内核和驱动失效。仍不�
 
 启动时，piano 设置不可变标志（`uchg`），防止 ManagedClient 删除文件。可用 `ls -lO "/Library/Managed Preferences/com.apple.SoftwareUpdate.plist"` 检查。piano 逐字节比对 XML（包括空白），完全相同的副本也会被视为 piano 的策略。部署替代策略前请先退出。
 
-如需退出，运行 `sudo touch /var/db/piano-allow-macos-updates` 并重启。系统会移除 piano 写入且未经修改的管理文件，停止重设默认值，保留自定义策略。旧值不会自动恢复，请自行调整「软件更新」设置。要重新启用保护，运行 `sudo rm /var/db/piano-allow-macos-updates` 并重启。
+在未退出时，piano 还会按 `/private/var/db/piano-macos-update-jobs` 标记条件性禁用 `system/com.apple.softwareupdated` 与各用户的 `com.apple.SoftwareUpdateNotificationManager`，并清理过期的更新缓存与软件更新 FollowUp 徽标记录，避免后台扫描和系统设置红点。`/etc/hosts` 保持不变，MobileAsset 字体、词典、语言数据、信任库和 App Store 均不受影响；`softwareupdate` 命令行查询在退出前暂停。
+
+如需退出，运行 `sudo touch /var/db/piano-allow-macos-updates` 并重启。系统会移除 piano 写入且未经修改的管理文件，重新启用标记文件记录的系统更新任务，停止重设默认值，保留自定义策略与其他用户禁用的任务。旧值不会自动恢复，请自行调整「软件更新」设置。要重新启用保护，运行 `sudo rm /var/db/piano-allow-macos-updates` 并重启。
 
 PianoStatus 从根目录 `VERSION` 取得构建版本，与 main 双语日志中最高合格版本比较。版本相同时依次考虑已装版覆盖、条目数和语言偏好。通常每天自动检查一次，也可手动检查。有更新启动项时可选择重启。
 

@@ -85,7 +85,9 @@ Inspect both files with `plutil -p`, quoting paths with spaces. In `/Library/Man
 
 At boot, piano sets the immutable flag (`uchg`) to prevent ManagedClient from deleting the file. Check it with `ls -lO "/Library/Managed Preferences/com.apple.SoftwareUpdate.plist"`. Piano recognizes its XML by exact bytes, including whitespace. An identical copy is treated as piano’s own. Opt out before deploying a replacement policy.
 
-To opt out, run `sudo touch /var/db/piano-allow-macos-updates` and reboot. This removes piano’s unchanged managed file and stops reapplying defaults. Custom policies remain intact. Previous values are not restored. Adjust Software Update settings yourself. To reapply piano’s policy, run `sudo rm /var/db/piano-allow-macos-updates` and reboot.
+While suppression is active, piano also conditionally disables `system/com.apple.softwareupdated` and per-user `com.apple.SoftwareUpdateNotificationManager` (recorded in `/private/var/db/piano-macos-update-jobs`) and clears stale update offers and Software Update FollowUp badge state to prevent background scans and the System Settings badge. `/etc/hosts` is untouched, so MobileAsset fonts, dictionaries, linguistic data, the trust store and the App Store keep working; `softwareupdate` CLI lookups pause until you opt out.
+
+To opt out, run `sudo touch /var/db/piano-allow-macos-updates` and reboot. This removes piano’s unchanged managed file, re-enables the Software Update jobs recorded in the marker, and stops reapplying defaults. Custom policies and unrelated user-disabled jobs remain intact. Previous values are not restored. Adjust Software Update settings yourself. To reapply piano’s policy, run `sudo rm /var/db/piano-allow-macos-updates` and reboot.
 
 PianoStatus compares its build version from root `VERSION` with the highest eligible version in both changelogs on main. Ties favor installed-version coverage, entry count and then language preference. Checks normally run daily or on demand. A restart is optional when an update target exists.
 

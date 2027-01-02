@@ -3,12 +3,16 @@
 """Host tests for the jobs image/project-links.sh keeps disabled in launchd's overrides, and for the entries of Apple's
 Data template it adds to the Data volume."""
 from pathlib import Path
+import contextlib
+import os
 import plistlib
 import runpy
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[2] / 'image/project-links.sh'
@@ -20,6 +24,7 @@ printf '%s\n' "$*" >> "$STATE/calls"
 session() { grep -qx "${1#gui/}" "$STATE/sessions"; }
 case $1 in
 print-disabled)
+    if grep -qx "$2" "$STATE/fail_print_disabled"; then exit 1; fi
     case $2 in
     gui/*)
         session "$2" || exit 112
@@ -116,23 +121,30 @@ def run(listed, applied=None, overrides=(), gui_overrides=(), running=(), loaded
         for uid in uids:
             (tmp / 'Users' / str(uid)).mkdir()
         (tmp / 'disabled-jobs').write_text(''.join(f'{job}\n' for job in listed))
+        (tmp / 'allow-updates').write_text('')
         if applied is not None:
             (tmp / 'applied').write_text(''.join(f'{job}\n' for job in applied))
 
         text = SCRIPT.read_text().replace('/private/var/log/piano-project-links.log', str(tmp / 'boot.log'))
         for old, new in [
             ('/private/var/db/.AppleSetupDone', tmp / 'setup-done'),
+            ('/private/var/db/piano-allow-macos-updates', tmp / 'allow-updates'),
+            ('/private/var/db/piano-macos-update-jobs', tmp / 'su-applied'),
             ('/Library/Managed Preferences', tmp / 'managed'),
+            ('/Library/Updates/ProductMetadata.plist', tmp / 'updates/ProductMetadata.plist'),
+            ('/Library/Preferences/com.apple.SoftwareUpdate', tmp / 'su-prefs'),
             ('/Library/Preferences/com.apple.Sharing', tmp / 'com.apple.Sharing'),
             ('/bin/launchctl', tmp / 'launchctl'),
             ('/usr/libexec/PlistBuddy', tmp / 'plistbuddy'),
             ('/usr/bin/defaults', tmp / 'defaults'),
+            ('/usr/bin/sqlite3', tmp / 'no-sqlite3'),
             ('/usr/bin/sw_vers', 'true'),
             ('/private/var/db/com.apple.xpc.launchd', db),
             ('/opt/piano/share/disabled-jobs', tmp / 'disabled-jobs'),
             ('/private/var/db/piano-disabled-jobs', tmp / 'applied'),
             ('/private/etc/rc.server', tmp / 'no-rc-server'),
             ('"$root"/usr/local/bin/* "$root"/Applications/*', ''),
+            ('- /Users ', f'- {tmp}/Users '),
             ('/Users/*', f'{tmp}/Users/*'),
             ('/usr/bin/stat -f %u', 'basename'),
         ]:
@@ -230,6 +242,9 @@ else:
         script = script[script.index('disable_macos_updates()'):script.index('\ndisable_macos_updates\n') + 1]
         script = script.replace('/Library/Preferences/', str(self.root) + '/').replace('/private/var/db/', './')
         script = script.replace('/Library/Managed Preferences', str(self.managed.parent))
+        script = script.replace('/Library/Updates/', str(self.root / 'Updates') + '/')
+        script = script.replace('/usr/libexec/PlistBuddy', 'false').replace('/usr/bin/sqlite3', 'false')
+        script = script.replace('- /Users ', f'- {self.root / "Users"} ').replace('/bin/launchctl', 'false')
         script = managed_script() + script
         self.flags = self.root / 'flags'
         self.flags.touch()
@@ -237,7 +252,8 @@ else:
 
     def boot(self):
         self.writes.write_text('')
-        script = 'say() { echo "$*"; }\n' + self.script + 'disable_macos_updates\necho continued'
+        prelude = 'say() { echo "$*"; }\nuids=\ndb=./xpc\noverride() { return 1; }\n'
+        script = prelude + self.script + 'disable_macos_updates\necho continued'
         result = subprocess.run(['sh', '-euc', script], cwd=self.root, check=True, capture_output=True, text=True)
         self.assertEqual(result.stdout, 'continued\n')
         self.stderr = result.stderr
@@ -765,7 +781,13 @@ def boot(tmp, build, fail=None, output=subprocess.PIPE):
             else:
                 text = text.replace(fail, str(stub))
         stub.chmod(0o755)
+    (tmp / 'allow-updates').write_text('')
     for old, new in [('/bin/launchctl', 'true'), ('/usr/bin/defaults', 'true'), ('/usr/bin/sw_vers', tmp / 'sw_vers'),
+                     ('/private/var/db/piano-allow-macos-updates', tmp / 'allow-updates'),
+                     ('/private/var/db/piano-macos-update-jobs', tmp / 'su-applied'),
+                     ('/Library/Updates/ProductMetadata.plist', tmp / 'updates/ProductMetadata.plist'),
+                     ('/usr/bin/sqlite3', 'false'), ('/usr/libexec/PlistBuddy', 'false'),
+                     ('- /Users ', f'- {tmp}/Users '),
                      ('/usr/bin/ditto "$template', str(tmp / 'ditto') + ' "$template'), ('/System/Library/Sandbox/rootless.conf', tmp / 'rootless.conf'),
                      ('/System/Library/Templates/Data', tmp / 'template'), ('/System/Volumes/Data', tmp / 'data'),
                      ('/private/var/db/piano-data-template', tmp / 'stamp'), ('/usr/share/firmlinks', tmp / 'firmlinks'),
@@ -1140,8 +1162,14 @@ class DataTemplate(unittest.TestCase):
             for tool in ('launchctl', 'sw_vers', 'ditto'):
                 (tmp / tool).chmod(0o755)
             text = SCRIPT.read_text().replace('/private/var/log/piano-project-links.log', str(tmp / 'boot.log'))
+            (tmp / 'allow-updates').write_text('')
             for old, new in [('/bin/launchctl', tmp / 'launchctl'), ('/usr/bin/defaults', 'true'),
                              ('/private/var/db/.AppleSetupDone', tmp / 'no-setup'),
+                             ('/private/var/db/piano-allow-macos-updates', tmp / 'allow-updates'),
+                             ('/private/var/db/piano-macos-update-jobs', tmp / 'su-applied'),
+                             ('/Library/Updates/ProductMetadata.plist', tmp / 'updates/ProductMetadata.plist'),
+                             ('/usr/bin/sqlite3', 'false'), ('/usr/libexec/PlistBuddy', 'false'),
+                             ('- /Users ', f'- {tmp}/Users '),
                              ('/usr/bin/sw_vers', tmp / 'sw_vers'), ('/usr/bin/ditto "$template', str(tmp / 'ditto') + ' "$template'),
                              ('/System/Library/Sandbox/rootless.conf', tmp / 'rootless.conf'),
                              ('/System/Library/Templates/Data', tmp / 'template'),
@@ -1164,6 +1192,657 @@ class DataTemplate(unittest.TestCase):
             self.assertIn('ditto', order)
             self.assertLess(order.index('disable:system/com.apple.mobileactivationd'), order.index('sw_vers'))
             self.assertLess(order.index('disable:system/com.apple.mobileactivationd'), order.index('ditto'))
+
+
+class SoftwareUpdateSuppression(unittest.TestCase):
+    SU_JOB = 'com.apple.softwareupdated'
+    SU_AGENT = 'com.apple.SoftwareUpdateNotificationManager'
+    SU_UID = 'com.apple.SoftwareUpdateServices.followup'
+    SU_CLIENT = 'com.apple.softwareupdate'
+    SU_PREF = 'com.apple.preferences.softwareupdate'
+    FOLLOWUP_PREF = 'com.apple.FollowUpSettings.FollowUpSettingsExtension'
+    DISABLE_KEYS = ('AutomaticDownload', 'AutomaticallyInstallMacOSUpdates', 'ConfigDataInstall',
+                    'CriticalUpdateInstall', 'SplatEnabled')
+    STALE_KEYS = ('RecommendedUpdates', 'LastUpdatesAvailable', 'LastRecommendedUpdatesAvailable',
+                  'LastRecommendedMajorOSBundleIdentifier')
+
+    NESTED_PB = r'''import os, plistlib, sys
+from pathlib import Path
+cmd, path = sys.argv[2], Path(sys.argv[3])
+verb, rest = cmd.split(' ', 1)
+parts = rest.split(' ')
+keys = parts[0].lstrip(':').split(':')
+pb_log = Path(os.environ['STATE']) / 'pb_calls'
+with pb_log.open('a') as f:
+    f.write(f'{verb} {":".join(keys)} {path.name}\n')
+if path.name in (Path(os.environ['STATE']) / 'fail_pb').read_text().splitlines():
+    print('File Doesn\'t Exist, Will Create: unreadable', file=sys.stderr)
+    sys.exit(1)
+data = plistlib.loads(path.read_bytes()) if path.exists() else {}
+if verb == 'Print':
+    cur = data
+    for k in keys:
+        if not isinstance(cur, dict) or k not in cur:
+            print(f'Print: Entry, ":{":".join(keys)}", Does Not Exist', file=sys.stderr)
+            sys.exit(1)
+        cur = cur[k]
+    print(str(cur).lower() if isinstance(cur, bool) else cur)
+elif verb in ('Set', 'Add', 'Delete'):
+    cur = data
+    for k in keys[:-1]:
+        if not isinstance(cur, dict) or k not in cur:
+            sys.exit(1)
+        cur = cur[k]
+    leaf = keys[-1]
+    if verb == 'Set':
+        if leaf not in cur or len(parts) != 2:
+            sys.exit(1)
+        cur[leaf] = parts[1] == 'true'
+    elif verb == 'Add':
+        if leaf in cur or len(parts) != 3 or parts[1] != 'bool':
+            sys.exit(1)
+        cur[leaf] = parts[2] == 'true'
+    else:
+        if leaf not in cur:
+            sys.exit(1)
+        del cur[leaf]
+    fmt = plistlib.FMT_BINARY if path.exists() and path.read_bytes().startswith(b'bplist') else plistlib.FMT_XML
+    path.write_bytes(plistlib.dumps(data, fmt=fmt))
+else:
+    sys.exit(1)
+'''
+
+    SU_PLUTIL = r'''import plistlib, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args[0] == '-lint':
+    try:
+        plistlib.loads(Path(args[1]).read_bytes())
+    except Exception:
+        sys.exit(1)
+    sys.exit(0)
+if args[0] == '-extract':
+    assert args[2:7] == ['raw', '-expect', 'bool', '-o', '-'], args
+    data = plistlib.loads(Path(args[7]).read_bytes())
+    val = data.get(args[1])
+    if type(val) is not bool:
+        sys.exit(1)
+    print(str(val).lower())
+    sys.exit(0)
+sys.exit(1)
+'''
+
+    SU_DEFAULTS = r'''import plistlib, sys
+from pathlib import Path
+args = sys.argv[1:]
+assert args[0] == 'write' and args[3:] == ['-bool', 'false']
+p = Path(args[1] + '.plist')
+raw = p.read_bytes() if p.exists() else b''
+data = plistlib.loads(raw) if raw else {}
+data[args[2]] = False
+p.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_BINARY if raw.startswith(b'bplist') else plistlib.FMT_XML))
+'''
+
+    SU_LAUNCHCTL = r'''#!/bin/sh
+printf '%s\n' "$*" >> "$STATE/calls"
+session() { grep -qx "${1#gui/}" "$STATE/sessions"; }
+case $1 in
+disable)
+    if grep -qx "$2" "$STATE/fail_disable"; then exit 1; fi
+    grep -qx "$2" "$STATE/overrides" 2>/dev/null || printf '%s\n' "$2" >> "$STATE/overrides"
+    case $2 in gui/*/*) grep -qx "$2" "$STATE/gui_overrides" 2>/dev/null || printf '%s\n' "$2" >> "$STATE/gui_overrides" ;; esac
+    ;;
+enable)
+    if grep -qx "$2" "$STATE/fail_enable"; then exit 1; fi
+    (grep -vx "$2" "$STATE/overrides" > "$STATE/overrides.new" || true) && mv "$STATE/overrides.new" "$STATE/overrides"
+    (grep -vx "$2" "$STATE/gui_overrides" > "$STATE/gui_overrides.new" || true) && mv "$STATE/gui_overrides.new" "$STATE/gui_overrides"
+    ;;
+bootout)
+    (grep -vx "$2" "$STATE/running" > "$STATE/running.new" || true) && mv "$STATE/running.new" "$STATE/running"
+    (grep -vx "$2" "$STATE/loaded" > "$STATE/loaded.new" || true) && mv "$STATE/loaded.new" "$STATE/loaded"
+    ;;
+kickstart)
+    exit 0
+    ;;
+print-disabled)
+    if grep -qx "$2" "$STATE/fail_print_disabled"; then exit 1; fi
+    case $2 in
+    gui/*)
+        session "$2" || exit 112
+        printf 'disabled services = {\n'
+        sed -n "s|^$2/||p" "$STATE/gui_overrides" | sed 's/.*/\t"&" => disabled/'
+        printf '}\n'
+        ;;
+    *)
+        printf 'disabled services = {\n'
+        sed -n 's|^system/||p' "$STATE/overrides" | sed 's/.*/\t"&" => disabled/'
+        printf '}\n'
+        ;;
+    esac
+    ;;
+print)
+    case $2 in
+    gui/*/* | system/*)
+        grep -qx "$2" "$STATE/running" && { printf 'state = running\n'; exit 0; }
+        grep -qx "$2" "$STATE/loaded" && exit 0
+        exit 113
+        ;;
+    gui/*)
+        session "$2" || exit 112
+        ;;
+    esac
+    ;;
+esac
+'''
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.state = self.root / 'state'
+        self.state.mkdir()
+        for name in ('calls', 'pb_calls', 'overrides', 'gui_overrides', 'running', 'loaded',
+                     'sessions', 'fail_disable', 'fail_enable', 'fail_print_disabled', 'fail_pb'):
+            (self.state / name).write_text('')
+        self.db = self.root / 'xpc'
+        self.db.mkdir()
+        self.users = self.root / 'Users'
+        self.users.mkdir()
+        self.updates = self.root / 'Updates'
+        self.updates.mkdir()
+        self.prefs = self.root / 'Preferences'
+        self.prefs.mkdir()
+        self.su_plist = self.prefs / 'com.apple.SoftwareUpdate.plist'
+        self.managed = self.root / 'Managed Preferences'
+        self.allow = self.root / 'piano-allow-macos-updates'
+        self.su_marker = self.root / 'piano-macos-update-jobs'
+        self.applied = self.root / 'piano-disabled-jobs'
+        self.disabled_jobs = self.root / 'disabled-jobs'
+        self.disabled_jobs.write_text('')
+        self.relocated = self.root / 'relocated'
+        self.relocated.write_text('')
+        (self.root / 'launchctl').write_text(self.SU_LAUNCHCTL)
+        (self.root / 'pb.py').write_text(self.NESTED_PB)
+        (self.root / 'pb').write_text(f'#!/bin/sh\nexec {sys.executable} {self.root / "pb.py"} "$@"\n')
+        (self.root / 'plutil.py').write_text(self.SU_PLUTIL)
+        (self.root / 'plutil').write_text(f'#!/bin/sh\nexec {sys.executable} {self.root / "plutil.py"} "$@"\n')
+        (self.root / 'defaults.py').write_text(self.SU_DEFAULTS)
+        (self.root / 'defaults').write_text(f'#!/bin/sh\nexec {sys.executable} {self.root / "defaults.py"} "$@"\n')
+        for tool in ('launchctl', 'pb', 'plutil', 'defaults'):
+            (self.root / tool).chmod(0o755)
+        self.sqlite_bin = shutil.which('sqlite3') or str(self.root / 'no-sqlite3')
+
+    def make_db(self, path, *, schema='uuid', fk_action=None, su=True, extra=False, spoof=False):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.unlink(missing_ok=True)
+        with contextlib.closing(sqlite3.connect(path)) as conn:
+            if schema == 'uuid':
+                conn.execute('CREATE TABLE items (id INTEGER PRIMARY KEY, uuid TEXT, client_identifier TEXT, category_identifier TEXT)')
+                if su:
+                    conn.execute('INSERT INTO items VALUES (1, ?, ?, ?)',
+                                 (self.SU_UID, self.SU_CLIENT, 'com.apple.SoftwareUpdate.FollowUpCategory'))
+                if extra:
+                    conn.execute('INSERT INTO items VALUES (2, ?, ?, ?)',
+                                 ('com.apple.icloud.followup', 'com.apple.icloud.followups', 'com.apple.icloud.cat'))
+                if spoof:
+                    conn.execute('INSERT INTO items VALUES (3, ?, ?, ?)',
+                                 (self.SU_UID, 'com.apple.other.client', 'com.apple.other.cat'))
+            else:
+                conn.execute('CREATE TABLE items (id TEXT PRIMARY KEY, client_identifier TEXT, category_identifier TEXT)')
+                if fk_action is not None:
+                    target = 'items' if fk_action == 'short' else 'items(id)'
+                    conn.execute(f'CREATE TABLE actions (aid INTEGER PRIMARY KEY, item_id TEXT REFERENCES {target} ON DELETE NO ACTION)')
+                if su:
+                    conn.execute('INSERT INTO items VALUES (?, ?, ?)',
+                                 (self.SU_UID, self.SU_CLIENT, 'com.apple.SoftwareUpdate.FollowUpCategory'))
+                    if fk_action is not None:
+                        conn.execute('INSERT INTO actions VALUES (10, ?)', (self.SU_UID,))
+                if extra:
+                    conn.execute('INSERT INTO items VALUES (?, ?, ?)',
+                                 ('com.apple.AppleAccount.Renew', 'com.apple.AppleAccount', 'com.apple.aa.cat'))
+                    if fk_action is not None:
+                        conn.execute('INSERT INTO actions VALUES (20, ?)', ('com.apple.AppleAccount.Renew',))
+            conn.commit()
+
+    def make_user_plist(self, home, attention, mode=0o644):
+        p = home / 'Library/Preferences/com.apple.systempreferences.plist'
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(plistlib.dumps({'AttentionPrefBundleIDs': attention, 'OtherKey': 'keep'}, fmt=plistlib.FMT_BINARY))
+        p.chmod(mode)
+        return p
+
+    def boot(self, *, sqlite_bin=None, ruby_bin=None, followup_plutil_bin=None, fast_timeouts=False, dup_uid=False):
+        (self.state / 'calls').write_text('')
+        (self.state / 'pb_calls').write_text('')
+        text = SCRIPT.read_text().replace('/private/var/log/piano-project-links.log', str(self.root / 'boot.log'))
+        if fast_timeouts:
+            text = text.replace('SQL_TIMEOUT, USER_TIMEOUT, MAX_SQL_OUT, MAX_TABLES = 5.0, 8.0, 262_144, 256',
+                                'SQL_TIMEOUT, USER_TIMEOUT, MAX_SQL_OUT, MAX_TABLES = 0.6, 1.2, 262_144, 256')
+        if followup_plutil_bin is not None:
+            text = text.replace(' /usr/libexec/PlistBuddy /usr/bin/plutil /bin/launchctl',
+                                f' /usr/libexec/PlistBuddy {followup_plutil_bin} /bin/launchctl', 1)
+        managed_block = managed_script()
+        start = text.index('managed_policy() (')
+        end = text.index('[ ! -e /private/var/db/.AppleSetupDone ]')
+        text = text[:start] + managed_block + text[end:]
+        ruby = ruby_bin if ruby_bin is not None else (shutil.which('ruby') or 'false')
+        stat_cmd = 'sh -c \'b=$(basename "$1"); [ "$b" = 502-dup ] && echo 502 || echo "$b"\' _' if dup_uid else 'basename'
+        for old, new in [
+            ('/private/var/db/.AppleSetupDone', self.root / 'no-setup'),
+            ('/private/var/db/piano-allow-macos-updates', self.allow),
+            ('/private/var/db/piano-macos-update-jobs', self.su_marker),
+            ('/private/var/db/piano-disabled-jobs', self.applied),
+            ('/private/var/db/com.apple.xpc.launchd', self.db),
+            ('/opt/piano/share/disabled-jobs', self.disabled_jobs),
+            ('/Library/Managed Preferences', self.managed),
+            ('/Library/Updates/ProductMetadata.plist', self.updates / 'ProductMetadata.plist'),
+            ('/Library/Preferences/com.apple.SoftwareUpdate', self.su_plist.with_suffix('')),
+            ('/Library/Preferences/com.apple.Sharing', self.prefs / 'com.apple.Sharing'),
+            ('/bin/launchctl', self.root / 'launchctl'),
+            ('/usr/libexec/PlistBuddy', self.root / 'pb'),
+            ('/usr/bin/plutil', self.root / 'plutil'),
+            ('/usr/bin/defaults', self.root / 'defaults'),
+            ('/usr/bin/sqlite3', sqlite_bin if sqlite_bin is not None else self.sqlite_bin),
+            ('/usr/bin/ruby', ruby),
+            ('/usr/bin/sw_vers', 'true'),
+            ('/private/etc/rc.server', self.root / 'no-rc-server'),
+            ('"$root"/usr/local/bin/* "$root"/Applications/*', ''),
+            ('- /Users ', f'- {self.users} '),
+            ('/Users/*', f'{self.users}/*'),
+            ('/usr/bin/stat -f %u', stat_cmd),
+        ]:
+            assert str(old) in text, old
+            text = text.replace(str(old), str(new))
+        for tool in ('/usr/bin/grep', '/usr/bin/sed', '/usr/bin/tr', '/bin/cat', '/bin/mv', '/bin/rm', '/bin/chmod'):
+            resolved = shutil.which(Path(tool).name)
+            assert resolved, tool
+            text = text.replace(tool, resolved)
+        env = {'PATH': '/usr/bin:/bin', 'STATE': str(self.state)}
+        for var in ('LD_LIBRARY_PATH', 'RUBYLIB'):
+            if var in os.environ:
+                env[var] = os.environ[var]
+        res = subprocess.run(['sh', '-c', text, 'project-links', str(self.relocated)],
+                             env=env, cwd=self.root, capture_output=True, text=True, check=True)
+        return (self.state / 'calls').read_text().splitlines(), res.stdout, res.stderr
+
+    def db_rows(self, path, table='items'):
+        with contextlib.closing(sqlite3.connect(path)) as conn:
+            return conn.execute(f'SELECT * FROM {table}').fetchall()
+
+    @requires_ruby
+    def test_default_boot_disables_jobs_and_cleans_state(self):
+        if not shutil.which('sqlite3'):
+            self.skipTest('requires host sqlite3')
+        u501, u502 = self.users / '501', self.users / '502'
+        self.make_db(u501 / 'Library/CoreFollowUp/items.db', schema='uuid', su=True, extra=True, spoof=True)
+        p501 = self.make_user_plist(u501, {self.SU_PREF: 1, self.FOLLOWUP_PREF: 1, 'com.apple.preferences.icloud': 1})
+        self.make_db(u502 / 'Library/CoreFollowUp/items.db', schema='id', fk_action='explicit', su=True, extra=False)
+        p502 = self.make_user_plist(u502, {self.SU_PREF: 1, self.FOLLOWUP_PREF: 1, 'com.apple.preferences.icloud': 1}, 0o600)
+        (self.updates / 'ProductMetadata.plist').write_bytes(b'stale')
+        self.su_plist.write_bytes(plistlib.dumps({
+            **dict.fromkeys(self.DISABLE_KEYS, False),
+            'RecommendedUpdates': [{'Identifier': 'MSU_UPDATE_26C91'}],
+            'LastUpdatesAvailable': True,
+            'LastRecommendedUpdatesAvailable': 1,
+            'LastRecommendedMajorOSBundleIdentifier': 'com.apple.InstallAssistant',
+            'LastFullSuccessfulDate': '2027-01-01',
+            'Other': {'k': 'v'},
+        }))
+        owner_uid = os.geteuid()
+        (self.state / 'running').write_text(f'system/{self.SU_JOB}\ngui/502/{self.SU_AGENT}\n')
+        (self.state / 'sessions').write_text(f'502\n{owner_uid}\n')
+
+        calls, stdout, _ = self.boot()
+        self.assertIn(f'disable system/{self.SU_JOB}', calls)
+        self.assertIn(f'bootout system/{self.SU_JOB}', calls)
+        self.assertIn(f'disable gui/502/{self.SU_AGENT}', calls)
+        self.assertIn(f'bootout gui/502/{self.SU_AGENT}', calls)
+        self.assertEqual(calls.count(f'kickstart -k gui/{owner_uid}/com.apple.followupd'), 2)
+        self.assertEqual(calls.count(f'kickstart -k gui/{owner_uid}/com.apple.Dock.agent'), 2)
+        if owner_uid != 501:
+            self.assertNotIn('kickstart -k gui/501/com.apple.followupd', calls)
+        self.assertEqual(self.su_marker.read_text().split(), [
+            f'system/{self.SU_JOB}', f'gui/501/{self.SU_AGENT}', f'gui/502/{self.SU_AGENT}',
+        ])
+        self.assertEqual(self.applied.read_text().split(), [])
+        self.assertEqual(plistlib.loads((self.db / 'disabled.501.plist').read_bytes()), {self.SU_AGENT: True})
+        self.assertEqual(plistlib.loads((self.db / 'disabled.502.plist').read_bytes()), {self.SU_AGENT: True})
+        self.assertFalse((self.updates / 'ProductMetadata.plist').exists())
+        su_after = plistlib.loads(self.su_plist.read_bytes())
+        for k in self.STALE_KEYS:
+            self.assertNotIn(k, su_after)
+        for k in self.DISABLE_KEYS:
+            self.assertIs(su_after[k], False)
+        self.assertEqual(su_after['LastFullSuccessfulDate'], '2027-01-01')
+        self.assertEqual(su_after['Other'], {'k': 'v'})
+        rows_501 = self.db_rows(u501 / 'Library/CoreFollowUp/items.db')
+        self.assertEqual({r[0] for r in rows_501}, {2, 3})
+        self.assertEqual(plistlib.loads(p501.read_bytes())['AttentionPrefBundleIDs'],
+                         {self.FOLLOWUP_PREF: 1, 'com.apple.preferences.icloud': 1})
+        self.assertEqual(self.db_rows(u502 / 'Library/CoreFollowUp/items.db', 'items'), [])
+        self.assertEqual(self.db_rows(u502 / 'Library/CoreFollowUp/items.db', 'actions'), [])
+        self.assertEqual(plistlib.loads(p502.read_bytes())['AttentionPrefBundleIDs'],
+                         {'com.apple.preferences.icloud': 1})
+        self.assertEqual(p502.stat().st_mode & 0o777, 0o600)
+        self.assertIn('cleared Software Update FollowUp state', stdout)
+
+        marker_st = self.su_marker.stat()
+        db501_st = (u501 / 'Library/CoreFollowUp/items.db').stat()
+        p501_st = p501.stat()
+        su_st = self.su_plist.stat()
+        time.sleep(0.02)
+        calls2, _, _ = self.boot()
+        self.assertFalse([c for c in calls2 if c.split()[0] in ('disable', 'enable', 'bootout', 'kickstart')])
+        self.assertEqual((self.su_marker.stat().st_ino, self.su_marker.stat().st_mtime_ns),
+                         (marker_st.st_ino, marker_st.st_mtime_ns))
+        self.assertEqual((u501 / 'Library/CoreFollowUp/items.db').stat().st_mtime_ns, db501_st.st_mtime_ns)
+        self.assertEqual(p501.stat().st_mtime_ns, p501_st.st_mtime_ns)
+        self.assertEqual(self.su_plist.stat().st_mtime_ns, su_st.st_mtime_ns)
+
+    @requires_ruby
+    def test_opt_out_and_reenable_preserve_unrelated_state(self):
+        if not shutil.which('sqlite3'):
+            self.skipTest('requires host sqlite3')
+        u501 = self.users / '501'
+        self.make_db(u501 / 'Library/CoreFollowUp/items.db', schema='id', fk_action='short', su=True, extra=False)
+        p501 = self.make_user_plist(u501, {self.SU_PREF: 1, self.FOLLOWUP_PREF: 1})
+        (self.state / 'sessions').write_text('501\n')
+        (self.state / 'overrides').write_text('system/com.openssh.sshd\n')
+        self.boot()
+        self.assertTrue(self.su_marker.exists())
+        self.assertEqual(self.db_rows(u501 / 'Library/CoreFollowUp/items.db', 'items'), [])
+        self.assertEqual(self.db_rows(u501 / 'Library/CoreFollowUp/items.db', 'actions'), [])
+
+        # Opt-out re-enables only owned jobs and leaves newly planted state alone.
+        self.allow.touch()
+        (self.updates / 'ProductMetadata.plist').write_bytes(b'kept')
+        self.make_db(u501 / 'Library/CoreFollowUp/items.db', schema='id', su=True, extra=False)
+        p501 = self.make_user_plist(u501, {self.SU_PREF: 1, self.FOLLOWUP_PREF: 1})
+        with self.su_marker.open('a') as f:
+            f.write('system/com.openssh.sshd\n')
+        calls, _, _ = self.boot()
+        self.assertIn(f'enable system/{self.SU_JOB}', calls)
+        self.assertIn(f'enable gui/501/{self.SU_AGENT}', calls)
+        self.assertNotIn('enable system/com.openssh.sshd', calls)
+        self.assertFalse(self.su_marker.exists())
+        self.assertTrue((self.updates / 'ProductMetadata.plist').exists())
+        self.assertEqual(len(self.db_rows(u501 / 'Library/CoreFollowUp/items.db')), 1)
+        self.assertIn(self.SU_PREF, plistlib.loads(p501.read_bytes())['AttentionPrefBundleIDs'])
+
+        # Removing opt-out marker re-applies suppression and cleans state again.
+        self.allow.unlink()
+        calls, _, _ = self.boot()
+        self.assertIn(f'disable system/{self.SU_JOB}', calls)
+        self.assertIn(f'disable gui/501/{self.SU_AGENT}', calls)
+        self.assertTrue(self.su_marker.exists())
+        self.assertFalse((self.updates / 'ProductMetadata.plist').exists())
+        self.assertEqual(self.db_rows(u501 / 'Library/CoreFollowUp/items.db'), [])
+
+    @requires_ruby
+    def test_user_disabled_jobs_without_marker_stay_disabled(self):
+        (self.state / 'overrides').write_text(f'system/{self.SU_JOB}\n')
+        (self.state / 'running').write_text(f'system/{self.SU_JOB}\n')
+        self.boot()
+        self.assertFalse(self.su_marker.exists())
+        self.assertIn(f'system/{self.SU_JOB}', (self.state / 'running').read_text())
+        self.allow.touch()
+        calls, _, _ = self.boot()
+        self.assertNotIn(f'enable system/{self.SU_JOB}', calls)
+        self.assertIn(f'system/{self.SU_JOB}', (self.state / 'overrides').read_text())
+
+    @requires_ruby
+    def test_symlink_and_hardlink_attacks_rejected(self):
+        if not shutil.which('sqlite3'):
+            self.skipTest('requires host sqlite3')
+        victim_dir = self.root / 'victim'
+        victim_dir.mkdir()
+        victim_db = victim_dir / 'items.db'
+        self.make_db(victim_db, schema='uuid', su=True)
+        victim_plist = victim_dir / 'com.apple.systempreferences.plist'
+        victim_plist.write_bytes(plistlib.dumps({'AttentionPrefBundleIDs': {self.SU_PREF: 1}}))
+        victim_meta = victim_dir / 'ProductMetadata.plist'
+        victim_meta.write_bytes(b'victim')
+        (self.updates / 'ProductMetadata.plist').symlink_to(victim_meta)
+
+        (self.users / '501').symlink_to(victim_dir)
+        u502 = self.users / '502'
+        (u502 / 'Library').mkdir(parents=True)
+        (u502 / 'Library/CoreFollowUp').symlink_to(victim_dir)
+        (u502 / 'Library/Preferences').symlink_to(victim_dir)
+        u503 = self.users / '503'
+        (u503 / 'Library/CoreFollowUp').mkdir(parents=True)
+        (u503 / 'Library/CoreFollowUp/items.db').symlink_to(victim_db)
+        (u503 / 'Library/Preferences').mkdir(parents=True)
+        (u503 / 'Library/Preferences/com.apple.systempreferences.plist').symlink_to(victim_plist)
+        u504 = self.users / '504'
+        self.make_db(u504 / 'Library/CoreFollowUp/items.db', schema='uuid', su=True)
+        (u504 / 'Library/CoreFollowUp/items.db-wal').symlink_to(victim_dir / 'nonexistent-wal')
+        u505 = self.users / '505'
+        (u505 / 'Library/CoreFollowUp').mkdir(parents=True)
+        hard_db = victim_dir / 'hard.db'
+        self.make_db(hard_db, schema='uuid', su=True)
+        (u505 / 'Library/CoreFollowUp/items.db').hardlink_to(hard_db)
+        u506 = self.users / '506'
+        u506.mkdir()
+        (u506 / 'Library').symlink_to(victim_dir)
+
+        self.boot()
+        self.assertEqual(victim_meta.read_bytes(), b'victim')
+        self.assertEqual(len(self.db_rows(victim_db)), 1)
+        self.assertEqual(len(self.db_rows(hard_db)), 1)
+        self.assertEqual(len(self.db_rows(u504 / 'Library/CoreFollowUp/items.db')), 1)
+        self.assertIn(self.SU_PREF, plistlib.loads(victim_plist.read_bytes())['AttentionPrefBundleIDs'])
+
+    @requires_ruby
+    def test_nonfatal_on_missing_tools_corrupt_db_and_launchctl_errors(self):
+        u501 = self.users / '501'
+        db501 = u501 / 'Library/CoreFollowUp/items.db'
+        db501.parent.mkdir(parents=True)
+        db501.write_bytes(b'not a sqlite db')
+        p501 = self.make_user_plist(u501, {self.SU_PREF: 1, self.FOLLOWUP_PREF: 1})
+        (self.updates / 'ProductMetadata.plist').write_bytes(b'stale')
+        (self.state / 'fail_disable').write_text(f'system/{self.SU_JOB}\n')
+        (self.state / 'sessions').write_text('501\n')
+
+        self.boot(sqlite_bin=str(self.root / 'missing-sqlite3'))
+        self.assertFalse((self.updates / 'ProductMetadata.plist').exists())
+        self.assertEqual(plistlib.loads(p501.read_bytes())['AttentionPrefBundleIDs'], {self.FOLLOWUP_PREF: 1})
+        self.assertEqual(self.su_marker.read_text().split(), [f'gui/501/{self.SU_AGENT}'])
+        self.assertEqual(db501.read_bytes(), b'not a sqlite db')
+
+        # Corrupt DB with sqlite3 present stays non-fatal.
+        self.boot()
+        self.assertEqual(db501.read_bytes(), b'not a sqlite db')
+        self.assertEqual(plistlib.loads(p501.read_bytes())['AttentionPrefBundleIDs'], {self.FOLLOWUP_PREF: 1})
+
+        # Transient launchctl enable failure retains the marker entry for retry.
+        self.allow.touch()
+        (self.state / 'fail_enable').write_text(f'gui/501/{self.SU_AGENT}\n')
+        self.boot()
+        self.assertEqual(self.su_marker.read_text().split(), [f'gui/501/{self.SU_AGENT}'])
+        (self.state / 'fail_enable').write_text('')
+        self.boot()
+        self.assertFalse(self.su_marker.exists())
+
+    @requires_ruby
+    def test_large_tables_and_run_sql_concurrent_pipe_no_deadlock(self):
+        if not shutil.which('sqlite3'):
+            self.skipTest('requires host sqlite3')
+        u501 = self.users / '501'
+        db501 = u501 / 'Library/CoreFollowUp/items.db'
+        self.make_db(db501, schema='uuid', su=True)
+        with contextlib.closing(sqlite3.connect(db501)) as conn:
+            for i in range(2500):
+                conn.execute(f'CREATE TABLE t_{i:04d}_{"a" * 32} (x INTEGER)')
+            conn.commit()
+        p501 = self.make_user_plist(u501, {self.SU_PREF: 1, self.FOLLOWUP_PREF: 1})
+        t0 = time.monotonic()
+        self.boot()
+        self.assertLess(time.monotonic() - t0, 10.0)
+        self.assertEqual(len(self.db_rows(db501)), 1)
+        self.assertEqual(plistlib.loads(p501.read_bytes())['AttentionPrefBundleIDs'], {self.FOLLOWUP_PREF: 1})
+
+        # Exercise run_sql directly with >350 KB SQL and >100 KB stdout to verify concurrent IO.select.
+        src = SCRIPT.read_text()
+        rb = src[src.index("<<'RUBY'\n", src.index('clear_user_su_followup()')) + 8:
+                 src.index('\nRUBY\n', src.index('clear_user_su_followup()'))]
+        helpers = rb[:rb.index('exit 0 unless')]
+        env = dict(os.environ)
+        driver = helpers + "\nDir.chdir(ARGV[0])\n" \
+            "dl = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0\n" \
+            "sql = (0...1500).map { |i| \"SELECT '#{'x' * 100}_#{i}';\" }.join(\"\\n\") + \"\\n\"\n" \
+            "raise 'sql too small' unless sql.bytesize > 150_000\n" \
+            "out = run_sql(ARGV[1], sql, dl)\n" \
+            "raise 'run_sql failed' unless out && out.bytesize > 150_000 && out.lines.length == 1500\n" \
+            "puts 'BIG_OK'\n" \
+            "big = (0...3000).map { |i| \"SELECT '#{'y' * 100}_#{i}';\" }.join(\"\\n\") + \"\\n\"\n" \
+            "raise 'should cap' unless run_sql(ARGV[1], big, dl).nil?\n" \
+            "puts 'CAP_OK'\n"
+        res = subprocess.run([shutil.which('ruby'), '--disable-gems', '-e', driver, str(self.root), self.sqlite_bin],
+                             env=env, capture_output=True, text=True, timeout=10, check=True)
+        self.assertEqual(res.stdout.splitlines(), ['BIG_OK', 'CAP_OK'])
+
+    @requires_ruby
+    def test_sqlite_and_child_timeouts_are_bounded_and_nonfatal(self):
+        u501 = self.users / '501'
+        self.make_db(u501 / 'Library/CoreFollowUp/items.db', schema='uuid', su=True)
+        p501 = self.make_user_plist(u501, {self.SU_PREF: 1, self.FOLLOWUP_PREF: 1})
+        sleeper = self.root / 'sleep_tool'
+        sleeper.write_text('#!/bin/sh\nexec sleep 30\n')
+        sleeper.chmod(0o755)
+        t0 = time.monotonic()
+        _, _, stderr = self.boot(sqlite_bin=str(sleeper), fast_timeouts=True)
+        self.assertLess(time.monotonic() - t0, 5.0)
+        self.assertIn('timed out', stderr)
+        self.assertEqual(len(self.db_rows(u501 / 'Library/CoreFollowUp/items.db')), 1)
+        self.assertEqual(plistlib.loads(p501.read_bytes())['AttentionPrefBundleIDs'], {self.FOLLOWUP_PREF: 1})
+
+        t1 = time.monotonic()
+        _, _, stderr2 = self.boot(followup_plutil_bin=str(sleeper), fast_timeouts=True)
+        self.assertLess(time.monotonic() - t1, 5.0)
+        self.assertIn('timed out', stderr2)
+
+    @requires_ruby
+    def test_opt_out_retains_marker_on_print_disabled_and_plist_errors(self):
+        self.allow.touch()
+        self.su_marker.write_text(f'system/{self.SU_JOB} gui/501/{self.SU_AGENT}\n')
+        (self.state / 'overrides').write_text(f'system/{self.SU_JOB}\n')
+        (self.state / 'gui_overrides').write_text(f'gui/501/{self.SU_AGENT}\n')
+        (self.state / 'sessions').write_text('501\n')
+        (self.db / 'disabled.501.plist').write_bytes(plistlib.dumps({self.SU_AGENT: True}))
+        (self.state / 'fail_print_disabled').write_text('system\n')
+        (self.state / 'fail_pb').write_text('disabled.501.plist\n')
+
+        self.boot()
+        self.assertEqual(self.su_marker.read_text().split(), [f'system/{self.SU_JOB}', f'gui/501/{self.SU_AGENT}'])
+        self.assertIn(f'system/{self.SU_JOB}', (self.state / 'overrides').read_text())
+
+        # Symlink disabled.<uid>.plist must also retain marker without following link.
+        victim = self.root / 'victim.plist'
+        victim.write_bytes(plistlib.dumps({self.SU_AGENT: True}))
+        (self.db / 'disabled.501.plist').unlink()
+        (self.db / 'disabled.501.plist').symlink_to(victim)
+        (self.state / 'fail_pb').write_text('')
+        self.boot()
+        self.assertEqual(self.su_marker.read_text().split(), [f'system/{self.SU_JOB}', f'gui/501/{self.SU_AGENT}'])
+        self.assertTrue(plistlib.loads(victim.read_bytes())[self.SU_AGENT])
+
+        # Recovering clears both targets and removes the marker.
+        (self.db / 'disabled.501.plist').unlink()
+        (self.db / 'disabled.501.plist').write_bytes(plistlib.dumps({self.SU_AGENT: True}))
+        (self.state / 'fail_print_disabled').write_text('')
+        self.boot()
+        self.assertFalse(self.su_marker.exists())
+        self.assertFalse(plistlib.loads((self.db / 'disabled.501.plist').read_bytes())[self.SU_AGENT])
+
+    @requires_ruby
+    def test_partial_failure_never_mutates_disabled_plist_without_marker(self):
+        (self.users / '501').mkdir()
+        (self.state / 'sessions').write_text('501\n')
+        (self.state / 'fail_disable').write_text(f'gui/501/{self.SU_AGENT}\n')
+        self.boot()
+        self.assertFalse((self.db / 'disabled.501.plist').exists())
+        self.assertNotIn(f'gui/501/{self.SU_AGENT}', self.su_marker.read_text().split())
+
+        # print-disabled failure on active session also leaves plist and marker clean.
+        (self.state / 'fail_disable').write_text('')
+        (self.state / 'fail_print_disabled').write_text('gui/501\n')
+        self.boot()
+        self.assertFalse((self.db / 'disabled.501.plist').exists())
+        self.assertNotIn(f'gui/501/{self.SU_AGENT}', self.su_marker.read_text().split())
+
+        # Once disable succeeds, both plist and marker record ownership.
+        (self.state / 'fail_print_disabled').write_text('')
+        self.boot()
+        self.assertIs(plistlib.loads((self.db / 'disabled.501.plist').read_bytes())[self.SU_AGENT], True)
+        self.assertIn(f'gui/501/{self.SU_AGENT}', self.su_marker.read_text().split())
+
+        # Even if persisting disabled.<uid>.plist fails after live disable succeeds, marker records ownership.
+        (self.users / '502').mkdir()
+        (self.state / 'sessions').write_text('501\n502\n')
+        (self.db / 'disabled.502.plist').symlink_to(self.root / 'missing-victim')
+        self.boot()
+        self.assertIn(f'gui/502/{self.SU_AGENT}', self.su_marker.read_text().split())
+        self.assertFalse((self.root / 'missing-victim').exists())
+
+    @requires_ruby
+    def test_hardening_fk_variants_fifo_and_duplicate_uids(self):
+        if not shutil.which('sqlite3'):
+            self.skipTest('requires host sqlite3')
+        # Case-insensitive REFERENCES Items(id) succeeds.
+        u501 = self.users / '501'
+        db501 = u501 / 'Library/CoreFollowUp/items.db'
+        db501.parent.mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(db501)) as conn:
+            conn.execute('CREATE TABLE items (id TEXT PRIMARY KEY, client_identifier TEXT)')
+            conn.execute('CREATE TABLE actions (aid INTEGER PRIMARY KEY, item_id TEXT REFERENCES Items(id) ON DELETE NO ACTION)')
+            conn.execute('INSERT INTO items VALUES (?, ?)', (self.SU_UID, self.SU_CLIENT))
+            conn.execute('INSERT INTO actions VALUES (1, ?)', (self.SU_UID,))
+            conn.commit()
+        p501 = self.make_user_plist(u501, {self.SU_PREF: 1, self.FOLLOWUP_PREF: 1})
+
+        # Grandchild FK rolls back cleanly.
+        u502 = self.users / '502'
+        db502 = u502 / 'Library/CoreFollowUp/items.db'
+        db502.parent.mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(db502)) as conn:
+            conn.execute('CREATE TABLE items (id TEXT PRIMARY KEY, client_identifier TEXT)')
+            conn.execute('CREATE TABLE actions (aid INTEGER PRIMARY KEY, item_id TEXT REFERENCES items(id) ON DELETE NO ACTION)')
+            conn.execute('CREATE TABLE details (did INTEGER PRIMARY KEY, aid INTEGER REFERENCES actions(aid) ON DELETE NO ACTION)')
+            conn.execute('INSERT INTO items VALUES (?, ?)', (self.SU_UID, self.SU_CLIENT))
+            conn.execute('INSERT INTO actions VALUES (1, ?)', (self.SU_UID,))
+            conn.execute('INSERT INTO details VALUES (1, 1)')
+            conn.commit()
+        p502 = self.make_user_plist(u502, {self.SU_PREF: 1, self.FOLLOWUP_PREF: 1})
+
+        # Composite FK safely bails without deleting.
+        u503 = self.users / '503'
+        db503 = u503 / 'Library/CoreFollowUp/items.db'
+        db503.parent.mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(db503)) as conn:
+            conn.execute('CREATE TABLE items (id TEXT, client_identifier TEXT, PRIMARY KEY (id, client_identifier))')
+            conn.execute('CREATE TABLE actions (aid INTEGER PRIMARY KEY, item_id TEXT, cid TEXT, '
+                         'FOREIGN KEY (item_id, cid) REFERENCES items(id, client_identifier) ON DELETE NO ACTION)')
+            conn.execute('INSERT INTO items VALUES (?, ?)', (self.SU_UID, self.SU_CLIENT))
+            conn.execute('INSERT INTO actions VALUES (1, ?, ?)', (self.SU_UID, self.SU_CLIENT))
+            conn.commit()
+
+        # FIFO node at items.db is rejected without hanging.
+        u504 = self.users / '504'
+        (u504 / 'Library/CoreFollowUp').mkdir(parents=True)
+        os.mkfifo(u504 / 'Library/CoreFollowUp/items.db')
+
+        # Duplicate UID directory is deduplicated in marker.
+        (self.users / '502-dup').mkdir()
+
+        self.boot(dup_uid=True)
+        self.assertEqual(self.db_rows(db501, 'items'), [])
+        self.assertEqual(self.db_rows(db501, 'actions'), [])
+        self.assertEqual(plistlib.loads(p501.read_bytes())['AttentionPrefBundleIDs'], {})
+        self.assertEqual(len(self.db_rows(db502, 'items')), 1)
+        self.assertEqual(len(self.db_rows(db502, 'actions')), 1)
+        self.assertEqual(plistlib.loads(p502.read_bytes())['AttentionPrefBundleIDs'], {self.FOLLOWUP_PREF: 1})
+        self.assertEqual(len(self.db_rows(db503, 'items')), 1)
+        marker = self.su_marker.read_text().split()
+        self.assertEqual(marker.count(f'gui/502/{self.SU_AGENT}'), 1)
 
 
 if __name__ == '__main__':

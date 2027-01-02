@@ -297,7 +297,11 @@ install_setup_pages() (
 disable_macos_updates() (
     allow=/private/var/db/piano-allow-macos-updates
     managed='/Library/Managed Preferences/com.apple.SoftwareUpdate.plist'
+    su_applied=/private/var/db/piano-macos-update-jobs
+    su_domain=com.apple.softwareupdated
+    su_agent=com.apple.SoftwareUpdateNotificationManager
     keys='AutomaticDownload AutomaticallyInstallMacOSUpdates ConfigDataInstall CriticalUpdateInstall SplatEnabled'
+    stale_keys='RecommendedUpdates LastUpdatesAvailable LastRecommendedUpdatesAvailable LastRecommendedMajorOSBundleIdentifier'
     valid_plist() {
         [ -f "$1" ] && /usr/bin/plutil -lint "$1" >/dev/null
     }
@@ -315,22 +319,377 @@ disable_macos_updates() (
         # 26C62 removes AutomaticCheckEnabled from ordinary defaults.
         managed_policy "$managed" "$action" AutomaticCheckEnabled $keys
     )
+    su_valid_target() {
+        case $1 in
+        "system/$su_domain") return 0 ;;
+        gui/*/"$su_agent")
+            u=${1#gui/}; u=${u%/*}
+            case $u in '' | *[!0-9]*) return 1 ;; esac
+            [ "$u" -ge 501 ]
+            ;;
+        *) return 1 ;;
+        esac
+    }
+    su_write_marker() {
+        [ ! -L "$su_applied" ] || return 1
+        [ -n "$1" ] || { [ ! -e "$su_applied" ] || /bin/rm -f "$su_applied"; return; }
+        [ -f "$su_applied" ] && [ "$(/bin/cat "$su_applied" 2>/dev/null)" = "$1" ] && return 0
+        tmp=$(/usr/bin/mktemp "$su_applied.XXXXXX") || return 1
+        printf '%s\n' "$1" > "$tmp" && /bin/chmod 0644 "$tmp" && /bin/mv -f "$tmp" "$su_applied" && return 0
+        /bin/rm -f "$tmp"
+        return 1
+    }
+    su_plist_state() {
+        f=$1 label=$2
+        [ ! -L "$f" ] || return 2
+        [ -e "$f" ] || return 3
+        val=$(/usr/libexec/PlistBuddy -c "Print :$label" "$f" 2>&1) || {
+            case $val in *"Does Not Exist"*) return 3 ;; *) return 2 ;; esac
+        }
+        case $val in true) return 0 ;; false) return 1 ;; *) return 2 ;; esac
+    }
+    su_plist_set() {
+        f=$1 label=$2 rc=$3
+        if [ "$rc" -eq 1 ]; then
+            /usr/libexec/PlistBuddy -c "Set :$label true" "$f" >/dev/null 2>&1
+        elif [ "$rc" -eq 3 ]; then
+            /usr/libexec/PlistBuddy -c "Add :$label bool true" "$f" >/dev/null 2>&1
+        else
+            return 1
+        fi
+    }
+    su_disable_target() {
+        t=$1 domain=${1%/*} label=${1##*/}
+        case $domain in
+        gui/*)
+            f=$db/disabled.${domain#gui/}.plist
+            if /bin/launchctl print "$domain" >/dev/null 2>&1; then
+                out=$(/bin/launchctl print-disabled "$domain" 2>/dev/null) || return 1
+                case $out in *"\"$label\" => disabled"*) return 1 ;; esac
+                /bin/launchctl disable "$t" >/dev/null 2>&1 || return 1
+                rc=0; su_plist_state "$f" "$label" || rc=$?
+                if [ "$rc" -eq 1 ] || [ "$rc" -eq 3 ]; then
+                    su_plist_set "$f" "$label" "$rc" || say "could not persist $t" >&2
+                fi
+                return 0
+            fi
+            rc=0; su_plist_state "$f" "$label" || rc=$?
+            su_plist_set "$f" "$label" "$rc"
+            return
+            ;;
+        esac
+        out=$(/bin/launchctl print-disabled "$domain" 2>/dev/null) || return 1
+        case $out in *"\"$label\" => disabled"*) return 1 ;; esac
+        /bin/launchctl disable "$t" >/dev/null 2>&1
+    }
+    su_enable_target() {
+        t=$1 domain=${1%/*} label=${1##*/} changed=0
+        case $domain in
+        gui/*)
+            f=$db/disabled.${domain#gui/}.plist
+            rc=0; su_plist_state "$f" "$label" || rc=$?
+            case $rc in
+            0) /usr/libexec/PlistBuddy -c "Set :$label false" "$f" >/dev/null 2>&1 || return 1; changed=1 ;;
+            2) return 1 ;;
+            esac
+            /bin/launchctl print "$domain" >/dev/null 2>&1 || { [ "$changed" -eq 0 ] || say "enabled $t"; return 0; }
+            ;;
+        esac
+        out=$(/bin/launchctl print-disabled "$domain" 2>/dev/null) || return 1
+        case $out in
+        *"\"$label\" => disabled"*) /bin/launchctl enable "$t" >/dev/null 2>&1 || return 1; changed=1 ;;
+        esac
+        [ "$changed" -eq 0 ] || say "enabled $t"
+    }
+    manage_su_jobs() {
+        if [ -e "$allow" ]; then
+            [ -f "$su_applied" ] && [ ! -L "$su_applied" ] || return 0
+            keep=
+            set -f
+            for target in $(/bin/cat "$su_applied" 2>/dev/null); do
+                su_valid_target "$target" || continue
+                su_enable_target "$target" || { say "could not enable $target" >&2; keep="${keep:+$keep }$target"; }
+            done
+            set +f
+            su_write_marker "$keep" || say "could not update $su_applied" >&2
+            return 0
+        fi
+        recorded= owned= seen=
+        [ -f "$su_applied" ] && [ ! -L "$su_applied" ] && recorded=" $(/bin/cat "$su_applied" 2>/dev/null) "
+        for target in "system/$su_domain" $(for uid in $uids; do printf 'gui/%s/%s\n' "$uid" "$su_agent"; done); do
+            case " $seen " in *" $target "*) continue ;; esac
+            seen="$seen $target"
+            if su_disable_target "$target"; then
+                say "disabled $target"
+                owned="${owned:+$owned }$target"
+            else
+                case $recorded in *" $target "*) owned="${owned:+$owned }$target" ;; esac
+            fi
+            case " $owned " in
+            *" $target "*)
+                /bin/launchctl print "$target" >/dev/null 2>&1 &&
+                    { /bin/launchctl bootout "$target" >/dev/null 2>&1 && say "removed $target" || :; }
+                ;;
+            esac
+        done
+        set -f
+        for target in $recorded; do
+            su_valid_target "$target" || continue
+            case " $owned " in *" $target "*) ;; *) owned="${owned:+$owned }$target" ;; esac
+        done
+        set +f
+        su_write_marker "$owned" || say "could not write $su_applied" >&2
+    }
+    clear_user_su_followup() (
+        /usr/bin/ruby --disable-gems - /Users /usr/bin/sqlite3 /usr/libexec/PlistBuddy /usr/bin/plutil /bin/launchctl <<'RUBY'
+require 'fiddle'
+users_root, sqlite_bin, pb_bin, plutil_bin, launchctl_bin = ARGV
+fchdir = Fiddle::Function.new(Fiddle::Handle::DEFAULT['fchdir'], [Fiddle::TYPE_INT], Fiddle::TYPE_INT)
+SU_UID = 'com.apple.SoftwareUpdateServices.followup'
+SU_CLIENT = 'com.apple.softwareupdate'
+SU_PREF = 'com.apple.preferences.softwareupdate'
+FOLLOWUP_PREF = 'com.apple.FollowUpSettings.FollowUpSettingsExtension'
+IDENT = /\A[A-Za-z_][A-Za-z0-9_]*\z/
+UID_COLS = %w[uuid unique_identifier unique_id uid identifier].freeze
+SQL_TIMEOUT, USER_TIMEOUT, MAX_SQL_OUT, MAX_TABLES = 5.0, 8.0, 262_144, 256
+
+def regular_owned?(name, owner_uid)
+  st = File.lstat(name)
+  st.file? && st.nlink == 1 && st.uid == owner_uid
+rescue Errno::ENOENT
+  nil
+rescue SystemCallError
+  false
+end
+
+def safe_db?(owner_uid)
+  regular_owned?('items.db', owner_uid) == true &&
+    %w[items.db-wal items.db-shm items.db-journal].none? { |s| regular_owned?(s, owner_uid) == false }
+end
+
+def step_into(name, owner_uid, fchdir)
+  lst = File.lstat(name)
+  return false unless lst.directory? && lst.uid == owner_uid
+  File.open(name, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |dir|
+    st = dir.stat
+    return false unless st.directory? && st.dev == lst.dev && st.ino == lst.ino && st.uid == owner_uid && fchdir.call(dir.fileno).zero?
+  end
+  true
+rescue SystemCallError
+  false
+end
+
+def reap_child(pid, deadline)
+  loop do
+    done, st = Process.waitpid2(pid, Process::WNOHANG)
+    return st if done
+    break if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+    sleep 0.02
+  end
+  Process.kill('KILL', -pid) rescue nil
+  Process.kill('KILL', pid) rescue nil
+  limit = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 1.0
+  sleep 0.02 until (Process.waitpid2(pid, Process::WNOHANG) rescue true) || Process.clock_gettime(Process::CLOCK_MONOTONIC) >= limit
+  nil
+rescue Errno::ECHILD
+  nil
+end
+
+def run_sql(sqlite_bin, sql, deadline)
+  data, (in_r, in_w), (out_r, out_w), pid = sql.b, IO.pipe, IO.pipe, nil
+  pid = Process.spawn(sqlite_bin, '-init', '/dev/null', '-batch', '-noheader', '-separator', '|', 'items.db',
+                      in: in_r, out: out_w, err: File::NULL, pgroup: true)
+  in_r.close; out_w.close
+  pos, buf, wl, rl = 0, +''.b, (data.empty? ? (in_w.close; []) : [in_w]), [out_r]
+  while !wl.empty? || !rl.empty?
+    rem = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    rd, wr = rem > 0 ? IO.select(rl, wl, nil, rem) : nil
+    unless rd || wr
+      warn 'project-links: sqlite3 timed out'
+      return (reap_child(pid, 0); nil)
+    end
+    if wr && !wr.empty?
+      begin
+        pos += in_w.write_nonblock(data.byteslice(pos, 16_384))
+        (in_w.close; wl = []) if pos >= data.bytesize
+      rescue IO::WaitWritable
+      rescue Errno::EPIPE, Errno::ECONNRESET
+        in_w.close; wl = []
+      end
+    end
+    if rd && !rd.empty?
+      begin
+        buf << out_r.read_nonblock(16_384)
+        if buf.bytesize > MAX_SQL_OUT
+          warn 'project-links: sqlite3 output limit exceeded'
+          return (reap_child(pid, 0); nil)
+        end
+      rescue IO::WaitReadable
+      rescue EOFError
+        out_r.close; rl = []
+      end
+    end
+  end
+  st = reap_child(pid, deadline)
+  st && st.success? ? buf : nil
+rescue SystemCallError
+  reap_child(pid, 0) if pid
+  nil
+ensure
+  [in_r, in_w, out_r, out_w].each { |io| io.close if io && !io.closed? }
+end
+
+def clear_followup_db(sqlite_bin, owner_uid)
+  return [0, -1] unless File.executable?(sqlite_bin) && safe_db?(owner_uid)
+  deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + SQL_TIMEOUT
+  hdr = ".bail on\nPRAGMA busy_timeout = 2000;\nPRAGMA trusted_schema = OFF;\n"
+  info = run_sql(sqlite_bin, "#{hdr}PRAGMA query_only = ON;\nSELECT 'TBL', name FROM sqlite_master WHERE type = 'table' LIMIT #{MAX_TABLES + 1};\nSELECT 'BCOL';\nPRAGMA table_info(items);\nSELECT 'ECOL';\n", deadline)
+  return [0, -1] unless info
+  tables, cols, pk_cols, in_cols = [], {}, [], false
+  info.each_line do |raw|
+    line = raw.chomp
+    next(in_cols = true) if line == 'BCOL'
+    next(in_cols = false) if line == 'ECOL'
+    if in_cols && (parts = line.split('|', -1)).length >= 6 && IDENT.match?(parts[1].to_s)
+      cols[parts[1]] = parts[2].to_s
+      pk_cols << parts[1] if parts[5].to_i > 0
+    elsif line.start_with?('TBL|') && IDENT.match?(t = line.delete_prefix('TBL|'))
+      tables << t
+    end
+  end
+  return [0, -1] if tables.length > MAX_TABLES || !tables.include?('items') || !cols.key?('client_identifier')
+  uid_cols = UID_COLS.select { |c| cols.key?(c) }
+  uid_cols << 'id' if cols.key?('id') && cols['id'] !~ /\bINT(?:EGER)?\b/i
+  return [0, -1] if uid_cols.empty?
+  where = "client_identifier = '#{SU_CLIENT}' AND (" + uid_cols.map { |c| "\"#{c}\" = '#{SU_UID}'" }.join(' OR ') + ')'
+  fk_sql = +"#{hdr}PRAGMA query_only = ON;\nSELECT 'CNT', count(*) FROM items WHERE #{where};\n"
+  tables.each { |t| fk_sql << "SELECT 'BFK', '#{t}';\nPRAGMA foreign_key_list(\"#{t}\");\nSELECT 'EFK';\n" unless t.casecmp('items').zero? }
+  meta = run_sql(sqlite_bin, fk_sql, deadline)
+  return [0, -1] unless meta
+  cnt, fks, fk_rows, cur = 0, [], Hash.new(0), nil
+  meta.each_line do |raw|
+    line = raw.chomp
+    if line.start_with?('CNT|') then cnt = line.delete_prefix('CNT|').to_i
+    elsif line.start_with?('BFK|') then cur = line.delete_prefix('BFK|')
+    elsif line == 'EFK' then cur = nil
+    elsif cur && (p = line.split('|', -1)).length >= 7 && p[2].to_s.casecmp('items').zero?
+      fk_rows[[cur, p[0]]] += 1
+      return [0, -1] if p[1].to_i > 0 || fk_rows[[cur, p[0]]] > 1
+      next if %w[CASCADE SET\ NULL SET\ DEFAULT].include?(p[6].upcase)
+      to_col = p[4].to_s.empty? && pk_cols.length == 1 ? pk_cols[0] : p[4].to_s
+      return [0, -1] unless IDENT.match?(p[3].to_s) && IDENT.match?(to_col)
+      fks << [cur, p[3], to_col]
+    end
+  end
+  return [0, -1] unless cnt > 0 && safe_db?(owner_uid)
+  del_sql = +"#{hdr}PRAGMA foreign_keys = ON;\nBEGIN IMMEDIATE;\n"
+  fks.each { |t, from, to| del_sql << "DELETE FROM \"#{t}\" WHERE \"#{from}\" IN (SELECT \"#{to}\" FROM items WHERE #{where});\n" }
+  del_sql << "DELETE FROM items WHERE #{where};\nSELECT 'RES', changes(), (SELECT count(*) FROM items);\nCOMMIT;\n"
+  row = run_sql(sqlite_bin, del_sql, deadline)&.lines&.map(&:chomp)&.find { |l| l.start_with?('RES|') }
+  return [0, -1] unless row
+  _, d, r = row.split('|')
+  [d.to_i, r.to_i]
+end
+
+def clear_pref_key(pb_bin, plist, key)
+  system(pb_bin, '-c', "Print :AttentionPrefBundleIDs:#{key}", plist, out: File::NULL, err: File::NULL) &&
+    system(pb_bin, '-c', "Delete :AttentionPrefBundleIDs:#{key}", plist, out: File::NULL, err: File::NULL)
+end
+
+exit 0 unless (File.lstat(users_root).directory? rescue false)
+(Dir.children(users_root) rescue []).each do |entry|
+  next if entry.start_with?('.') || entry == 'Shared'
+  home_st = File.lstat(File.join(users_root, entry)) rescue next
+  next unless home_st.directory? && (!Process.euid.zero? || home_st.uid >= 501)
+  uid, gid = Process.euid.zero? ? [home_st.uid, home_st.gid] : [Process.euid, Process.egid]
+  rd, wr = IO.pipe
+  pid = fork do
+    (Process.setpgid(0, 0) rescue nil)
+    rd.close
+    deleted, remaining, badge = 0, -1, false
+    begin
+      if Process.euid.zero?
+        Process.groups = [gid]; Process::GID.change_privilege(gid); Process::UID.change_privilege(uid)
+      end
+      exit!(0) unless File.lstat(users_root).directory?
+      Dir.chdir(users_root)
+      if step_into(entry, uid, fchdir) && step_into('Library', uid, fchdir)
+        lib = File.open('.', File::RDONLY | File::NOFOLLOW | File::NONBLOCK)
+        deleted, remaining = clear_followup_db(sqlite_bin, uid) if step_into('CoreFollowUp', uid, fchdir)
+        if fchdir.call(lib.fileno).zero? && File.executable?(pb_bin) && File.executable?(plutil_bin) &&
+           step_into('Preferences', uid, fchdir) && regular_owned?('com.apple.systempreferences.plist', uid) == true &&
+           system(plutil_bin, '-lint', 'com.apple.systempreferences.plist', out: File::NULL, err: File::NULL)
+          orig_mode = File.lstat('com.apple.systempreferences.plist').mode & 0777
+          badge |= clear_pref_key(pb_bin, 'com.apple.systempreferences.plist', SU_PREF)
+          badge |= clear_pref_key(pb_bin, 'com.apple.systempreferences.plist', FOLLOWUP_PREF) if deleted > 0 && remaining == 0
+          if badge && regular_owned?('com.apple.systempreferences.plist', uid) == true &&
+             (File.lstat('com.apple.systempreferences.plist').mode & 0777) != orig_mode
+            File.chmod(orig_mode, 'com.apple.systempreferences.plist')
+          end
+        end
+        lib.close
+      end
+    rescue StandardError
+    ensure
+      (wr.write("#{deleted} #{badge ? 1 : 0}\n") rescue nil)
+      wr.close
+      exit!(0)
+    end
+  end
+  (Process.setpgid(pid, pid) rescue nil)
+  wr.close
+  deadline, out = Process.clock_gettime(Process::CLOCK_MONOTONIC) + USER_TIMEOUT, +''
+  while out.bytesize < 64 && (rem = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)) > 0
+    break unless IO.select([rd], nil, nil, rem)
+    begin out << rd.read_nonblock(64); rescue IO::WaitReadable; rescue EOFError; break; end
+  end
+  rd.close
+  unless reap_child(pid, deadline)
+    warn "project-links: timed out cleaning Software Update FollowUp state for uid #{uid}"
+    next
+  end
+  d_str, b_str = out.strip.split(' ')
+  next unless d_str.to_i > 0 || b_str == '1'
+  puts "project-links: cleared Software Update FollowUp state for uid #{uid}" if d_str.to_i > 0
+  puts "project-links: cleared Software Update badge for uid #{uid}" if b_str == '1'
+  if File.executable?(launchctl_bin) && system(launchctl_bin, 'print', "gui/#{uid}", out: File::NULL, err: File::NULL)
+    system(launchctl_bin, 'kickstart', '-k', "gui/#{uid}/com.apple.followupd", out: File::NULL, err: File::NULL) if d_str.to_i > 0
+    system(launchctl_bin, 'kickstart', '-k', "gui/#{uid}/com.apple.Dock.agent", out: File::NULL, err: File::NULL) if b_str == '1'
+  end
+end
+RUBY
+    )
     manage_policy || say "could not apply Software Update policy" >&2
+    manage_su_jobs || say "could not apply Software Update job policy" >&2
     [ ! -e "$allow" ] || exit 0
+    meta=/Library/Updates/ProductMetadata.plist
+    updates_dir=${meta%/*}
+    if [ ! -L "$updates_dir" ] && [ -d "$updates_dir" ] && [ ! -L "$meta" ] && [ -f "$meta" ]; then
+        /bin/rm -f "$meta" && say "removed $meta" || say "could not remove $meta" >&2
+    fi
     domain=/Library/Preferences/com.apple.SoftwareUpdate
     file=$domain.plist
     writable_preferences() {
         [ -d "${domain%/*}" ] && [ -w "${domain%/*}" ] && [ ! -L "$file" ] || return 1
         [ ! -e "$file" ] || { [ -w "$file" ] && valid_plist "$file"; }
     }
-    writable_preferences || {
+    if writable_preferences; then
+        for key in $keys; do
+            [ "$(/usr/bin/plutil -extract "$key" raw -expect bool -o - "$file" 2>/dev/null)" = false ] ||
+                /usr/bin/defaults write "$domain" "$key" -bool false || say "could not disable $key" >&2
+        done
+        if [ -f "$file" ] && [ ! -L "$file" ] && [ -w "$file" ]; then
+            for key in $stale_keys; do
+                if /usr/libexec/PlistBuddy -c "Print :$key" "$file" >/dev/null 2>&1; then
+                    /usr/libexec/PlistBuddy -c "Delete :$key" "$file" >/dev/null 2>&1 &&
+                        say "cleared $key" || say "could not clear $key" >&2
+                fi
+            done
+        fi
+    else
         say "invalid or inaccessible Software Update preferences: $file" >&2
-        exit 0
-    }
-    for key in $keys; do
-        [ "$(/usr/bin/plutil -extract "$key" raw -expect bool -o - "$file" 2>/dev/null)" = false ] ||
-            /usr/bin/defaults write "$domain" "$key" -bool false || say "could not disable $key" >&2
-    done
+    fi
+    clear_user_su_followup || say "could not clean Software Update FollowUp state" >&2
 )
 disable_macos_updates
 
