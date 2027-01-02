@@ -1936,6 +1936,18 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
                                                firmware_root=Path(os.path.relpath(private)))
         self.assertIn('System/Library/LaunchAgents/org.piano.boot-healthy.plist', prof0.read_text())
         staged = {f['path']: f for f in tomllib.loads(prof0.read_text())['file']}
+        job = staged['System/Library/LaunchDaemons/org.piano.project-links.plist']
+        self.assertEqual((job['volume'], job['mode']), ('Project', 0o644))
+        daemon = plistlib.loads(Path(job['source']).read_bytes())
+        self.assertEqual(daemon['Label'], 'org.piano.project-links')
+        self.assertIs(daemon['RunAtLoad'], True)
+        self.assertFalse(daemon.get('KeepAlive'))
+        path = 'opt/piano/libexec/piano-project-links'
+        self.assertEqual(daemon['ProgramArguments'], ['/bin/sh', '/' + path])
+        self.assertEqual((staged[path]['volume'], staged[path]['mode']), ('Project', 0o755))
+        script = Path(staged[path]['source']).read_text()
+        self.assertTrue(script.startswith('#!/bin/sh\n'))
+        self.assertIn('\ndisable_macos_updates\n', script)
         for pin in tomllib.loads(text)['wifi']['firmware']:
             entry = staged['Library/Firmware/WCN7860/' + pin['name']]
             self.assertEqual(Path(entry['source']), private.resolve() / 'WCN7860' / pin['name'])

@@ -69,7 +69,11 @@ Apple Universal Control does not work out of the box on `piano`. [Apple requires
 
 ## How do I check for and install updates
 
-Apple Software Update is unsupported. PianoStatus compares its build version from root `VERSION` with the highest eligible version in both changelogs on main. Ties favor installed-version coverage, entry count and then language preference. Checks normally run daily or on demand. A restart is optional when an update target exists.
+Apple OTA updates can break the kernel and drivers pinned to `26C62`. On fresh installs and after ESP-only upgrades, piano turns off automatic macOS checks, downloads and installation at boot, including system data and critical security updates. This leaves security fixes unapplied. Manual OTA updates remain unsupported. App Store installs and PianoStatus checks are separate.
+
+Inspect with `defaults read /Library/Preferences/com.apple.SoftwareUpdate`. Advanced users can run `sudo touch /var/db/piano-allow-macos-updates` before changing Software Update settings. This skips enforcement on future boots without restoring previous values. To enforce again, run `sudo rm /var/db/piano-allow-macos-updates` and restart.
+
+PianoStatus compares its build version from root `VERSION` with the highest eligible version in both changelogs on main. Ties favor installed-version coverage, entry count and then language preference. Checks normally run daily or on demand. A restart is optional when an update target exists.
 
 The tablet installer checks GitHub release assets separately. After refreshing it, restart and re-enter “Install and update”. Only the same macOS build with compatible scan, APFS checkpoint, owner data and hook supports local update. Use [host upgrade](INSTALL.en.md#upgrade) for missing scans, trials or cross-build changes. Across builds the host verifies disjoint space and uses `blkstream` to install System/Preboot beside the old volumes while preserving Data. Never downgrade. Host `update-installer` can add a missing entry. Installer Wi-Fi downloads are separate from [experimental SSH OTA](WIFI-OTA-DESIGN.en.md) with `write_provider=unsupported` and `trial=NULL`.
 

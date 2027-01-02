@@ -69,7 +69,11 @@ xattr -dr com.apple.quarantine /Applications/Example.app
 
 ## 怎么检查和安装更新
 
-不支持 Apple 系统更新。PianoStatus 从根目录 `VERSION` 取得构建版本，与 main 双语日志中最高合格版本比较。版本相同时依次考虑已装版覆盖、条目数和语言偏好。通常每天自动检查一次，也可手动检查。有更新启动项时可选择重启。
+Apple OTA 更新可能导致固定在 `26C62` 的内核和驱动失效。全新安装或仅升级 ESP 后，piano 每次启动都会关闭 macOS 自动检查、下载和安装，包括系统数据和关键安全更新。这意味着安全修复也不会自动安装。仍不支持手动 OTA 更新。App Store 安装和 PianoStatus 检查独立运行。
+
+用 `defaults read /Library/Preferences/com.apple.SoftwareUpdate` 查看设置。高级用户可先运行 `sudo touch /var/db/piano-allow-macos-updates`，再自行调整「软件更新」设置。此后启动会跳过设置，不会恢复旧值。要重新启用保护，运行 `sudo rm /var/db/piano-allow-macos-updates` 并重启。
+
+PianoStatus 从根目录 `VERSION` 取得构建版本，与 main 双语日志中最高合格版本比较。版本相同时依次考虑已装版覆盖、条目数和语言偏好。通常每天自动检查一次，也可手动检查。有更新启动项时可选择重启。
 
 平板安装器另查 GitHub 发布资产。更新安装环境后重启，再进「安装与更新」。同一 macOS 构建且扫描、APFS 检查点、机主数据与引导兼容时可本机更新。缺扫描、需试启或跨构建时用[主机升级](INSTALL.md#升级)。跨构建由主机校验独立空间后用 `blkstream` 在原卷旁写入 System/Preboot，保留 Data。不得降级。 缺入口可用主机 `update-installer`。安装器 Wi-Fi 下载与[实验性 SSH OTA](WIFI-OTA-DESIGN.md)分开，后者 `write_provider=unsupported`、`trial=NULL`。
 
