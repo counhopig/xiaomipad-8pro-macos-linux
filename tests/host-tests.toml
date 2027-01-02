@@ -34,6 +34,12 @@ sed -n '/^constexpr uint32_t kPollIdlePeriodMs/,/^};/p
         /^bool PianoFingerprint::restoreSensor/,/^IOReturn PianoFingerprint::newUserClient/{ /^IOReturn PianoFingerprint::newUserClient/!p; }
         /^void PianoFingerprint::fillIrq/,/^IOReturn PianoFingerprint::reset(/{ /^IOReturn PianoFingerprint::reset(/!p; }' \
     drivers/board/piano/fingerprint/PianoFingerprint.cpp > "$OUT/FingerprintMethods.inc"
+# Exercise QTEE descriptor ownership with host IOKit and SCM stand-ins.
+fp=drivers/board/piano/fingerprint
+sed -n '/^class Qtee {/,/^};/{ s/^private:/public:/; p; }' "$fp/PianoFingerprintQtee.h" > "$OUT/Qtee.inc"
+sed -n '/^bool Qtee::reserve(/,/^Qtee::Region \*Qtee::makeObject/{ /makeObject/!p; }
+        /^void Qtee::shutdown()/,/^}/p
+        /^void Qtee::releasePreallocatedTaBuffer()/,/^}/p' "$fp/PianoFingerprintQtee.cpp" >> "$OUT/Qtee.inc"
 export CPLUS_INCLUDE_PATH="$OUT${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
 for test in drivers/board/piano/fingerprint/tests/*.cpp; do
     clang++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/include -Idrivers/common/irq "$test" -o "$OUT/t"
