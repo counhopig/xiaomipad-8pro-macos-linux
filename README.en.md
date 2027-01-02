@@ -10,6 +10,7 @@
 ![status](https://img.shields.io/badge/macOS%2027.3-TurnipMetal-blue)
 ![Gunyah Linux VM](https://img.shields.io/badge/Gunyah-Linux%20VM-147D74)
 [![QQ Group](https://img.shields.io/badge/QQ%20Group-1138820925-12B7F5)](#community)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?logo=buy-me-a-coffee&logoColor=black)](#support-the-project)
 [![license](https://img.shields.io/badge/license-PolyForm_NC_AND_MITNC_1.1-blue)](LICENSE)
 
 [中文](README.md) · [Quickstart](docs/HOW-TO-START.en.md) · [Install and recover](docs/INSTALL.en.md) · [Runbook](docs/INSTALL-RUNBOOK.en.md) · [Linux VM and Docker](docs/GUNYAH.en.md) · [Build guide](docs/BUILD.en.md) · [Release notes](CHANGELOG.en.md)
@@ -172,6 +173,12 @@ Join the Xiaomi Pad 8 Pro native macOS community group to share build tips, hard
 <div align="center">
   <img src="docs/images/qq-group.jpg" width="260" alt="Xiaomi Pad 8 Pro macOS QQ Group 1138820925" />
 </div>
+
+## Support the Project
+
+This project is source-available and free for personal, noncommercial use, maintained and tested on hardware in the author's spare time. If you find it useful, voluntary tips are welcome (tips are strictly optional and include no commercial license or support SLA):
+
+- **[Buy Me a Coffee](https://buy.stripe.com/5kQ14o0yt6eX7zk9z04F200)** (via Stripe checkout; accepts **WeChat Pay, Alipay, cards, and Apple Pay**, HK$25 per cup with adjustable quantity)
 
 ---
 

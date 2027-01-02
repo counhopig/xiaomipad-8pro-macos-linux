@@ -10,6 +10,7 @@
 ![status](https://img.shields.io/badge/macOS%2027.3-TurnipMetal-blue)
 ![Gunyah Linux VM](https://img.shields.io/badge/Gunyah-Linux%20VM-147D74)
 [![QQ Group](https://img.shields.io/badge/QQ%20Group-1138820925-12B7F5)](#交流群)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?logo=buy-me-a-coffee&logoColor=black)](#支持项目)
 [![license](https://img.shields.io/badge/license-PolyForm_NC_AND_MITNC_1.1-blue)](LICENSE)
 
 [English](README.en.md) · [快速上手](docs/HOW-TO-START.md) · [安装与恢复](docs/INSTALL.md) · [操作手册](docs/INSTALL-RUNBOOK.md) · [Linux 虚拟机与 Docker](docs/GUNYAH.md) · [构建指南](docs/BUILD.md) · [更新记录](CHANGELOG.md)
@@ -172,6 +173,12 @@
 <div align="center">
   <img src="docs/images/qq-group.jpg" width="260" alt="小米平板 8 Pro macOS QQ 交流群 1138820925" />
 </div>
+
+## 支持项目
+
+本项目公开源码且面向个人非商业用途免费提供，所有维护与实机验证均由作者个人利用业余时间完成。如果这个项目对你有帮助，欢迎自愿请作者喝杯咖啡（赞助纯属自愿，不附带任何商业授权或优先支持承诺）：
+
+- **[请作者喝杯咖啡 (Buy Me a Coffee)](https://buy.stripe.com/5kQ14o0yt6eX7zk9z04F200)**（通过 Stripe 结账，支持 **微信支付 / 支付宝 / 银行卡 / Apple Pay**，HK$25 / 杯，可在结账页自由调整杯数）
 
 ---
 
