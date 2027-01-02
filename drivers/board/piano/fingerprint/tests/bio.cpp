@@ -2,12 +2,18 @@
 #include "../PianoFingerprintBio.h"
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 #include <initializer_list>
+#include <map>
+#include <string>
+#include <vector>
 
 static int live, attached;
 static bool allow = true;
+static bool failProp = false;
 constexpr int gIODTPlane = 1;
 struct IORegistryEntry {
+    std::map<std::string, std::vector<uint8_t>> props;
     IORegistryEntry() { ++live; }
     static IORegistryEntry *fromPath(const char *path, int) {
         return attached || !strcmp(path, "/arm-io") ? new IORegistryEntry : nullptr;
@@ -15,6 +21,12 @@ struct IORegistryEntry {
     void release() { --live; delete this; }
     void setName(const char *name, int) { assert(!strcmp(name, "mesa")); }
     bool init() { return true; }
+    bool setProperty(const char *key, void *bytes, unsigned len) {
+        if (failProp) return false;
+        const auto *p = static_cast<const uint8_t *>(bytes);
+        props[key] = std::vector<uint8_t>(p, p + len);
+        return true;
+    }
     bool attachToParent(IORegistryEntry *, int) { attached = allow; return allow; }
     void detachAbove(int) { assert(attached); attached = 0; }
 };
@@ -44,8 +56,18 @@ int main() {
     allow = false;
     assert(!publishMesa(args) && !live);
     allow = true;
+    failProp = true;
+    assert(!publishMesa(args) && !live && !attached);
+    failProp = false;
     auto *node = publishMesa(args);
     assert(node && attached && !publishMesa(args) && live == 1);
+    assert(node->props.size() == 5);
+    assert(node->props["name"] == (std::vector<uint8_t>{'m', 'e', 's', 'a', 0}));
+    assert(node->props["device_type"] == (std::vector<uint8_t>{'m', 'e', 's', 'a', 0}));
+    const char compat[] = "biosensor,mesa";
+    assert(node->props["compatible"] == std::vector<uint8_t>(compat, compat + sizeof(compat)));
+    assert(node->props["mesaType"] == (std::vector<uint8_t>{1, 0, 0, 0}));
+    assert(node->props["sensor-id"] == (std::vector<uint8_t>{'V', '3', 0, 0}));
     detachMesa(node);
     detachMesa(node);
     assert(!live && !attached);

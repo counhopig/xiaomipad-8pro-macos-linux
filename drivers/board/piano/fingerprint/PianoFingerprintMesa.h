@@ -3,6 +3,7 @@
 #include <Sm8750Bio.h>
 
 namespace pianofp {
+// macOS 27.3 (26C62) DeviceTree.k114cap.im4p /arm-io/spi2/mesa discovery properties.
 inline IORegistryEntry *publishMesa(const char *args) {
     if (!sm8750bio::native(args)) return nullptr;
     if (auto *existing = IORegistryEntry::fromPath("/arm-io/mesa", gIODTPlane)) {
@@ -13,8 +14,19 @@ inline IORegistryEntry *publishMesa(const char *args) {
     if (!parent) return nullptr;
     auto *node = new IORegistryEntry;
     if (node && node->init()) {
+        char name[] = "mesa";
+        char deviceType[] = "mesa";
+        char compatible[] = "biosensor,mesa";
+        uint8_t mesaType[4] = {1u, 0u, 0u, 0u};
+        char sensorId[4] = {'V', '3', '\0', '\0'};
         node->setName("mesa", gIODTPlane);
-        if (node->attachToParent(parent, gIODTPlane)) {
+        const bool propsOk =
+            node->setProperty("name", name, sizeof(name)) &&
+            node->setProperty("device_type", deviceType, sizeof(deviceType)) &&
+            node->setProperty("compatible", compatible, sizeof(compatible)) &&
+            node->setProperty("mesaType", mesaType, sizeof(mesaType)) &&
+            node->setProperty("sensor-id", sensorId, sizeof(sensorId));
+        if (propsOk && node->attachToParent(parent, gIODTPlane)) {
             parent->release();
             return node;
         }

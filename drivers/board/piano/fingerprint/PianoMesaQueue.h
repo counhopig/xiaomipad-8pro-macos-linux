@@ -7,7 +7,7 @@ namespace pianofp {
 
 // Allocation-free bounded FIFO ticket queue for MCDataMessaging pull payloads
 // (cmd 0x2b RequestMessageData). Payload bytes live in fixed slots and are
-// wiped on dequeue, pull, drop, expiry, cancel, and destruction.
+// wiped on pop, pull, drop, expiry, cancel, and destruction.
 // Default 32 x 4096 B occupies ~130 KiB: allocate as an object member or on
 // the heap, never on the 16 KiB XNU kernel stack.
 // Callers serialize access externally.
@@ -40,7 +40,8 @@ public:
     bool full() const { return count_ == Capacity; }
     OverflowPolicy policy() const { return policy_; }
 
-    bool enqueue(uint32_t type, uint32_t version, uint64_t timestampNs, uint64_t ordinal,
+    // Named push/pop to avoid colliding with XNU <kern/queue.h> enqueue/dequeue macros.
+    bool push(uint32_t type, uint32_t version, uint64_t timestampNs, uint64_t ordinal,
                  const uint8_t *data, size_t len, mesawire::McMessageHeader &outHeader) {
         outHeader = {};
         if (!data || !mesawire::isValidNotifyCode(type) ||
@@ -80,7 +81,7 @@ public:
     }
 
     // Pops the oldest FIFO payload, writes it into outBuf, and wipes its slot.
-    bool dequeue(uint8_t *outBuf, size_t outCap, size_t &outLen, uint64_t *outTicket = nullptr) {
+    bool pop(uint8_t *outBuf, size_t outCap, size_t &outLen, uint64_t *outTicket = nullptr) {
         outLen = 0;
         if (outTicket) *outTicket = 0;
         if (!outBuf || count_ == 0) return false;

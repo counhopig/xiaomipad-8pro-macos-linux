@@ -10,6 +10,8 @@
 #include "PianoFingerprintQtee.h"
 
 class PianoFingerprintUserClient;
+class AppleBiometricSensor;
+class AppleBiometricServices;
 
 class PianoFingerprint : public IOService {
     OSDeclareDefaultStructors(PianoFingerprint)
@@ -47,6 +49,8 @@ private:
     thread_call_t expiry_ = nullptr;
     static void expireReceipt(thread_call_param_t, thread_call_param_t);
     IORegistryEntry *mesa_ = nullptr;
+    AppleBiometricSensor *bioSensor_ = nullptr;
+    AppleBiometricServices *bioServices_ = nullptr;
     IOReturn send(const PianoFpSendRequestData &, PianoFpSendResponse &);
     uint32_t mode_ = 0, rail_ = 0, generation_ = 0;
     int32_t powerError_ = 0;

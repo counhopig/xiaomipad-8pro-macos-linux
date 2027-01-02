@@ -306,18 +306,18 @@ void testMesaQueue() {
     makeSecret(secretC, sizeof(secretC), 0x33);
 
     // Reject inline-sized (0 B, 23 B), null payload, invalid message code, oversized.
-    assert(!q->enqueue(kMsgMatchEvent, 1, 10, 0, secretA, 0, hdr));
-    assert(!q->enqueue(kMsgMatchEvent, 1, 10, 0, secretA, 23, hdr));
-    assert(!q->enqueue(kMsgMatchEvent, 1, 10, 0, nullptr, 29, hdr));
-    assert(!q->enqueue(0xe3ff8000u, 1, 10, 0, secretA, 29, hdr));
-    assert(!q->enqueue(kMsgMatchEvent, 1, 10, 0, out, 4097, hdr));
+    assert(!q->push(kMsgMatchEvent, 1, 10, 0, secretA, 0, hdr));
+    assert(!q->push(kMsgMatchEvent, 1, 10, 0, secretA, 23, hdr));
+    assert(!q->push(kMsgMatchEvent, 1, 10, 0, nullptr, 29, hdr));
+    assert(!q->push(0xe3ff8000u, 1, 10, 0, secretA, 29, hdr));
+    assert(!q->push(kMsgMatchEvent, 1, 10, 0, out, 4097, hdr));
     assert(q->empty());
 
     // Enqueue 24 B, 29 B, and 32 B; verify monotonic nonzero tickets.
     McMessageHeader hA = {}, hB = {}, hC = {};
-    assert(q->enqueue(kMsgMatchEvent, 1, 100, 1, secretA, sizeof(secretA), hA));
-    assert(q->enqueue(kMsgMatchEvent, 1, 200, 2, secretB, sizeof(secretB), hB));
-    assert(q->enqueue(kMsgMatchResult, 2, 300, 3, secretC, sizeof(secretC), hC));
+    assert(q->push(kMsgMatchEvent, 1, 100, 1, secretA, sizeof(secretA), hA));
+    assert(q->push(kMsgMatchEvent, 1, 200, 2, secretB, sizeof(secretB), hB));
+    assert(q->push(kMsgMatchResult, 2, 300, 3, secretC, sizeof(secretC), hC));
     assert(hA.ticket == 1 && hB.ticket == 2 && hC.ticket == 3 && q->count() == 3);
     assert(containsBytes(q.get(), sizeof(*q), secretA, sizeof(secretA)));
     assert(containsBytes(q.get(), sizeof(*q), secretB, sizeof(secretB)));
@@ -337,22 +337,22 @@ void testMesaQueue() {
 
     // Dequeue returns A then C in FIFO order and wipes each.
     uint64_t tid = 0;
-    assert(q->dequeue(out, sizeof(out), outLen, &tid));
+    assert(q->pop(out, sizeof(out), outLen, &tid));
     assert(tid == hA.ticket && outLen == sizeof(secretA) && memcmp(out, secretA, sizeof(secretA)) == 0);
     assert(!containsBytes(q.get(), sizeof(*q), secretA, sizeof(secretA)));
-    assert(q->dequeue(out, sizeof(out), outLen, &tid));
+    assert(q->pop(out, sizeof(out), outLen, &tid));
     assert(tid == hC.ticket && outLen == sizeof(secretC) && memcmp(out, secretC, sizeof(secretC)) == 0);
     assert(!containsBytes(q.get(), sizeof(*q), secretC, sizeof(secretC)));
-    assert(q->empty() && !q->dequeue(out, sizeof(out), outLen, &tid));
+    assert(q->empty() && !q->pop(out, sizeof(out), outLen, &tid));
 
     // Full-queue backpressure (RejectNew) at cap = 32.
     q->cancel();
     uint8_t item[24] = {};
     for (size_t i = 0; i < 32; ++i) {
         makeSecret(item, sizeof(item), uint8_t(i + 1));
-        assert(q->enqueue(kMsgMatchEvent, 1, 1000 + i, i, item, sizeof(item), hdr));
+        assert(q->push(kMsgMatchEvent, 1, 1000 + i, i, item, sizeof(item), hdr));
     }
-    assert(q->full() && !q->enqueue(kMsgMatchEvent, 1, 2000, 99, item, sizeof(item), hdr));
+    assert(q->full() && !q->push(kMsgMatchEvent, 1, 2000, 99, item, sizeof(item), hdr));
     assert(q->dropped() == 1 && q->count() == 32);
 
     // Cancel wipes every remaining payload and keeps ticket IDs monotonic.
@@ -363,13 +363,13 @@ void testMesaQueue() {
     q->cancel();
     assert(q->empty() && !containsBytes(q.get(), sizeof(*q), lastItem, sizeof(lastItem)));
     assert(!q->pull(preCancelTicket, out, sizeof(out), outLen));
-    assert(q->enqueue(kMsgMatchEvent, 1, 3000, 0, secretA, sizeof(secretA), hdr));
+    assert(q->push(kMsgMatchEvent, 1, 3000, 0, secretA, sizeof(secretA), hdr));
     assert(hdr.ticket > preCancelTicket);
 
     // Expiry wipes stale entries and preserves newer entries; pull auto-expires with ttlNs > 0.
     q->cancel();
-    assert(q->enqueue(kMsgMatchEvent, 1, 100, 0, secretA, sizeof(secretA), hA));
-    assert(q->enqueue(kMsgMatchEvent, 1, 500, 0, secretB, sizeof(secretB), hB));
+    assert(q->push(kMsgMatchEvent, 1, 100, 0, secretA, sizeof(secretA), hA));
+    assert(q->push(kMsgMatchEvent, 1, 500, 0, secretB, sizeof(secretB), hB));
     assert(q->expire(50, 1000) == 0 && q->count() == 2); // No underflow when nowNs < timestampNs.
     assert(q->expire(400, 300) == 1 && q->count() == 1 && q->expired() == 1);
     assert(!containsBytes(q.get(), sizeof(*q), secretA, sizeof(secretA)));
@@ -383,54 +383,54 @@ void testMesaQueue() {
     auto ring = std::make_unique<Queue>(Queue::OverflowPolicy::DropOldest);
     uint8_t first[24] = {};
     makeSecret(first, sizeof(first), 0x77);
-    assert(ring->enqueue(kMsgMatchEvent, 1, 1, 0, first, sizeof(first), hA));
+    assert(ring->push(kMsgMatchEvent, 1, 1, 0, first, sizeof(first), hA));
     for (size_t i = 1; i < 32; ++i) {
         makeSecret(item, sizeof(item), uint8_t(0x80 + i));
-        assert(ring->enqueue(kMsgMatchEvent, 1, 1 + i, 0, item, sizeof(item), hdr));
+        assert(ring->push(kMsgMatchEvent, 1, 1 + i, 0, item, sizeof(item), hdr));
     }
     assert(ring->full() && containsBytes(ring.get(), sizeof(*ring), first, sizeof(first)));
-    assert(ring->enqueue(kMsgMatchEvent, 1, 99, 0, secretC, sizeof(secretC), hC));
+    assert(ring->push(kMsgMatchEvent, 1, 99, 0, secretC, sizeof(secretC), hC));
     assert(ring->count() == 32 && ring->dropped() == 1);
     assert(!containsBytes(ring.get(), sizeof(*ring), first, sizeof(first)));
     assert(!ring->pull(hA.ticket, out, sizeof(out), outLen));
-    assert(ring->dequeue(out, sizeof(out), outLen, &tid) && tid == hA.ticket + 1u);
+    assert(ring->pop(out, sizeof(out), outLen, &tid) && tid == hA.ticket + 1u);
     assert(ring->pull(hC.ticket, out, sizeof(out), outLen) && memcmp(out, secretC, sizeof(secretC)) == 0);
 
     // Monotonic ticket ID wrap skips 0 (inline sentinel) and keeps IDs nonzero.
     SmallQueue wrap(SmallQueue::OverflowPolicy::RejectNew, UINT64_MAX);
-    assert(wrap.enqueue(kMsgMatchEvent, 1, 1, 0, secretA, 24, hA));
-    assert(wrap.enqueue(kMsgMatchEvent, 1, 2, 0, secretB, 24, hB));
-    assert(wrap.enqueue(kMsgMatchEvent, 1, 3, 0, secretC, 24, hC));
+    assert(wrap.push(kMsgMatchEvent, 1, 1, 0, secretA, 24, hA));
+    assert(wrap.push(kMsgMatchEvent, 1, 2, 0, secretB, 24, hB));
+    assert(wrap.push(kMsgMatchEvent, 1, 3, 0, secretC, 24, hC));
     assert(hA.ticket == UINT64_MAX && hB.ticket == 1 && hC.ticket == 2);
-    assert(wrap.dequeue(out, sizeof(out), outLen, &tid) && tid == UINT64_MAX);
+    assert(wrap.pop(out, sizeof(out), outLen, &tid) && tid == UINT64_MAX);
     assert(wrap.pull(1, out, sizeof(out), outLen) && outLen == 24);
     assert(wrap.pull(2, out, sizeof(out), outLen) && outLen == 24);
     assert(wrap.empty());
 
     // Wrapped-ring expire() across index Capacity-1 -> 0 wipes stale slot and keeps newer order.
     SmallQueue ringWrap(SmallQueue::OverflowPolicy::RejectNew);
-    assert(ringWrap.enqueue(kMsgMatchEvent, 1, 10, 0, secretA, 24, hA));
-    assert(ringWrap.enqueue(kMsgMatchEvent, 1, 20, 0, secretB, 24, hB));
-    assert(ringWrap.enqueue(kMsgMatchEvent, 1, 30, 0, secretC, 24, hC));
-    assert(ringWrap.dequeue(out, sizeof(out), outLen, &tid) && tid == hA.ticket);
-    assert(ringWrap.dequeue(out, sizeof(out), outLen, &tid) && tid == hB.ticket);
-    assert(ringWrap.enqueue(kMsgMatchEvent, 1, 40, 0, secretA, 24, hA));
-    assert(ringWrap.enqueue(kMsgMatchEvent, 1, 50, 0, secretB, 24, hB));
-    assert(ringWrap.enqueue(kMsgMatchEvent, 1, 60, 0, secretC, 24, hC));
+    assert(ringWrap.push(kMsgMatchEvent, 1, 10, 0, secretA, 24, hA));
+    assert(ringWrap.push(kMsgMatchEvent, 1, 20, 0, secretB, 24, hB));
+    assert(ringWrap.push(kMsgMatchEvent, 1, 30, 0, secretC, 24, hC));
+    assert(ringWrap.pop(out, sizeof(out), outLen, &tid) && tid == hA.ticket);
+    assert(ringWrap.pop(out, sizeof(out), outLen, &tid) && tid == hB.ticket);
+    assert(ringWrap.push(kMsgMatchEvent, 1, 40, 0, secretA, 24, hA));
+    assert(ringWrap.push(kMsgMatchEvent, 1, 50, 0, secretB, 24, hB));
+    assert(ringWrap.push(kMsgMatchEvent, 1, 60, 0, secretC, 24, hC));
     assert(ringWrap.full() && ringWrap.expire(50, 10) == 2 && ringWrap.count() == 2);
     assert(!containsBytes(&ringWrap, sizeof(ringWrap), secretA, 24));
-    assert(ringWrap.dequeue(out, sizeof(out), outLen, &tid) && tid == hB.ticket);
-    assert(ringWrap.dequeue(out, sizeof(out), outLen, &tid) && tid == hC.ticket);
+    assert(ringWrap.pop(out, sizeof(out), outLen, &tid) && tid == hB.ticket);
+    assert(ringWrap.pop(out, sizeof(out), outLen, &tid) && tid == hC.ticket);
     assert(ringWrap.empty());
 
     // Passing initialTicket = 0 must normalize to 1.
     SmallQueue zeroSeed(SmallQueue::OverflowPolicy::RejectNew, 0);
-    assert(zeroSeed.enqueue(kMsgMatchEvent, 1, 1, 0, secretA, 24, hA) && hA.ticket == 1);
+    assert(zeroSeed.push(kMsgMatchEvent, 1, 1, 0, secretA, 24, hA) && hA.ticket == 1);
 
     // Destructor must wipe payload bytes.
     alignas(SmallQueue) uint8_t storage[sizeof(SmallQueue)] = {};
     auto *placed = new (storage) SmallQueue(SmallQueue::OverflowPolicy::RejectNew);
-    assert(placed->enqueue(kMsgMatchEvent, 1, 1, 0, secretA, 24, hA));
+    assert(placed->push(kMsgMatchEvent, 1, 1, 0, secretA, 24, hA));
     assert(containsBytes(storage, sizeof(storage), secretA, 24));
     placed->~SmallQueue();
     assert(!containsBytes(storage, sizeof(storage), secretA, 24));

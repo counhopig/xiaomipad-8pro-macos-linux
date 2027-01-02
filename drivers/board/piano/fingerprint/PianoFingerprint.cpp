@@ -5,6 +5,8 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include "PianoFingerprintMesa.h"
+#include "PianoBiometricSensor.h"
+#include "PianoBiometricServices.h"
 #include <Sm8750PowerContract.h>
 #include <Sm8750RpmhAbi.h>
 #include <CmdDb.h>
@@ -128,7 +130,18 @@ bool PianoFingerprint::startHardware(IOService *provider) {
     publishDiag();
     if (sm8750bio::native(PE_boot_args())) {
         expiry_ = thread_call_allocate(expireReceipt, this);
-        if (expiry_) mesa_ = publishMesa(PE_boot_args());
+        if (expiry_) {
+            mesa_ = publishMesa(PE_boot_args());
+            if (mesa_) {
+                bioSensor_ = startBiometricSensor(this, PE_boot_args());
+                bioServices_ = bioSensor_ ? startBiometricServices(this, PE_boot_args()) : nullptr;
+                if (!bioSensor_ || !bioServices_) {
+                    stopBiometricServices(bioServices_);
+                    stopBiometricSensor(bioSensor_);
+                    detachMesa(mesa_);
+                }
+            }
+        }
     }
     registerService();
     return true;
@@ -152,12 +165,16 @@ void PianoFingerprint::stop(IOService *provider) {
         qtee_.shutdown();
         qtee_.releasePreallocatedTaBuffer();
     }
+    stopBiometricServices(bioServices_);
+    stopBiometricSensor(bioSensor_);
     if (expiry_) thread_call_cancel_wait(expiry_);
     detachMesa(mesa_);
     IOService::stop(provider);
 }
 
 void PianoFingerprint::free() {
+    stopBiometricServices(bioServices_);
+    stopBiometricSensor(bioSensor_);
     detachMesa(mesa_);
     if (expiry_) {
         thread_call_cancel_wait(expiry_);
