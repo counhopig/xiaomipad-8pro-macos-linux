@@ -5,6 +5,19 @@
 
 > 本仓采用独立版本号（自 **`1.0.0`** 起），记录 `counhopig/xiaomipad-8pro-macos-linux` 在小米平板 8 Pro（`piano`）上的演进；下方 `0.11.0` 及更早版本为上游 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 的历史记录（原样保留）。小米平板 8 Pro 的实际支持情况以[本仓硬件状态](README.md#硬件支持状态)为准。
 
+## 2.5.0
+
+2027-01-02 · 小米平板 8 Pro（`piano`）· macOS 27.3（`26C62`）
+
+- **离线内置安装器与零 GitHub 新装**　`installer.img` 内置并按 SHA-256 校验全部 6 个无密钥公开预构建产物，联网校时优先访问 `www.apple.com.cn`；内置校验通过的全新安装即使联网也跳过 GitHub 和菜单安装器（仍需联网获取 Apple 恢复文件和解密材料），并补充双语 HTTP 代理说明。（#318、#326）
+- **ESP 多代清理与顺序峰值核算**　按簇精度逐次核算更新轮换的峰值空间。三系统布局下仅对合法的 `linux_rootfs` 菜单路径豁免 ESP 查验，畸形路径仍失败关闭。延迟清理时保留 `confirmed-installer.json` 清理重试记录，在 320 MiB 更新门限前按精确标签摘要恢复丢失确认记录并安全回收未引用的旧安装器代次，触控启动保持离线。（#324、#341，修复 #342）
+- **自动停用 macOS 系统更新**　全新 Data 盘与仅升级 ESP 后启动时关闭自动下载、macOS 升级、系统数据、关键安全更新及后台安全改进（`SplatEnabled`），在 `/Library/Managed Preferences/com.apple.SoftwareUpdate.plist` 部署标准 XML1 并通过 `UF_IMMUTABLE`（`uchg`）保护与加锁后描述符复核应对 `ManagedClient` 刷新（跨重启与 `ManagedClient` 验证通过，无 `cfprefsd` plist 报错），支持通过 `/var/db/piano-allow-macos-updates` 显式退出。（#325、#339、#344）
+- **挂起前取消睡眠的唤醒修复**　修复电源键触发 `Software Sleep` 后在挂起前取消并回退至 `ON_STATE` 时漏发 `WillNotSleep` 的问题，避免约 49 秒后的 `powerd` `emergency sleep` 息屏锁死。（#328，修复 #321）另将睡眠策略 sysctl 读取缓冲扩至匹配 2048 字节格式化器，避免 733 字节响应触发 `ENOMEM` 而禁用睡眠策略。（#313）
+- **Touch ID / Goodix 显式启用基础与 16 GiB QTEE 启动**　新增按需离线采集 4 个私有 Goodix 资产（处理高通 ELF `PT_DYNAMIC`/`PT_GNU_RELRO` 别名段），在新 Data 上以父目录 `0711`、文件 `0600` 私有暂存，公开产物零厂商字节。无旧包时于内存合成 10 个初始化包并保留旧包兼容回退。启动早期预分配 QTEE TA 与 `0x7e000` 载荷缓冲（复用前全量清零），消除 16 GiB 实机上的 `QTEE -12 (-ENOMEM)` 并完成 `gfpia.mdt` 加载与 `GoodixCall` 往返；但合成 `cmd 1000` 当前返回 TA 拒绝 `-1`，完整录入与解锁仍保持默认关闭的实验状态待后续跟进。同时合入默认关闭的 `/arm-io/mesa`、GPIO85 唤醒（`sm8750-sleep-wake=0x23`，PDC 124 / SPI 667）、串行删除抢占与代数锚点防回滚、`InstallationSecret` 认证的 NVRAM 绑定、`KeyStoreStandIn` BioUnlock、用户态选择器 10 以及双语 `SECURITY` 边界说明。（#314、#315、#320、#322、#327、#329、#332、#334、#336、#338、#343）
+- **触控笔充电仲裁逻辑、macOS CI 与脚本加固**　新增触控笔充电仲裁纯逻辑主机模型（板级驱动保持 `Charging=false` 仅探测），上线只读 `macos-15` Apple Silicon CI（14 个套件），在安装器与指纹脚本入口启用 `set -e`（`errexit`），并完成全套双语文档同步。（#323、#333、#335、#337）
+
+**待实机验证范围**　完整 Goodix 录入与原生解锁（待解决合成 `cmd 1000` 的 TA 拒绝 `-1`）、GPIO85 熄屏唤醒、重复按电源键取消睡眠回归，以及丢失确认记录的实机恢复仍待后续确认。
+
 ## 2.4.9
 
 2027-01-02 · 小米平板 8 Pro（`piano`）· macOS 27.3（`26C62`）
