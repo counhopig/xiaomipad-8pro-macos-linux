@@ -26,7 +26,13 @@ def headers(data):
     if (ehsize != 64 or stride != 56 or not 1 <= count <= MAX_HEADERS
             or start < 64 or end > len(data)):
         raise ValueError('invalid ELF program header table')
-    return end, list(struct.iter_unpack('<IIQQQQQQ', data[start:end]))
+    table = list(struct.iter_unpack('<IIQQQQQQ', data[start:end]))
+    for i, (kind, _, offset, va, _, size, memory, align) in enumerate(table):
+        if offset + size > LIMIT or (kind == 1 and size > memory):
+            raise ValueError(f'invalid segment {i} bounds')
+        if align & (align - 1) or (kind == 1 and align and (offset - va) % align):
+            raise ValueError(f'invalid segment {i} alignment')
+    return end, table
 
 
 def read_file(directory, name, size=None):
@@ -61,31 +67,46 @@ def assemble(directory, source, output):
     # QcomMdt.c qcom_mdt_metadata: packed hashes follow the first header segment.
     first = table[0]
     prefix = first[5] if first[2] == 0 and first[5] >= end else end
-    packed = next((i for i, ph in enumerate(table) if ph[1] & (7 << 24) == 2 << 24
+    # Qualcomm hash flags take precedence over the ELF type (QcomMdt.c).
+    hashes = [ph[1] & (7 << 24) == 2 << 24 for ph in table]
+    packed = next((i for i, ph in enumerate(table) if hashes[i]
                    and ph[5] and prefix + ph[5] == len(meta)), None)
     embedded = prefix if packed is not None else len(meta)
     image = bytearray(meta[:embedded])
+    # PT_LOAD file ranges must be ordered in the original program table.
+    load_end = 0
+    loads = []
     pieces = []
-    payload = False
-    for i, (kind, _, offset, _, _, size, memory, _) in enumerate(table):
+    for i, (kind, _, offset, _, _, size, _, _) in enumerate(table):
         if not size:
             continue
-        if offset + size > LIMIT:
-            raise ValueError(f'segment {i} exceeds 64 MiB')
-        if kind == 1:  # PT_LOAD, as in validate-assets.pl
-            if size > memory:
-                raise ValueError(f'segment {i} exceeds its memory size')
-            if offset + size > end:
-                payload = True
-        pieces.append((offset, size, i))
-    if not payload:
-        raise ValueError('missing file-backed PT_LOAD payload beyond headers')
-
-    # Sorted offsets make any overlap a prefix of the next piece.
-    external = False
-    for offset, size, i in sorted(pieces):
-        name = f'{source.stem}.b{i:02d}'
         stop = offset + size
+        if 0 < offset < end:
+            raise ValueError(f'invalid segment {i} bounds')
+        if kind == 1:
+            if offset < load_end:
+                raise ValueError(f'invalid PT_LOAD {i}')
+            load_end = stop
+            if not hashes[i]:
+                loads.append((offset, stop))
+        pieces.append((offset, size, i))
+    if not loads or loads[-1][1] <= end:
+        raise ValueError('missing file-backed PT_LOAD payload beyond headers')
+    external = False
+
+    # Sorted writes make every overlap a prefix checked below, even when
+    # PT_DYNAMIC precedes its load. Neither alias advances the file boundary.
+    previous = 0
+    for offset, size, i in sorted(pieces):
+        stop = offset + size
+        if not hashes[i] and table[i][0] in (2, 0x6474e552):  # PT_DYNAMIC, PT_GNU_RELRO
+            if not any(start <= offset and stop <= limit for start, limit in loads):
+                raise ValueError(f'segment {i} outside PT_LOAD')
+        else:
+            if offset < previous:
+                raise ValueError(f'overlapping segment {i}')
+            previous = stop
+        name = f'{source.stem}.b{i:02d}'
         if i == packed:
             data = meta[prefix:]
         elif stop <= embedded:

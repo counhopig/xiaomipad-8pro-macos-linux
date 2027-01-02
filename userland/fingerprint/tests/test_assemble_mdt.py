@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 
+from piano_mdt import invalid_piano_headers, piano_mdt
 from test_install import TA, fixtures
 
 TOOL = Path(__file__).resolve().parents[1] / 'assemble-mdt.py'
@@ -29,11 +30,11 @@ class AssembleTest(unittest.TestCase):
                          3, 183, 1, 0, 64, 0, 0, 64, 56, 5)
         self.segment(0, 0, HEADER)
         self.segment(1, 512, 4)
-        self.segment(2, 1024, 4)
-        self.segment(3, 800, 4)
+        self.segment(2, 800, 4)
+        self.segment(3, 1024, 4)
         self.segment(4, 4096, 0)
         self.pieces = [self.root / f'test.b{i:02d}' for i in range(5)]
-        for path, data in zip(self.pieces, (self.header, b'hash', b'tail', b'code')):
+        for path, data in zip(self.pieces, (self.header, b'hash', b'code', b'tail')):
             path.write_bytes(data)
         self.source.write_bytes(self.header + b'hash')
 
@@ -117,7 +118,7 @@ class AssembleTest(unittest.TestCase):
 
     def test_bss_does_not_renumber(self):
         self.segment(3, 4096, 0)
-        self.segment(4, 800, 4)
+        self.segment(4, 1024, 4)
         self.refresh()
         self.pieces[3].rename(self.pieces[4])
         self.invoke(True)
@@ -143,13 +144,41 @@ class AssembleTest(unittest.TestCase):
         self.pieces[0].write_bytes(bytes(HEADER))
         self.invoke()
 
-    def test_overlap(self):
-        self.segment(3, 1022, 4)
-        self.refresh()
-        self.invoke()
-        self.pieces[3].write_bytes(b'abta')
+    def test_piano_aliases(self):
+        expected = piano_mdt(self.source)
+        self.assertEqual(self.source.stat().st_size, 4752)
         self.invoke(True)
-        self.assertEqual(self.output.read_bytes()[1022:], b'abtail')
+        self.assertEqual(self.output.read_bytes(), expected)
+
+    def test_invalid_piano_headers(self):
+        for case in invalid_piano_headers(self.source):
+            with self.subTest(case=case):
+                self.invoke()
+
+    def test_piano_dynamic_conflict(self):
+        piano_mdt(self.source, conflict=5)
+        self.invoke()
+
+    def test_piano_relro_conflict(self):
+        piano_mdt(self.source, conflict=7)
+        self.invoke()
+
+    def test_piano_relro_one_byte_outside_load(self):
+        piano_mdt(self.source, relro_offset=0x48d001)
+        self.invoke()
+
+    def test_piano_overlapping_loads(self):
+        piano_mdt(self.source, dynamic_type=1)
+        self.invoke()
+
+    def test_load_order_and_overlap(self):
+        for offset in (700, 802):
+            with self.subTest(offset=offset):
+                self.segment(3, offset, 4)
+                self.refresh()
+                self.invoke()
+        self.pieces[3].write_bytes(b'deta')
+        self.invoke()
 
     def test_header(self):
         self.pieces[0].unlink()

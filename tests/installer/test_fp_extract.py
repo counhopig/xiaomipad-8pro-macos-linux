@@ -18,6 +18,9 @@ sys.path.insert(0, str(REPO / 'tools/installer'))
 import fp_extract as fp
 import stock_device as device
 
+fixtures = runpy.run_path(str(REPO / 'userland/fingerprint/tests/piano_mdt.py'))
+piano_mdt = fixtures['piano_mdt']
+
 ASP = b'__asp_CAP_S_2_bin'
 PALM = b'DLWeightLightDubaiU4_12_10_14MisTouch'
 BASE = 0x810000
@@ -74,7 +77,7 @@ def library(layout='sections', names=(ASP, PALM)):
 
 class Parser(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.fd = self.enterContext(fp.directory(self.root))
         self.mdt = self.root / 'gfpia.mdt'
 
@@ -91,6 +94,40 @@ class Parser(unittest.TestCase):
         self.assertEqual(fp.assemble(self.fd), pil())
         (self.root / 'gfpia.b01').unlink()
         self.assertEqual(fp.assemble(self.fd), pil())
+
+    def test_piano_aliases(self):
+        expected = piano_mdt(self.mdt)
+        self.assertEqual(self.mdt.stat().st_size, 4752)
+        self.assertEqual(fp.assemble(self.fd), expected)
+        self.mdt.write_bytes(expected)
+        for piece in self.root.glob('gfpia.b*'):
+            piece.unlink()
+        self.assertEqual(fp.assemble(self.fd), expected)
+
+    def test_invalid_piano_headers(self):
+        for case in fixtures['invalid_piano_headers'](self.mdt):
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                fp.assemble(self.fd)
+
+    def test_piano_dynamic_conflict(self):
+        piano_mdt(self.mdt, conflict=5)
+        with self.assertRaises(ValueError):
+            fp.assemble(self.fd)
+
+    def test_piano_relro_conflict(self):
+        piano_mdt(self.mdt, conflict=7)
+        with self.assertRaises(ValueError):
+            fp.assemble(self.fd)
+
+    def test_piano_relro_one_byte_outside_load(self):
+        piano_mdt(self.mdt, relro_offset=0x48d001)
+        with self.assertRaises(ValueError):
+            fp.assemble(self.fd)
+
+    def test_piano_overlapping_loads(self):
+        piano_mdt(self.mdt, dynamic_type=1)
+        with self.assertRaises(ValueError):
+            fp.assemble(self.fd)
 
     def test_complete_with_stray_parts(self):
         self.split()
@@ -157,6 +194,10 @@ class Parser(unittest.TestCase):
             pack_into('<Q', data, 568, BASE + 16384)
             with self.subTest(layout=layout, alias=True), self.assertRaises(ValueError):
                 fp.models(data)
+            # Disjoint virtual ranges, one shared file byte, different model data.
+            pack_into('<II6Q', data, 176, 1, 4, 8191, BASE + 16384, 0, 4096, 4096, 1)
+            with self.subTest(layout=layout, partial=True), self.assertRaises(ValueError):
+                fp.models(data)
             # Disjoint file bytes but overlapping virtual ranges.
             pack_into('<Q', data, 96, 8192)
             pack_into('<II6Q', data, 176, 1, 4, 8192, BASE + 8191, 0, 4096, 4096, 1)
@@ -185,7 +226,7 @@ class Parser(unittest.TestCase):
 
 class Collection(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.dest = self.root / 'out'
         self.config = tomllib.loads((REPO / 'boards/piano/board.toml').read_text())['installer']
         (self.root / 'misc').write_bytes(bytes(32832))
