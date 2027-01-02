@@ -28,6 +28,7 @@ typedef struct {
 } GfEvent;
 
 typedef enum { GF_ASSET_OK, GF_ASSET_MISSING, GF_ASSET_ERROR } GfAssetResult;
+typedef enum { GF_INIT_NONE, GF_INIT_LEGACY, GF_INIT_SYNTH } GfInitSource;
 
 // call returns the IOKit status, with fixed input/output sizes from the ABI.
 // Only ENOENT allows fallback. Successful reads transfer malloc ownership.
@@ -46,6 +47,9 @@ typedef struct {
     uint32_t binding_status; // Last enrollment only. GF_OK confirms TA persistence.
     uint32_t generation, controller, last_command, last_goodix, chip;
     int32_t last_io, last_scm, last_qtee, last_refusal;
+    uint32_t init_model_bytes, init_model_total;
+    uint8_t init_step, init_source, init_chunk;
+    bool init_step_valid;
     PianoFpIrqStatus irq;
     bool ready, active, suppressed;
     unsigned high_services;

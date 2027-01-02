@@ -149,6 +149,24 @@ static bool valid_model_size(uint32_t size) {
     return size >= 4096 && size <= MODEL_MAX && !(size & 3u);
 }
 
+static void clear_init_diag(GfEngine *e) {
+    e->init_model_bytes = 0;
+    e->init_model_total = 0;
+    e->init_step = 0;
+    e->init_source = GF_INIT_NONE;
+    e->init_chunk = 0;
+    e->init_step_valid = false;
+}
+static void set_init_diag(GfEngine *e, unsigned step, uint8_t source, uint8_t chunk,
+                          uint32_t model_bytes, uint32_t model_total) {
+    e->init_model_bytes = model_bytes;
+    e->init_model_total = model_total;
+    e->init_step = (uint8_t)step;
+    e->init_source = source;
+    e->init_chunk = chunk;
+    e->init_step_valid = true;
+}
+
 static GfResult read_models(GfEngine *e, Asset models[2]) {
     // Detect is absent. Reject partial legacy installations before sending anything.
     for (unsigned i = 1; i < sizeof(initialization) / sizeof(*initialization); ++i) {
@@ -156,6 +174,8 @@ static GfResult read_models(GfEngine *e, Asset models[2]) {
         GfAssetResult status = e->io.read_asset(e->io.ctx, initialization[i].path,
                                                 initialization[i].size, &packet.data, &packet.size);
         if (status != GF_ASSET_MISSING) {
+            e->last_command = initialization[i].command;
+            set_init_diag(e, i, GF_INIT_LEGACY, (uint8_t)initialization[i].chunk, 0, 0);
             gf_free_asset(packet.data, packet.size);
             return GF_IO;
         }
@@ -164,10 +184,16 @@ static GfResult read_models(GfEngine *e, Asset models[2]) {
     static const char *const names[] = {"cap-s-2.bin", "mistouch.bin"};
     for (unsigned i = 0; i < 2; ++i) {
         Asset *m = &models[i];
-        if (e->io.read_asset(e->io.ctx, names[i], MODEL_MAX, &m->data, &m->size) != GF_ASSET_OK)
+        if (e->io.read_asset(e->io.ctx, names[i], MODEL_MAX, &m->data, &m->size) != GF_ASSET_OK) {
+            e->last_command = PianoFpModel;
+            set_init_diag(e, i ? 5 : 2, GF_INIT_SYNTH, 0, m->size, 0);
             return GF_IO;
-        if (m->size < 4096 || m->size > MODEL_MAX || (i == 0 && (m->size & 3u)))
+        }
+        if (m->size < 4096 || m->size > MODEL_MAX || (i == 0 && (m->size & 3u))) {
+            e->last_command = PianoFpModel;
+            set_init_diag(e, i ? 5 : 2, GF_INIT_SYNTH, 0, m->size, 0);
             return GF_PROTOCOL;
+        }
     }
     return GF_OK;
 }
@@ -210,6 +236,7 @@ static GfResult init_payload(GfEngine *e, unsigned index, uint8_t *p, uint32_t s
     if (id == PianoFpDetect && p[0x278] != 4) goto done;
     if (id == PianoFpModel) {
         uint32_t chunk = initialization[index].chunk, total = get32(p + 0x7d00c);
+        e->init_model_total = total;
         if (get32(p + 0x7d008) != chunk || !valid_model_size(total) ||
             get32(p + 0x7d010) != 1111) goto done;
         if (!chunk) *model_total = total;
@@ -239,6 +266,10 @@ static GfResult initialize(GfEngine *e, GfContinue go, void *ctx) {
     for (unsigned i = 0; i < count; ++i) {
         if (go && !go(ctx)) { r = GF_CANCELLED; break; }
         e->last_command = initialization[i].command;
+        set_init_diag(e, i, synthesized ? GF_INIT_SYNTH : GF_INIT_LEGACY,
+                      (uint8_t)initialization[i].chunk,
+                      synthesized && initialization[i].command == PianoFpModel ? models[i >= 5].size : 0,
+                      0);
         uint8_t *p = NULL;
         uint32_t size = 0;
         if (!synthesized) {
@@ -248,8 +279,10 @@ static GfResult initialize(GfEngine *e, GfContinue go, void *ctx) {
                 r = read_models(e, models);
                 if (r != GF_OK) break;
                 synthesized = true;
+                set_init_diag(e, i, GF_INIT_SYNTH, 0, 0, 0);
             } else if (status != GF_ASSET_OK) {
-                return GF_IO;
+                r = GF_IO;
+                break;
             }
         }
         if (synthesized) {
@@ -260,12 +293,14 @@ static GfResult initialize(GfEngine *e, GfContinue go, void *ctx) {
         r = init_payload(e, i, p, size, &model_total);
         if (r != GF_OK) break;
     }
+    if (r == GF_OK) clear_init_diag(e);
     for (unsigned i = 0; i < 2; ++i) gf_free_asset(models[i].data, models[i].size);
     return r;
 }
 
 GfResult gf_init(GfEngine *e, GfContinue go, void *ctx) {
     if (go && !go(ctx)) return GF_CANCELLED;
+    clear_init_diag(e);
     PianoFpInfo info;
     GfResult r = gf_info(e, &info);
     if (r != GF_OK) return r;

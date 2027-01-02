@@ -39,7 +39,7 @@ struct Fixture {
     std::vector<Wait> waits;
     uint64_t sequence = 0;
     unsigned generation = 7, count = 0, level = 0, init_index = 0;
-    unsigned round_index = 0, wait_index = 0, failed_command = 0;
+    unsigned round_index = 0, wait_index = 0, failed_command = 0, fail_on_command_call = 0;
     unsigned held_level = 0, timeout_count = 0;
     uint64_t clock = 0;
     bool asset_needed = true, controller = false, bad_chip = false, corrupt_model = false;
@@ -151,7 +151,10 @@ struct Fixture {
         commands.push_back(req.command);
         out = {{0, 0, 1, 3, 1, 0}, 0x40, req.payloadBytes, 0, 0, {}, 0};
         if (short_reply) --out.payloadBytes;
-        if (req.command == failed_command) { out.commandStatus = 1234; return 0; }
+        if (req.command == failed_command && (!fail_on_command_call || commands.size() == fail_on_command_call)) {
+            out.commandStatus = 1003;
+            return 0;
+        }
         switch (req.command) {
             case 1000: p[0x70] = bad_chip ? 0x30 : 0x31; break;
             case 1006: put(p + 0x70, 0x12345678); put(p + 0x74, 0xfedcba09); break;
@@ -484,6 +487,106 @@ static void synthesized_init() {
     failure.raw_assets(4096, 4097);
     failure.failed_command = 1113;
     assert(gf_init(&failure.engine, nullptr, nullptr) == GF_DEVICE && !failure.engine.ready);
+    assert(failure.engine.init_step_valid && failure.engine.init_step == 2 &&
+           failure.engine.init_source == GF_INIT_SYNTH && failure.engine.init_chunk == 0 &&
+           failure.engine.init_model_bytes == 4096 && failure.engine.init_model_total == 4096 &&
+           failure.engine.last_goodix == 1003);
+    // Re-running gf_init() and failing before initialize() clears stale init step state.
+    failure.controller = false;
+    failure.asset_needed = true;
+    failure.files.erase("gfpia.mdt");
+    assert(gf_init(&failure.engine, nullptr, nullptr) == GF_IO && !failure.engine.init_step_valid);
+    for (unsigned step = 0; step < 10; ++step) {
+        static const unsigned ids[] = {1000,1001,1113,1113,1113,1113,1113,1113,1005,1014};
+        Fixture f;
+        f.raw_assets(0x4b540, 0x48c88);
+        f.failed_command = ids[step];
+        f.fail_on_command_call = step + 1;
+        assert(gf_init(&f.engine, nullptr, nullptr) == GF_DEVICE && !f.engine.ready);
+        assert(f.engine.init_step_valid && f.engine.init_step == step &&
+               f.engine.init_source == GF_INIT_SYNTH && f.engine.last_command == ids[step] &&
+               f.engine.last_goodix == 1003);
+        if (step >= 2 && step <= 7) {
+            uint32_t expected_bytes = step < 5 ? 0x4b540u : 0x48c88u;
+            assert(f.engine.init_chunk == (step - 2) % 3 &&
+                   f.engine.init_model_bytes == expected_bytes &&
+                   f.engine.init_model_total == expected_bytes);
+        } else {
+            assert(f.engine.init_chunk == 0 && f.engine.init_model_bytes == 0 &&
+                   f.engine.init_model_total == 0);
+        }
+    }
+    Fixture unaligned_palm;
+    unaligned_palm.raw_assets(4096, 4097);
+    unaligned_palm.failed_command = 1113;
+    unaligned_palm.fail_on_command_call = 6;
+    assert(gf_init(&unaligned_palm.engine, nullptr, nullptr) == GF_DEVICE &&
+           unaligned_palm.engine.init_step_valid && unaligned_palm.engine.init_step == 5 &&
+           unaligned_palm.engine.init_source == GF_INIT_SYNTH &&
+           unaligned_palm.engine.init_chunk == 0 &&
+           unaligned_palm.engine.init_model_bytes == 4097 &&
+           unaligned_palm.engine.init_model_total == 4100);
+    Fixture screen_on_fail;
+    screen_on_fail.raw_assets(0x4b540, 0x48c88);
+    screen_on_fail.failed_command = 1017;
+    assert(gf_init(&screen_on_fail.engine, nullptr, nullptr) == GF_DEVICE &&
+           !screen_on_fail.engine.ready && !screen_on_fail.engine.init_step_valid &&
+           screen_on_fail.engine.last_command == 1017);
+    Fixture legacy_fail;
+    legacy_fail.failed_command = 1113;
+    legacy_fail.fail_on_command_call = 5;
+    assert(gf_init(&legacy_fail.engine, nullptr, nullptr) == GF_DEVICE &&
+           legacy_fail.engine.init_step_valid && legacy_fail.engine.init_step == 4 &&
+           legacy_fail.engine.init_source == GF_INIT_LEGACY &&
+           legacy_fail.engine.init_chunk == 2 &&
+           legacy_fail.engine.init_model_bytes == 0 &&
+           legacy_fail.engine.init_model_total == 0x124ff4);
+    Fixture missing_asp;
+    missing_asp.raw_assets(4096, 4096);
+    missing_asp.files.erase("cap-s-2.bin");
+    reject(missing_asp);
+    assert(missing_asp.engine.init_step_valid && missing_asp.engine.init_step == 2 &&
+           missing_asp.engine.init_source == GF_INIT_SYNTH &&
+           missing_asp.engine.init_model_bytes == 0 &&
+           missing_asp.engine.init_model_total == 0 &&
+           missing_asp.engine.last_command == 1113);
+    Fixture missing_palm;
+    missing_palm.raw_assets(4096, 4096);
+    missing_palm.files.erase("mistouch.bin");
+    reject(missing_palm);
+    assert(missing_palm.engine.init_step_valid && missing_palm.engine.init_step == 5 &&
+           missing_palm.engine.init_source == GF_INIT_SYNTH &&
+           missing_palm.engine.init_model_bytes == 0 &&
+           missing_palm.engine.init_model_total == 0 &&
+           missing_palm.engine.last_command == 1113);
+    Fixture odd_diag;
+    odd_diag.raw_assets(4097, 4096);
+    reject(odd_diag);
+    assert(odd_diag.engine.init_step_valid && odd_diag.engine.init_step == 2 &&
+           odd_diag.engine.init_source == GF_INIT_SYNTH &&
+           odd_diag.engine.init_model_bytes == 4097 &&
+           odd_diag.engine.last_command == 1113);
+    Fixture bad_palm_size;
+    bad_palm_size.raw_assets(4096, 4095);
+    reject(bad_palm_size);
+    assert(bad_palm_size.engine.init_step_valid && bad_palm_size.engine.init_step == 5 &&
+           bad_palm_size.engine.init_source == GF_INIT_SYNTH &&
+           bad_palm_size.engine.init_model_bytes == 4095 &&
+           bad_palm_size.engine.last_command == 1113);
+    Fixture partial_diag;
+    partial_diag.raw_assets(4096, 4096);
+    partial_diag.files["init/payload-1001.bin"].resize(0x168);
+    reject(partial_diag);
+    assert(partial_diag.engine.init_step_valid && partial_diag.engine.init_step == 1 &&
+           partial_diag.engine.init_source == GF_INIT_LEGACY &&
+           partial_diag.engine.last_command == 1001);
+    Fixture invalid_diag;
+    invalid_diag.raw_assets(4096, 4096);
+    invalid_diag.files["init/payload-1000.bin"].clear();
+    reject(invalid_diag);
+    assert(invalid_diag.engine.init_step_valid && invalid_diag.engine.init_step == 0 &&
+           invalid_diag.engine.init_source == GF_INIT_LEGACY &&
+           invalid_diag.engine.last_command == 1000);
     Fixture cancelled;
     cancelled.raw_assets(4096, 4097);
     assert(gf_init(&cancelled.engine, [](void *ctx) {
@@ -492,12 +595,19 @@ static void synthesized_init() {
     Fixture legacy;
     legacy.legacy_total = 0x124800;
     legacy.init();
+    assert(!legacy.engine.init_step_valid);
     for (unsigned index = 2; index <= 7; ++index) {
         Fixture f;
         f.changed_total = index;
         assert(gf_init(&f.engine, nullptr, nullptr) == GF_PROTOCOL && !f.engine.ready);
         // A changed first chunk becomes inconsistent at the second chunk.
-        assert(f.commands.size() == index + ((index - 2) % 3 == 0));
+        unsigned expected_step = index + ((index - 2) % 3 == 0);
+        assert(f.commands.size() == expected_step);
+        assert(f.engine.init_step_valid && f.engine.init_step == expected_step &&
+               f.engine.init_source == GF_INIT_LEGACY &&
+               f.engine.init_chunk == (expected_step - 2) % 3 &&
+               f.engine.init_model_bytes == 0 &&
+               f.engine.init_model_total == (expected_step == index ? 0x124ff0u : 0x124ff4u));
     }
     for (unsigned index : {2u, 3u, 7u}) {
         Fixture f;
@@ -505,11 +615,19 @@ static void synthesized_init() {
         f.dirty_padding = index;
         assert(gf_init(&f.engine, nullptr, nullptr) == GF_PROTOCOL && !f.engine.ready);
         assert(f.commands.size() == index);
+        assert(f.engine.init_step_valid && f.engine.init_step == index &&
+               f.engine.init_source == GF_INIT_LEGACY &&
+               f.engine.init_chunk == (index - 2) % 3 &&
+               f.engine.init_model_total == 4096);
     }
     for (auto total : {4092u, 4097u, 0x124ff8u}) {
         Fixture f;
         f.legacy_total = total;
         assert(gf_init(&f.engine, nullptr, nullptr) == GF_PROTOCOL && f.commands.size() == 2);
+        assert(f.engine.init_step_valid && f.engine.init_step == 2 &&
+               f.engine.init_source == GF_INIT_LEGACY &&
+               f.engine.init_chunk == 0 &&
+               f.engine.init_model_total == total);
     }
 }
 

@@ -216,10 +216,30 @@ static FpCode report_gf(GfResult r, FpReply *reply) {
         case GF_IO:
         case GF_PROTOCOL:
         case GF_DEVICE:
-            snprintf(reply->message, sizeof(reply->message),
-                     "Sensor error %u (command %u, IOKit 0x%08x, SCM %d, QTEE %d, refusal %d, Goodix %u).",
-                     r, engine.last_command, (uint32_t)engine.last_io, engine.last_scm,
-                     engine.last_qtee, engine.last_refusal, engine.last_goodix);
+            if (engine.init_step_valid) {
+                const char *source = engine.init_source == GF_INIT_SYNTH ? "synth"
+                                   : engine.init_source == GF_INIT_LEGACY ? "legacy" : "none";
+                if (engine.init_step >= 2 && engine.init_step <= 7) {
+                    const char *model = engine.init_step < 5 ? "asp" : "palm";
+                    snprintf(reply->message, sizeof(reply->message),
+                             "Sensor error %u (command %u, init %u %s %s c%u %u/%u, IOKit 0x%08x, SCM %d, QTEE %d, refusal %d, Goodix %u).",
+                             r, engine.last_command, engine.init_step, source, model,
+                             engine.init_chunk, engine.init_model_bytes, engine.init_model_total,
+                             (uint32_t)engine.last_io, engine.last_scm, engine.last_qtee,
+                             engine.last_refusal, engine.last_goodix);
+                } else {
+                    snprintf(reply->message, sizeof(reply->message),
+                             "Sensor error %u (command %u, init %u %s, IOKit 0x%08x, SCM %d, QTEE %d, refusal %d, Goodix %u).",
+                             r, engine.last_command, engine.init_step, source,
+                             (uint32_t)engine.last_io, engine.last_scm, engine.last_qtee,
+                             engine.last_refusal, engine.last_goodix);
+                }
+            } else {
+                snprintf(reply->message, sizeof(reply->message),
+                         "Sensor error %u (command %u, IOKit 0x%08x, SCM %d, QTEE %d, refusal %d, Goodix %u).",
+                         r, engine.last_command, (uint32_t)engine.last_io, engine.last_scm,
+                         engine.last_qtee, engine.last_refusal, engine.last_goodix);
+            }
             return FP_UNAVAILABLE;
     }
     return FP_FAILED;

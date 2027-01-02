@@ -2,6 +2,7 @@
 // Exercise the real broker verify paths and client wire call with synthetic inputs.
 #define _GNU_SOURCE
 #include "piano_fp_db.h"
+#include <limits.h>
 #include <pthread.h>
 #include <assert.h>
 #include <stdatomic.h>
@@ -156,5 +157,47 @@ int main(void) {
     PianoFpBioRequest bio = {nonce, 71, owner};
     assert(piano_fp_arm_bio_unlock(&client, &bio) == kIOReturnBadMessageID);
     assert(!bio.challenge && !bio.fid && !bio.uid && arms == 9);
-    puts("PASS native unlock tuple, refusals, wipe, no retry, failed scans and Route B isolation");
+    // Verify report_gf() formatting for classic, init non-model, init model, and worst-case widths.
+    engine = (GfEngine){.last_command = 1113, .last_goodix = 1003};
+    reply = (FpReply){0};
+    assert(report_gf(GF_DEVICE, &reply) == FP_UNAVAILABLE);
+    assert(!strcmp(reply.message,
+                   "Sensor error 3 (command 1113, IOKit 0x00000000, SCM 0, QTEE 0, refusal 0, Goodix 1003)."));
+    engine.init_step_valid = true;
+    engine.init_step = 8;
+    engine.init_source = GF_INIT_SYNTH;
+    engine.last_command = 1005;
+    reply = (FpReply){0};
+    assert(report_gf(GF_DEVICE, &reply) == FP_UNAVAILABLE);
+    assert(!strcmp(reply.message,
+                   "Sensor error 3 (command 1005, init 8 synth, IOKit 0x00000000, SCM 0, QTEE 0, refusal 0, Goodix 1003)."));
+    engine.init_step = 3;
+    engine.init_chunk = 1;
+    engine.init_model_bytes = 308544;
+    engine.init_model_total = 308544;
+    engine.last_command = 1113;
+    reply = (FpReply){0};
+    assert(report_gf(GF_DEVICE, &reply) == FP_UNAVAILABLE);
+    assert(!strcmp(reply.message,
+                   "Sensor error 3 (command 1113, init 3 synth asp c1 308544/308544, IOKit 0x00000000, SCM 0, QTEE 0, refusal 0, Goodix 1003)."));
+    engine.init_step = 6;
+    engine.init_source = GF_INIT_LEGACY;
+    engine.init_chunk = 1;
+    engine.init_model_bytes = 0;
+    engine.init_model_total = 0x124ff4;
+    reply = (FpReply){0};
+    assert(report_gf(GF_DEVICE, &reply) == FP_UNAVAILABLE);
+    assert(!strcmp(reply.message,
+                   "Sensor error 3 (command 1113, init 6 legacy palm c1 0/1200116, IOKit 0x00000000, SCM 0, QTEE 0, refusal 0, Goodix 1003)."));
+    engine = (GfEngine){
+        .last_command = UINT32_MAX, .last_io = -1, .last_scm = INT_MIN,
+        .last_qtee = INT_MIN, .last_refusal = INT_MIN, .last_goodix = UINT32_MAX,
+        .init_model_bytes = UINT32_MAX, .init_model_total = UINT32_MAX,
+        .init_step = 7, .init_source = GF_INIT_LEGACY, .init_chunk = 2, .init_step_valid = true
+    };
+    reply = (FpReply){0};
+    assert(report_gf(GF_DEVICE, &reply) == FP_UNAVAILABLE);
+    assert(strlen(reply.message) < FP_MESSAGE_BYTES - 1 &&
+           strstr(reply.message, "Goodix 4294967295).") != NULL);
+    puts("PASS native unlock tuple, refusals, wipe, no retry, failed scans, Route B isolation and report_gf");
 }
