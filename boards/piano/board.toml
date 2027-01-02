@@ -752,6 +752,8 @@ render_reserve_mib = 1536
 disk = "/dev/sda"
 # Real LUN4 (/dev/sde, 96 entries = 3 entry sectors + 1 header sector per copy) holds boot_a (part 13).
 boot_disk = "/dev/sde"
+# Separate LUN, matching the stock sensor registry source in stock_device.py.
+persist = { disk = "/dev/sdf", number = 7, size = 33554432 }
 sector_bytes = 4096
 disk_sectors = 124552192
 last_usable_lba = 124552186

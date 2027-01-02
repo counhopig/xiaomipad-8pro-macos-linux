@@ -285,6 +285,7 @@ def protected(cfg, label, optional=False):
 
 
 def collect(action, work, prefix):
+    fingerprint = action == 'collect-fingerprint'
     probe = action in ('stock-probe', 'probe-stock')
     firmware = action in ('collect-stock', 'collect-owner')
     touch = action in ('collect-touch', 'collect-owner')
@@ -297,12 +298,18 @@ def collect(action, work, prefix):
     module('socinfo')
     need(Path('/sys/devices/soc0/soc_id').read_text().strip() == '639', 'Wrong piano SoC')
     if not probe and not firmware and not touch:
-        socinfo()
-        persist = source('persist', '/dev/sdf', 7, 32 << 20)
+        if not fingerprint:
+            socinfo()
+        persist = source('persist', **cfg['persist'])
         need(probe_fs(persist) == 'ext4', 'Unexpected persist filesystem')
         with mount(persist, work / 'persist', 'ext4') as root:
-            archive(work / 'persist.tar', collect_tree(root, False))
-    super_dev = protected(cfg, 'super', optional=not probe and not firmware and not touch)
+            if fingerprint:
+                import fp_extract
+                with fp_extract.directory(root / 'data') as fd:
+                    version = fp_extract.read(fd, fp_extract.VERSION, 4)
+            else:
+                archive(work / 'persist.tar', collect_tree(root, False))
+    super_dev = protected(cfg, 'super', optional=not probe and not firmware and not touch and not fingerprint)
     if super_dev is None:
         return
     slot = active_slot(cfg, cmdline)
@@ -311,6 +318,10 @@ def collect(action, work, prefix):
         stream.seek(32 << 10)
         check_merge(stream.read(64))
     with ExitStack() as stack:
+        if fingerprint:
+            modem = source('modem_' + slot, cfg['boot_disk'], optional=True)
+            if modem:
+                stack.enter_context(mount(modem, work / 'modem', 'vfat'))
         if probe or firmware:
             for base in ('modem', 'bluetooth'):
                 label = base + '_' + slot
@@ -334,8 +345,12 @@ def collect(action, work, prefix):
         for base, part in parts.items():
             node = stack.enter_context(mapped(stream, part, prefix + base))
             kind = probe_fs(node)
-            print(part.name, kind, *part.dm_table('super'))
+            if not fingerprint:
+                print(part.name, kind, *part.dm_table('super'))
             stack.enter_context(mount(node, work / base, kind))
+        if fingerprint:
+            fp_extract.extract(work, version)
+            return
         if touch:
             sys.path.insert(0, str(HERE.parents[2] / "boot/installer/thp-touch"))
             import calibration
@@ -436,10 +451,32 @@ def supervise(action):
                 item.replace(RUN / item.name)
 
 
+def collect_fingerprint(destination):
+    """Return counts only. A failed optional collection never aborts installation."""
+    slot = None
+    try:
+        import fp_extract
+        with (RUN.parent / 'stock.lock').open('a') as lock, tempfile.TemporaryDirectory(dir=RUN.parent) as tmp, \
+                tempfile.TemporaryFile(dir=RUN.parent) as report:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = run_worker('collect-fingerprint', tmp, 'stock-' + os.urandom(8).hex() + '-', report)
+            report.seek(0)
+            line = report.readline(16)
+            if line in (b'slot a\n', b'slot b\n'):
+                slot = chr(line[5])
+            need(result == 0 and slot, 'Incomplete collection')
+            counts = fp_extract.publish(Path(tmp), Path(destination))
+        return dict(status='ok', slot=slot, bytes=counts)
+    except Exception:
+        return dict(status='warning', slot=slot, bytes={})
+
+
 def main():
     try:
         os.umask(0o077)
-        if len(sys.argv) == 2:
+        if sys.argv[1:2] == ['collect-fingerprint'] and len(sys.argv) != 4:
+            print(json.dumps(collect_fingerprint(sys.argv[2] if len(sys.argv) == 3 else '')))
+        elif len(sys.argv) == 2:
             supervise(sys.argv[1])
         else:
             collect(sys.argv[1], Path(sys.argv[2]), sys.argv[3])
