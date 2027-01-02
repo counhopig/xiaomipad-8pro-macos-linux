@@ -48,7 +48,7 @@ def fixtures(root):
 
 
 def sandbox(work):
-    for name in ('install.sh', 'package.sh'):
+    for name in ('install.sh', 'uninstall.sh', 'package.sh'):
         code = (SOURCE / name).read_text().replace('/private/', '$root/private/')
         code = code.replace(' /etc/pam.d/sudo ', ' $root/private/etc/pam.d/sudo ')
         code = code.replace('/Library/', '$root/Library/')
@@ -280,6 +280,12 @@ def test(work, recovery=False):
     run('pam')
     run(success=True)
     assert pam.read_bytes().endswith(b'\nauth required example.so\n')
+    subprocess.run(['bash', work / 'uninstall.sh'], check=True, capture_output=True,
+                   env=dict(root=str(root), uuid_mock=UUID, failure='', owner_mode='600'))
+    assert pam.read_bytes() == b'auth required example.so\n'
+    assert not (base / 'bin').exists() and not (base / 'package').exists()
+    assert not (root / 'system.job').exists() and not (root / 'gui.job').exists()
+    assert (base / 'owner').is_file() and (base / TA).is_file()
     assert pam.with_name('screensaver_new').read_bytes() == b'unchanged'
 
 

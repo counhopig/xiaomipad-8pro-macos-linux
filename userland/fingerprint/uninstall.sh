@@ -1,5 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
+set -eu
 source "$(dirname "$0")/package.sh"
 safe /private/var/piano
 safe "$base"
