@@ -55,6 +55,8 @@ fastboot -s "$SERIAL" boot installer.img
 4. Choose clean installation only on a stock layout. The only choices are `android-macos` and `android-linux-macos`. The latter reserves empty Linux partitions. The UI says GB but computes GiB. Allocate at least 16 GiB to Android data and, if selected, at least 68 GiB to Linux (including a fixed 60 GiB root). macOS gets the remainder, at least 64 GiB. Allow 1 GiB for ESP and 8 MiB for NVRAM. Sectors must be 4096 bytes with 8 MiB partition alignment. The stock boot backup plus 560 MiB must fit strictly below the new ESP size.
 5. Choose a region (`zh_CN`, `zh_TW`, `en_US`, `en_GB`, `ja_JP` or `ko_KR`) for system language, locale and time zone independently of the UI language. The default administrator is `admin` with password `admin`. Custom usernames must match `[a-z][a-z0-9_]{0,30}` and avoid reserved names. Enter the same 1–128 character password twice, without NUL. Both choices enable automatic login. Change the default password immediately after login and turn off automatic login separately.
 6. Join an open or personal PSK/SAE Wi-Fi network with internet access. Use a printable 1–32 byte SSID and a printable 8–63 byte passphrase for personal networks. Avoid captive portals and 802.1X. Allow access to Apple restore members and decryption material. For an optional HTTP proxy, enable LAN sharing on the PC and enter its LAN address and port in the Wi-Fi screen as `host:port` (for example, `192.168.1.2:7890`). Leave it blank for a direct connection. SOCKS and proxy authentication are unsupported. Use the download and time estimates shown during the session.
+
+   **Before confirming**, review local collection. New Data assembly checks `/run/owner/fingerprint`. Only if absent does it automatically read the active-slot ROM and `persist` locally for optional Goodix files. Invalid supplied files are skipped without recollection. Missing or invalid inputs trigger a warning and installation continues without them. Data write failures can still stop installation.
 7. Review erasures, retained data and sizes. Keep power connected. Only the owner may hold for 2 seconds to start the selected UI transaction. Assistants stop at preview. A matching EFI launch can independently confirm the installer and clean the ESP.
 
 Clean installation changes the GPT, formats the ESP, persists recovery files and progress, erases data, stages downloads on `macos` and assembles APFS there, writing the store header last. Compatible interrupted downloads can be reused. The installer checks the ESP and can add the first hook to the original v4 `boot_a`, write it and verify readback. Check macOS cold boot, successful Android A startup and slot state separately.
@@ -64,6 +66,8 @@ Clean installation changes the GPT, formats the ESP, persists recovery files and
 Keep failure logs and progress. Never use recursive `chmod`. See [installer architecture](ARCHITECTURE.en.md#ram-installer).
 
 **Owner inputs**. The installer validates cached files or collects 17 files read-only from `vendor_a` and `odm_a` in `super`, plus `modem_a` and `bluetooth_a`. Known profiles include `OS3.0.303.0.WPYCNXM` and `OS4.0.6.0.XPYCN`. Later OTAs must pass [path, format and size checks](BUILD.en.md#inputs). The device’s hardware region selects the Wi-Fi board file independently of the system region in the UI. Calibration uses `persist`, SoC attributes and ROM configuration. Local installation needs a bound sensor pack or a validated live ROM archive. Use the host for conflicts. Keep stock data private.
+
+**Optional Goodix snapshot.** Exactly four flat files (`gfpia.mdt`, `fingerprint_version` of 4 bytes, `cap-s-2.bin` and `mistouch.bin`) go to `/private/var/piano/fingerprint`. That directory and `/private/var/piano` are root-owned `0711` (others can traverse only), files root `0600`. These inputs are separate from required firmware and sensors. Nothing goes to ESP, Project or public builds. No helpers are activated and no fingers enrolled. Updates preserve Data without backfilling these files.
 
 **Clock and downloads**. The installer tries to set time from the read-only PMIC RTC. If the clock is below `CLOCK_FLOOR` or a previous correction is unconfirmed, joining a network requires [two-phase HTTPS time verification](ARCHITECTURE.en.md#ram-installer). Clock sync tries `www.apple.com.cn` first. If that fails, images with embedded components try `www.apple.com` and other images try `github.com`. The installer verifies all six embedded prebuilt files locally. An incomplete or damaged bundle stops installation. Only images without the bundle fetch these files from GitHub. Fetching the ESP installer still requires GitHub. Never bypass certificate checks or delete `/run/installer/clock-unconfirmed` manually.
 
@@ -89,7 +93,7 @@ Your installed apps, files, accounts and settings live on the APFS `Data` volume
 
 ### Choosing an update route
 
-PianoStatus reads both changelogs on main and can offer a restart when the target exists. The installer checks release assets independently. Avoid Apple Software Update and never downgrade.
+PianoStatus reads both changelogs on main and can offer a restart when the target exists. The installer checks release assets independently. Avoid Apple Software Update and never downgrade. Fresh installs and each boot, even after ESP-only upgrades, disable automatic macOS checks, downloads and installation, including system data and critical security updates. [Inspect settings or opt out](FAQ.en.md#how-do-i-check-for-and-install-updates) with `/var/db/piano-allow-macos-updates`. This skips future enforcement without restoring old values.
 
 | Situation | Route |
 |---|---|
@@ -112,6 +116,8 @@ Back in Fastboot, recheck the target, generation and space. With separate approv
 **Installer refresh.** The menu switches to a verified `EFI/installer/<version>-<manifest-sha256>/{Image,initramfs.img,piano.dtb,cmdline,.installer-manifest.json}`. The four boot parts come from the image. Only the next matching EFI launch validates the pending record, confirms the generation and cleans up the old one. This can write the ESP without an OS installation. A direct Fastboot boot cannot confirm it. This Linux-type entry consumes no installed-OS attempt. If macOS pauses and the entry exists, the menu can wait there without a countdown. Automatic recovery is not guaranteed. A host bundle alone does not guarantee this entry.
 
 Existing ESP free-space gates are 128 MiB for installer refresh, 256 MiB for reinstall, 320 MiB for ordinary update and 4 MiB for staged update resume. Publishing an installer generation also requires strictly more free space than its four parts plus 4 MiB. Actual staged files and rollback copies have additional space checks.
+
+For tablet updates, even on resume, a separate check requires the peak allocation across successive writes plus 32 MiB. It counts temporary files alongside destinations until rename, conditional boot rotation, retained firmware and transaction rewrites. Keep recovery copies. This margin applies once to the peak, independently of fixed floors and host workspace sizing.
 
 ### Host update
 

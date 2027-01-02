@@ -46,7 +46,9 @@
 2. **Choose install or upgrade.** For a new install, download `installer.img` and `installer-manifest.json` from [one stable release](https://github.com/counhopig/xiaomipad-8pro-macos-linux/releases). Verify both published SHA-256 values and check board, version and image against the manifest. For an [upgrade](docs/INSTALL.en.md#upgrade), review System/Preboot, boot and ESP separately before authorizing host execution.
 3. **Review writes.** Follow [Install and recover](docs/INSTALL.en.md) for temporary boot and erase scope. Only the owner should hold for two seconds on the tablet’s final confirmation screen. The installer assembles macOS 27.3 (26C62) locally from public components, required Apple restore files and firmware read from the device. Check macOS cold boot, Android A and slot health separately.
 
-**When data is preserved** · With the same macOS build, matching system and boot hook, and no forced `System` replacement, updates primarily refresh ESP boot files and leave LUN0 layout intact. PianoStatus only announces releases. Apple Software Update is unsupported.
+After host download, a [clean tablet install](docs/INSTALL.en.md#install-on-the-tablet) with six verified embedded files skips GitHub and the menu installer even online. It still needs network access to Apple restore assets and decryption material. Keep the verified image for `fastboot boot installer.img` or later host `update-installer`. Resume and updates may need GitHub.
+
+**When data is preserved** · With the same macOS build, matching system and boot hook, and no forced `System` replacement, updates primarily refresh ESP boot files and leave LUN0 layout intact. PianoStatus only announces releases. Even with accounts preserved, [automatic macOS updates](docs/FAQ.en.md#how-do-i-check-for-and-install-updates) including critical security updates are disabled on fresh installs and at boot after ESP-only upgrades. See the FAQ for inspection and opt-out steps.
 
 [Experimental Wi-Fi OTA](docs/WIFI-OTA-DESIGN.en.md) offers strictly read-only SSH diagnostics (`write_provider=unsupported`, `can_stage=false`, `trial=NULL`). It cannot stage updates, write the ESP or boot NEXT.
 
@@ -57,7 +59,7 @@ Confirm scope before using permitted assistants such as DeepSeek, Codex or Gemin
 
 > Start at Phase 0 of the [runbook](docs/INSTALL-RUNBOOK.en.md). Report evidence and confirm the target and authorization for each device operation. Never handle private keys or bypass backups. Stop after host fresh or reinstall preview. Never confirm tablet writes on the owner’s behalf. Obtain separate update and restore approval. Preserve original records privately and share only minimal redacted excerpts.
 
-The [build guide](docs/BUILD.en.md) separates six public files, the installer and manifest, and private owner builds. Public assets omit Apple material, proprietary firmware and keys. Private bundles must match live disk geometry.
+The [build guide](docs/BUILD.en.md) separates six public files, the installer and manifest, and private owner builds. Public assets omit Apple material, proprietary firmware and keys. Private bundles must match live disk geometry. See [tablet clock and download requirements](docs/INSTALL.en.md#install-on-the-tablet).
 
 Agents and reviewers must use isolated keyless inputs. Private owner builds may automatically read and hash local key material. See [build options](docs/BUILD.en.md). `boot` and `desktop` reset after 300 seconds by default. Pass `--reset-after 0` for continuous use. `bundle` sets this internally and rejects the external option.
 
@@ -65,7 +67,7 @@ Agents and reviewers must use isolated keyless inputs. Private owner builds may 
 
 ## Hardware Support Status
 
-**v2.4.9 reference device** · Xiaomi Pad 8 Pro (`piano`, 16 GB / 512 GB, BOE `gpio100=1`). CSOT, other capacities, Global hardware and Global ROMs each need separate testing.
+**Reference device for earlier tests (v2.4.9)** · Xiaomi Pad 8 Pro (`piano`, 16 GB / 512 GB, BOE `gpio100=1`). CSOT, other capacities, Global hardware and Global ROMs each need separate testing. These historical results do not cover the v2.5.0 candidate, which awaits device testing.
 
 | Subsystem | Status | Tested scope and limits |
 |---|---|---|
@@ -73,7 +75,7 @@ Agents and reviewers must use isolated keyless inputs. Private owner builds may 
 | Display and [TurnipMetal](docs/METAL.en.md) | Tested | The keyless OS4 desktop ran at 3200×2136 and 120 Hz without underruns or faults. The 361 routine and four fault cases in 1.1.0 await tablet validation. |
 | [USB-C DisplayPort](drivers/soc/dp/README.en.md) | Experimental | Enabled by default. Three boots and display wake passed without a monitor, while external displays and full sleep/wake remain untested (see recovery below). |
 | [Iris VPU 3.5](drivers/soc/video/README.md) | Tested | VideoToolbox passed H.264 and HEVC encode/decode and AV1 decode. Retest texture cache and Core Image interoperability with TurnipMetal. |
-| [NT36532E touch and pen](drivers/board/piano/touch/README.md) | Partial | BOE supports 1–10 direct touches. Pen input defaults off with optional mouse events and unverified HID Pen support. |
+| [NT36532E touch and pen](drivers/board/piano/touch/README.md) | Partial | BOE supports 1–10 direct touches. Pen input defaults off with optional mouse events and unverified HID Pen support. SC96231 hardware is probe-only. Power arbitration and shutdown on fault are host models. Boot Hall readings and pen input do not establish wireless charging. There is no charging switch. |
 | [WCN7860 Wi-Fi](drivers/soc/wifi/Sm8750Wifi/README.md) and [Bluetooth](drivers/soc/bluetooth/README.md) | Partial | Wi-Fi connected and Bluetooth H4 registered. Pairing, audio streaming and end-to-end AirDrop remain untested. |
 | Speakers and microphones | Tested | Four FS19xx amps and VA digital microphone input work. Per-channel localization remains unverified. |
 | [WN8030 magnetic keyboard](drivers/board/piano/keyboard/README.md) | Tested | Three-slot trackpad and adjustable backlight at 50% by default with a 30-second idle timeout. |
@@ -89,7 +91,7 @@ Agents and reviewers must use isolated keyless inputs. Private owner builds may 
 
 ### Known Boundaries
 
-- **[Goodix fingerprint](docs/FAQ.en.md)** results lack proof of origin. Native Touch ID (Route C) is disabled. Route B defaults off and covers only `sudo` in the owner’s local GUI session with password fallback. It provides neither screen unlock nor SEP protection. **Never upload private files or raw diagnostics.**
+- **[Goodix fingerprint](docs/FAQ.en.md)** results lack proof of origin. [Native Touch ID](SECURITY.en.md) (Route C) defaults off. Explicit AKS receipt acceptance cannot dismiss the lock screen. Route B defaults off and covers only `sudo` in the owner’s local GUI session with password fallback. It provides neither screen unlock nor SEP protection. **Never upload private files or raw diagnostics.**
 - **Apple Account** sign-in works. App Store downloads and iCloud sync remain unverified. Without an Apple hardware SEP, Find My Mac, Activation Lock, FileVault and iCloud Advanced Data Protection (ADP) are unsupported. If administrator prompts fail after an upgrade that preserves Data, check the software SecureToken as described in the [FAQ](docs/FAQ.en.md#how-do-i-approve-a-third-party-arm64-app-with-gatekeeper).
 - **NVRAM** has no persistent hardware controller. The reserved `macos_nvram` partition provides none. `piano-persist.sh` replays only selected variables from Data.
 - **Wireless** · AirDrop transfers in 0.11.0 were upstream results. AWDL, Wi-Fi association and Bluetooth H4 registration do not establish transfers, pairing or audio on this tablet.
@@ -117,8 +119,8 @@ Change the default password immediately and disable automatic login separately. 
 - On BOE and CSOT paths, startup geometry determines QSEED4 eligibility. Both full-panel `VIG0+VIG1 → LM0+LM1` (2×1600) and 4×800 qualify. The independent `DMA4+DMA5` hardware cursor requires four mixers. Two-mixer BOE defaults to `native-gop-display-hw-cursor=0` with a WindowServer-composited cursor and direct flips.
 - [PianoPower](drivers/soc/power/README.md) seeds `piano-power-policy=1` on desktop. Public keyless builds retain 5 V, eligible 9/12 V fixed PD, QC, 9 V PPS, limits and bypass. The SC8541 pump defaults off. With `piano-power-cp=1` and source and thermal admission, standard PPS 2:1 has a 5000 mA source budget ceiling. Only Xiaomi’s 5 A → 6 A MiPPS extension requires local `mipps_keys_local.h`, a compatible adapter and successful authentication for up to 6000 mA. `piano-power-mipps=0` disables authentication.
 - Iris VPU 3.5 enables VideoToolbox by default. The 8-bit encode path supports 8K-class geometry and client-controlled low-latency rate control. Up to 16 sessions share block and throughput budgets. All kexts including platform and camera use `-Werror -Wframe-larger-than=2048` to limit individual frames. Total stack safety still needs review.
-- **Scheduling** · XNU uses the 6+2 Oryon topology and defaults background work to the six-core cluster. Turbo is limited on the first sample at or above 94°C. Charging supervision prevents idle sleep.
-- **Authentication** · Private builds with `--fingerprint-helpers` only stage tools. Activation and enrollment are separate. `piano-fp-cli doctor` checks metadata and `validate-assets.pl --report` checks 16 same-device, same-firmware files offline. Neither proves live matching.
+- **Scheduling** · XNU uses the 6+2 Oryon topology and defaults background work to the six-core cluster. Turbo is limited on the first sample at or above 94°C. Charging supervision prevents idle sleep. Cancellation before suspend does not count as a sleep cycle.
+- **Authentication** · Personal desktop builds with `--fingerprint-helpers` only stage tools. Activation and enrollment are separate. `piano-fp-cli doctor` checks metadata and `validate-assets.pl --report` checks 16 same-device, same-firmware files offline. Neither proves live matching. The optional [four-file tablet snapshot](docs/FAQ.en.md#why-is-touch-id-missing-from-system-settings-on-piano) stays on private Data and cannot satisfy the manual installer.
 - **Local credentials** · PBKDF2 verifies local passwords and `mobileactivationd` is disabled. SEP-backed `LocalPolicy`, `UIK`/`UCRT` and Device Owner Credentials are unavailable. In `acm_fastsim` mode, `aks_fv_verify_user_opts` records context credentials via `performCommandV3` only after 100,000-round PBKDF2 and bound-token verification succeed with a valid 16-byte ACM handle.
 
 </details>

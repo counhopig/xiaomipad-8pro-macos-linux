@@ -55,6 +55,8 @@ fastboot -s "$SERIAL" boot installer.img
 4. 仅在原厂布局上选择全新安装。只提供 `android-macos` 和 `android-linux-macos`，后者仅给 Linux 留空分区。界面标 GB，按 GiB 计算。Android 数据区至少 16 GiB，可选 Linux 至少 68 GiB（含固定 60 GiB 根分区），余量给 macOS（至少 64 GiB）。另留 ESP 1 GiB、NVRAM 8 MiB。要求 4096 字节扇区和 8 MiB 对齐。原厂启动备份大小加 560 MiB 必须严格小于新 ESP 容量。
 5. 选择地区（`zh_CN`、`zh_TW`、`en_US`、`en_GB`、`ja_JP`、`ko_KR`），决定系统语言、区域和时区，与安装界面语言分开。默认管理员为 `admin`，密码 `admin`。自定义用户名须符合 `[a-z][a-z0-9_]{0,30}` 且非保留名，密码 1–128 个字符、不含 NUL，两次输入一致。两种账户均启用自动登录。首次登录立即改默认密码，另行关闭自动登录。
 6. 连接可上网的开放或个人 PSK/SAE Wi-Fi。SSID 为 1–32 字节可打印字符，个人网络口令为 8–63 字节可打印字符。不要依赖门户认证或 802.1X。须能访问 Apple 恢复镜像成员及解密所需资料。如需 HTTP 代理，请在电脑上开启局域网共享，在 Wi-Fi 页面按 `host:port` 输入电脑的局域网地址和端口（如 `192.168.1.2:7890`）。留空即直连。不支持 SOCKS 或代理认证。以现场估算的下载量和耗时为准。
+
+   **确认前请注意**，新建 Data 时会检查 `/run/owner/fingerprint`。仅当目录不存在时，才自动在本机只读访问当前槽 ROM 与 `persist` 提取可选 Goodix 文件。已有输入无效时跳过，不重新采集。输入不可用或无效会告警并继续安装，Data 写入失败仍可能中止安装。
 7. 核对擦除项、保留项和容量。接好电源并保持供电。只有机主可长按 2 秒启动所选界面事务。助手止于预览。匹配的 EFI 启动可另行确认安装器并清理 ESP。
 
 全新安装会改 GPT、格式化 ESP、保存恢复文件和进度、擦除数据，在 `macos` 暂存下载并直接组装 APFS，最后写存储头。可复用匹配的中断下载。安装器会核验 ESP，首次可为原厂 v4 `boot_a` 接入引导并写入、回读。安装后分开验证 macOS 冷启动、Android A 完整启动和槽位状态。
@@ -64,6 +66,8 @@ fastboot -s "$SERIAL" boot installer.img
 失败时保存日志和进度，禁止递归 `chmod`。见[安装器架构](ARCHITECTURE.md#ram-安装器)。
 
 **本机材料**　安装器校验缓存或只读采集 `super` 中的 `vendor_a`、`odm_a` 及 `modem_a`、`bluetooth_a` 的 17 项固件。已知固件配置包括 `OS3.0.303.0.WPYCNXM` 和 `OS4.0.6.0.XPYCN`。后续 OTA 须通过[路径、格式和大小检查](BUILD.md#输入)。无线板文件按设备硬件地区选择，与界面中的系统地区无关。校准使用 `persist`、SoC 属性和 ROM 配置。本机安装需要已绑定的传感器包或经校验的实时 ROM 归档，冲突时转主机。不要上传原厂数据。
+
+**可选 Goodix 快照。** 仅四个平铺文件（`gfpia.mdt`、4 字节的 `fingerprint_version`、`cap-s-2.bin` 和 `mistouch.bin`）进入 `/private/var/piano/fingerprint`。该目录与 `/private/var/piano` 均属 root，权限 `0711`（其他人仅可穿过），文件属 root，权限 `0600`。这些文件独立于必需固件和传感器包，不进入 ESP、Project 或公开构建，不启用助手或录入指纹。升级保留 Data，不补装这些文件。
 
 **时钟和下载**　安装器尝试只读同步 PMIC RTC。若系统时间早于 `CLOCK_FLOOR` 或上次校时尚未确认，联网后须先完成[两阶段 HTTPS 校时](ARCHITECTURE.md#ram-安装器)。校时优先访问 `www.apple.com.cn`。首次请求失败后，内置组件的镜像尝试 `www.apple.com`，其他镜像尝试 `github.com`。安装器在本地校验内置的六个预构建文件，缺失或损坏即停止安装。仅未内置整套文件的镜像会从 GitHub 下载这些文件。获取 ESP 安装器仍需访问 GitHub。不要绕过证书校验或手工删除 `/run/installer/clock-unconfirmed`。
 
@@ -89,7 +93,7 @@ fastboot -s "$SERIAL" boot installer.img
 
 ### 选择升级路径
 
-PianoStatus 从 main 的双语更新日志提示版本，有对应入口时可选择重启。安装器另查发布资产。禁止使用 Apple 系统更新或降级。
+PianoStatus 从 main 的双语更新日志提示版本，有对应入口时可选择重启。安装器另查发布资产。禁止使用 Apple 系统更新或降级。新装默认设置和每次启动（含仅升级 ESP 后）都会关闭 macOS 自动检查、下载和安装，包括系统数据与关键安全更新。可按 [FAQ](FAQ.md#怎么检查和安装更新) 检查设置或用 `/var/db/piano-allow-macos-updates` 退出后续强制设置，旧值不会自动恢复。
 
 | 当前情况 | 路径 |
 |---|---|
@@ -112,6 +116,8 @@ python3 tools/install update-installer --serial "$SERIAL" \
 **安装环境。** 菜单切换到已校验的 `EFI/installer/<version>-<manifest-sha256>/{Image,initramfs.img,piano.dtb,cmdline,.installer-manifest.json}`。这四个启动部件来自镜像。下一次匹配的 EFI 启动才核验待确认记录、确认并清理旧代，期间即使未安装系统也可能写 ESP。直接 Fastboot 启动不能确认。该 Linux 类型入口不消耗已装系统尝试次数。macOS 暂停且入口可用时可停在该项等待选择，不承诺自动恢复。单有主机安装包不能保证此入口存在。
 
 已有 ESP 的预检下限为更新安装器 128 MiB、重装 256 MiB、普通更新 320 MiB、恢复已暂存更新 4 MiB。发布新安装环境时可用空间还须严格大于四个部件总大小加 4 MiB。暂存实际文件和回退副本另有容量检查。
+
+平板升级（含续作）另按顺序写入的分配峰值加 32 MiB 检查。峰值计入重命名前临时文件与旧文件共存、按条件轮换启动文件、保留固件和重写事务记录。保留恢复副本。余量仅对峰值加一次，固定门槛与主机工作区另算。
 
 ### 主机升级
 

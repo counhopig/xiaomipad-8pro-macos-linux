@@ -11,6 +11,7 @@
 - 常规 macOS bundle 组装（含预构建组件）需要下列主机。另见[实验性 aarch64 Linux 离线组装](BUILD.md#apfs-系统卷)。Gunyah 客体镜像另用临时 arm64 Linux。
 - x86_64 Linux · Python 3.12+ · Docker · KVM (rw) · file · adb · fastboot · 75 GiB (25 GiB cached disk) + 8 GiB (uncached Docker).
 - 先运行只读 `python3 tools/install preflight`，再完成[准备](INSTALL.md#准备)。`inspect` 会启动 RAM，直接使用 `--installer-image` 须独立核验摘要。禁止手刷 `installer.img`、`UniXNU.efi` 或项目镜像到 `boot_a`、`boot_b`，禁止向 UFS 裸写 `disk.img` 或临时镜像，禁止重放打印的稀疏操作。
+- 确认前核对[可选 Goodix 采集](INSTALL.md#在平板上安装)。新建 Data 优先使用已有的平铺四文件快照，仅缺目录时才读取本机 ROM 与 `persist`。输入无效则告警跳过。核对两级私有目录均为 root `0711`，文件为 root `0600`。不得写入 ESP、Project 或公开产物。
 - 主机新装与重装只预览。本机新装仅从原厂布局开始，中断事务按原计划续作。仅机主可长按 2 秒确认所选界面事务，EFI 确认可另写 ESP。助手不得代操作。主机接管时仅看主机进度。
 
 ## 硬停止条件（Hard Stops）
@@ -126,6 +127,8 @@ RAM 界面异常时先核对 ACM 是否已接管。`/run/installer-setup.log` �
 
 如需 HTTP 代理，请在电脑上开启局域网共享，在 Wi-Fi 页面按 `host:port` 输入电脑的局域网地址和端口（如 `192.168.1.2:7890`）。留空即直连。不支持 SOCKS 或代理认证。校时优先访问 `www.apple.com.cn`。首次请求失败后，内置组件的镜像尝试 `www.apple.com`，其他镜像尝试 `github.com`。安装器在本地校验内置的六个预构建文件，缺失或损坏即停止安装。仅未内置整套文件的镜像会从 GitHub 下载这些文件。
 
+**仅限平板。** 全新安装时，内置组件校验通过或可选下载无法建立连接时会跳过菜单安装器。中断后继续安装可能仍需访问 GitHub。若平板提示已跳过，继续核验 macOS 和 Android A。此时菜单中没有「安装与更新」。机主可在电脑上用 `fastboot boot installer.img` 临时启动已核验的镜像，或待 GitHub 可达后用 `update-installer` 补装。遇到 HTTP 错误、传输中断或证书、清单、SHA-256 校验错误必须停止。
+
 ```sh
 python3 tools/install inspect --serial "$SERIAL" --bundle "$BUNDLE" --work "$WORK"
 ```
@@ -144,8 +147,6 @@ python3 tools/install install --serial "$SERIAL" --bundle "$BUNDLE" --work "$WOR
 python3 tools/install install --serial "$SERIAL" --bundle "$BUNDLE" --work "$WORK" --layout "$LAYOUT" "${linux_args[@]}" --android-gib "$ANDROID_GIB" --keep-android-linux --android-backup "$WORK/backup/android"
 ```
 
-全新安装时，内置组件校验通过或可选下载无法建立连接时会跳过菜单安装器。中断后继续安装可能仍需访问 GitHub。若平板提示已跳过，继续核验 macOS 和 Android A。此时菜单中没有「安装与更新」。机主可在电脑上用 `fastboot boot installer.img` 临时启动已核验的镜像，或待 GitHub 可达后用 `update-installer` 补装。遇到 HTTP 错误、传输中断或证书、清单、SHA-256 校验错误必须停止。
-
 ### Phase 4 · 已有系统更新
 
 先按[升级](INSTALL.md#升级)选路。缺入口可单独预览 `update-installer`，不要混同系统升级。原始备份另存，升级不会验证它。以下新建私有空目录，创建失败即停。
@@ -161,6 +162,8 @@ python3 tools/install update --serial "$SERIAL" --bundle "$BUNDLE" --work "$UPDA
 **批准 `tools/install update --execute` 前检查空间。** 若预览要求替换 System，在主机执行 `df -B1 "$UPDATE_WORK"`，再对所选安装包执行 `stat -c %s "$BUNDLE/disk.sparse"`。`$UPDATE_WORK` 所在文件系统的可用字节数必须**严格大于 `disk.sparse` 的逻辑大小加上暂存、备份及文件系统元数据开销**。无法确认余量就停止。安装器先写入 `PREPARED` 才检查空间。
 
 `boot_a: unchanged` 跳过试启和刷写。重新挂接需匹配 Android v4。另核对传感器包和 `firmware/current/COMPLETE` 的 17 个长度及摘要，保留 `previous/`、`update.new/`、`update.old/`。保留 `EFI/DARWIN/BOOT.PREV.BIN` 与 `EFI/DARWIN/BOOT.PREV.ID`。轮换有条件，仅兼容且 64 位十六进制根哈希匹配才允许第 3、4 次尝试，否则两次未确认即暂停。切勿清零修复。
+
+平板升级（含续作）另按顺序写入的分配峰值加 32 MiB 检查。峰值计入重命名前临时文件与旧文件共存、按条件轮换启动文件、保留固件和重写事务记录。保留恢复副本。余量仅对峰值加一次，固定门槛与主机工作区另算。
 
 **停止并单独取得执行授权。** 核对预览、备份、供电与操作范围。保持 USB 供电，首次启动可能需 5–6 分钟。
 
@@ -184,7 +187,7 @@ python3 tools/piano-doctor.py --output "$OUT" --work-dir "$UPDATE_WORK" --collec
 
 ### Phase 6 · 冷启动与可选恢复
 
-核实 macOS 桌面、触控、Wi-Fi 和蓝牙。新 Data 无自定义配方默认 admin/admin 自动登录，平板自定义账户也默认自动登录。首次登录改密，另行关闭自动登录。启动更新保留账户。另选 Android，重复 Phase 1 的 ADB 检查。 分开记录蓝牙 H4 注册、配对和音频串流。本版实测仅覆盖注册。
+核实 macOS 桌面、触控、Wi-Fi 和蓝牙。新 Data 无自定义配方默认 admin/admin 自动登录，平板自定义账户也默认自动登录。首次登录改密，另行关闭自动登录。启动更新保留账户。另选 Android，重复 Phase 1 的 ADB 检查。 分开记录蓝牙 H4 注册、配对和音频串流。此前实测仅覆盖注册。即使保留账户，新装和仅升级 ESP 后启动时仍会关闭 [macOS 自动更新](FAQ.md#怎么检查和安装更新)，包括关键安全更新。检查和退出方法见 FAQ。
 
 恢复前复查机外原厂备份、版本匹配、OTA 完全合并及 Android A 启动。每次模式变化重新确认设备、序列号和槽位。回到已解锁的引导加载程序 Fastboot，复查成功、可启动和重试数后只读预览。
 

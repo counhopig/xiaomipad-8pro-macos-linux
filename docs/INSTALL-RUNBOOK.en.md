@@ -11,6 +11,7 @@
 - Standard macOS bundle assembly, including prebuilt bundles, requires the host below. See also [experimental offline assembly on aarch64 Linux](BUILD.en.md#apfs-volumes). Gunyah guest images use a separate disposable arm64 Linux builder.
 - x86_64 Linux · Python 3.12+ · Docker · KVM (rw) · file · adb · fastboot · 75 GiB (25 GiB cached disk) + 8 GiB (uncached Docker).
 - Run read-only `python3 tools/install preflight` first, then complete [preparation](INSTALL.en.md#preparation). `inspect` boots RAM. Independently verify the digest for direct `--installer-image`. Never manually flash `installer.img`, `UniXNU.efi` or project images to `boot_a` or `boot_b`, write raw `disk.img` or scratch images to UFS, or replay printed sparse operations.
+- Before consent, review [optional Goodix collection](INSTALL.en.md#install-on-the-tablet). New Data uses a supplied flat four-file snapshot or, only if absent, reads local ROM and `persist`. Invalid inputs warn and are skipped. Verify root `0711` on both private directories and root `0600` on files. Keep these off ESP, Project and public artifacts.
 - Host fresh and reinstall stop at preview. Local fresh starts only from stock. Resume interrupted work only as recorded. Only the owner may hold for 2 seconds to confirm the selected UI transaction. EFI confirmation may write ESP independently. Assistants must never confirm. Follow host progress only during takeover.
 
 ## Hard Stops (Non-Negotiable Invariants)
@@ -126,6 +127,8 @@ If the RAM UI stalls, first check whether ACM has taken control. Keep `/run/inst
 
 For an optional HTTP proxy, enable LAN sharing on the PC and enter its LAN address and port in the Wi-Fi screen as `host:port` (for example, `192.168.1.2:7890`). Leave it blank for a direct connection. SOCKS and proxy authentication are unsupported. Clock sync tries `www.apple.com.cn` first. If that fails, images with embedded components try `www.apple.com` and other images try `github.com`. The installer verifies all six embedded prebuilt files locally. An incomplete or damaged bundle stops installation. Only images without the bundle fetch these files from GitHub.
 
+**Tablet only.** A clean install skips the boot-menu installer when the embedded bundle verifies or when the optional download cannot connect. Resuming an interrupted install may still require GitHub. If the tablet reports a skip, continue checking macOS and Android A. Expect no “Install and update” entry. The owner can boot the verified image from a PC with `fastboot boot installer.img` or add the entry with `update-installer` once GitHub is reachable. Stop on HTTP errors, interrupted transfers or any certificate, manifest or SHA-256 error.
+
 ```sh
 python3 tools/install inspect --serial "$SERIAL" --bundle "$BUNDLE" --work "$WORK"
 ```
@@ -144,8 +147,6 @@ Keep Android/Linux reinstall
 python3 tools/install install --serial "$SERIAL" --bundle "$BUNDLE" --work "$WORK" --layout "$LAYOUT" "${linux_args[@]}" --android-gib "$ANDROID_GIB" --keep-android-linux --android-backup "$WORK/backup/android"
 ```
 
-A clean install skips the boot-menu installer when the embedded bundle verifies or when the optional download cannot connect. Resuming an interrupted install may still require GitHub. If the tablet reports a skip, continue checking macOS and Android A. Expect no “Install and update” entry. The owner can boot the verified image from a PC with `fastboot boot installer.img` or add the entry with `update-installer` once GitHub is reachable. Stop on HTTP errors, interrupted transfers or any certificate, manifest or SHA-256 error.
-
 ### Phase 4 · Existing system update
 
 Select the [upgrade route](INSTALL.en.md#upgrade) first. Preview `update-installer` separately for a missing entry. Keep the original backup separate. Update does not verify it. Create a new private empty directory below and stop if creation fails.
@@ -161,6 +162,8 @@ Review APFS, boot and ESP separately. Either System UUID or Preboot UUID changin
 **Storage gate before approving `tools/install update --execute`.** If the preview calls for System replacement, check `df -B1 "$UPDATE_WORK"` on the host and `stat -c %s "$BUNDLE/disk.sparse"` for the selected bundle. Require free bytes on the `$UPDATE_WORK` filesystem **strictly greater than the logical size of `disk.sparse` plus overhead** for staging, backups and filesystem metadata. Stop if you cannot confirm this margin. The installer writes `PREPARED` before its own space check.
 
 `boot_a: unchanged` skips trial and flash. Re-hook needs matching Android v4. Check sensor pack and 17 lengths and digests in `firmware/current/COMPLETE`. Preserve `previous/`, `update.new/` and `update.old/`. Keep `EFI/DARWIN/BOOT.PREV.BIN` and `EFI/DARWIN/BOOT.PREV.ID`. Rotation is conditional. Only compatibility with matching 64-hex root hash allows attempts 3–4. Otherwise two unconfirmed attempts pause automatic boot. Never clear attempts as a repair.
+
+For tablet updates, even on resume, a separate check requires the peak allocation across successive writes plus 32 MiB. It counts temporary files alongside destinations until rename, conditional boot rotation, retained firmware and transaction rewrites. Keep recovery copies. This margin applies once to the peak, independently of fixed floors and host workspace sizing.
 
 **Stop for separate authorization.** Review preview, backup, power and scope. Keep USB power connected. First boot can take 5–6 minutes.
 
@@ -184,7 +187,7 @@ python3 tools/piano-doctor.py --output "$OUT" --work-dir "$UPDATE_WORK" --collec
 
 ### Phase 6 · Cold boot and optional recovery
 
-Check macOS desktop, touch, Wi-Fi and Bluetooth. Fresh Data without a custom recipe uses admin/admin with automatic login. Custom tablet accounts also enable automatic login. Change the password at first login and disable automatic login separately. Boot updates preserve accounts. Select Android separately and repeat Phase 1 ADB checks. Record Bluetooth H4 registration, pairing and audio streaming separately. Only registration was verified in this release run.
+Check macOS desktop, touch, Wi-Fi and Bluetooth. Fresh Data without a custom recipe uses admin/admin with automatic login. Custom tablet accounts also enable automatic login. Change the password at first login and disable automatic login separately. Boot updates preserve accounts. Select Android separately and repeat Phase 1 ADB checks. Record Bluetooth H4 registration, pairing and audio streaming separately. Only registration was verified in the earlier release run. Even with accounts preserved, [automatic macOS updates](FAQ.en.md#how-do-i-check-for-and-install-updates) including critical security updates are disabled on fresh installs and at boot after ESP-only upgrades. See the FAQ for inspection and opt-out steps.
 
 Before restore reconfirm off-device stock backup, matching build, merged OTA and Android A boot. Recheck device, serial and slot after each mode change. Back in unlocked bootloader Fastboot verify success, bootability and retries before read-only preview.
 

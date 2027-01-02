@@ -46,7 +46,9 @@
 2. **选择安装或升级。** 新装请从[同一稳定版](https://github.com/counhopig/xiaomipad-8pro-macos-linux/releases)下载 `installer.img` 与 `installer-manifest.json`，分别核对发布的 SHA-256，再按清单核对机型、版本和镜像。已有系统先读[升级说明](docs/INSTALL.md#升级)，分别检查 System/Preboot、引导和 ESP，另行授权主机执行。
 3. **确认写入范围。** 按[安装与恢复](docs/INSTALL.md)临时启动，核对清除范围。只有机主可在平板最终确认页长按两秒启动写入。安装器用公开组件、Apple 恢复镜像所需文件和只读采集的本机固件在本地组装 macOS 27.3（26C62）。完成后分别检查 macOS 冷启动、Android A 和槽位。
 
-**保留数据的前提**　macOS 构建号不变、系统与启动钩子匹配且未强制替换 `System` 时，升级主要更新 ESP 启动文件，LUN0 布局不变。PianoStatus 仅提醒新版本，不支持 Apple 系统更新。
+主机下载后，内置六文件校验通过的[平板全新安装](docs/INSTALL.md#在平板上安装)即使联网也跳过 GitHub 和菜单安装器，仍需联网获取 Apple 恢复文件和解密材料。保留已核验镜像，用于 `fastboot boot installer.img` 或稍后在主机执行 `update-installer`。续装和升级可能需要 GitHub。
+
+**保留数据的前提**　macOS 构建号不变、系统与启动钩子匹配且未强制替换 `System` 时，升级主要更新 ESP 启动文件，LUN0 布局不变。PianoStatus 仅提醒新版本。即使保留账户，新装和仅升级 ESP 后启动时仍会关闭 [macOS 自动更新](docs/FAQ.md#怎么检查和安装更新)，包括关键安全更新。检查和退出方法见 FAQ。
 
 [实验性 Wi-Fi OTA](docs/WIFI-OTA-DESIGN.md) 仅支持只读 SSH 诊断（`write_provider=unsupported`、`can_stage=false`、`trial=NULL`），不能暂存更新、写入 ESP 或启动 NEXT。
 
@@ -57,7 +59,7 @@
 
 > 从[操作手册](docs/INSTALL-RUNBOOK.md) Phase 0 开始，每步报告依据。每次设备操作先确认目标和授权。不得接触私钥或绕过备份。主机新装和重装均在预览后停止，绝不代按平板确认。升级和恢复须分别授权。失败时保留私下原始记录，仅提供必要的脱敏片段。
 
-[构建指南](docs/BUILD.md)区分六文件公开目录、单独的安装器与清单及机主私有产物。公开件不含 Apple 资产、专有固件或密钥。私有包须匹配实际磁盘布局。
+[构建指南](docs/BUILD.md)区分六文件公开目录、单独的安装器与清单及机主私有产物。公开件不含 Apple 资产、专有固件或密钥。私有包须匹配实际磁盘布局。另见[平板校时与下载要求](docs/INSTALL.md#在平板上安装)。
 
 代理和评审仅用隔离的无密钥输入。机主私有构建可能自动读取本地密钥并计算摘要。详见[构建参数](docs/BUILD.md)。`boot` 和 `desktop` 默认 300 秒后复位，持续运行需传 `--reset-after 0`。`bundle` 内部已设置该值，拒绝外部传入。
 
@@ -65,7 +67,7 @@
 
 ## 硬件支持状态
 
-**v2.4.9 参考机型**　小米平板 8 Pro（`piano`，16 GB / 512 GB，BOE `gpio100=1`）。CSOT、其他容量、国际版硬件和 Global ROM 均需单独验证。
+**既往测试参考机型（v2.4.9）**　小米平板 8 Pro（`piano`，16 GB / 512 GB，BOE `gpio100=1`）。CSOT、其他容量、国际版硬件和 Global ROM 均需单独验证。下表沿用既有测试结果，v2.5.0 候选版仍待实机验证。
 
 | 子系统 | 状态 | 实测范围与限制 |
 |---|---|---|
@@ -73,7 +75,7 @@
 | 显示与 [TurnipMetal](docs/METAL.md) | 实测 | 无密钥 OS4 桌面在 3200×2136、120 Hz 下无欠载或故障。1.1.0 的 361 项常规测试和 4 项故障测试待实机验证。 |
 | [USB-C DisplayPort](drivers/soc/dp/README.md) | 实验 | 默认开启，仅验证未接显示器时连续三次启动及息屏唤醒。外显和整机睡眠唤醒待测，停用方法见表下。 |
 | [Iris VPU 3.5](drivers/soc/video/README.md) | 实测 | VideoToolbox 已验证 H.264、HEVC 编解码和 AV1 解码。与 TurnipMetal 的纹理缓存及 Core Image 互操作待复测。 |
-| [NT36532E 触控与笔](drivers/board/piano/touch/README.md) | 部分 | BOE 支持 1–10 指直接触控。笔默认关闭，可选鼠标事件，完整 HID Pen 待测。 |
+| [NT36532E 触控与笔](drivers/board/piano/touch/README.md) | 部分 | BOE 支持 1–10 指直接触控。笔默认关闭，可选鼠标事件，完整 HID Pen 待测。SC96231 硬件仅探测。供电仲裁与故障关断仅在主机建模。启动时的霍尔读数和笔输入均不能证明无线充电可用，也没有充电开关。 |
 | [WCN7860 Wi-Fi](drivers/soc/wifi/Sm8750Wifi/README.md) 与[蓝牙](drivers/soc/bluetooth/README.md) | 部分 | Wi-Fi 已连接，蓝牙 H4 已注册。配对、音频和 AirDrop 端到端传输待测。 |
 | 扬声器与麦克风 | 实测 | 四路 FS19xx 功放和 VA 数字麦克风可用，逐声道定位待验。 |
 | [WN8030 磁吸键盘](drivers/board/piano/keyboard/README.md) | 实测 | 支持三点触控板，背光默认 50%，空闲 30 秒熄灭。 |
@@ -89,7 +91,7 @@
 
 ### 已知边界
 
-- **[Goodix 指纹](docs/FAQ.md)** 的匹配来源无法认证。原生 Touch ID（Route C）已禁用。Route B 默认关闭，仅支持机主本地图形会话的 `sudo`，保留密码回退，不能解锁屏幕，也没有 SEP 保护。**切勿上传私有文件或原始诊断。**
+- **[Goodix 指纹](docs/FAQ.md)** 的匹配来源无法认证。[原生 Touch ID](SECURITY.md)（Route C）默认关闭，显式请求获 AKS 接受也不会解除图形锁屏。Route B 默认关闭，仅支持机主本地图形会话的 `sudo`，保留密码回退，不能解锁屏幕，也没有 SEP 保护。**切勿上传私有文件或原始诊断。**
 - **Apple 账户** 可基础登录，App Store 下载与 iCloud 同步待验。没有 Apple 硬件 SEP，不支持查找我的 Mac、激活锁、FileVault 或 iCloud 高级数据保护（ADP）。保留旧 Data 卷升级后，若管理员密码验证失败，请按[常见问题](docs/FAQ.md#如何通过-gatekeeper-的仍要打开批准第三方-arm64-应用)检查软件 SecureToken。
 - **NVRAM** 没有持久硬件控制器，预留的 `macos_nvram` 也不提供此能力。`piano-persist.sh` 仅从 Data 回放部分变量。
 - **无线互联**　0.11.0 的 AirDrop 记录来自上游。AWDL、Wi-Fi 连接和蓝牙 H4 注册均不能证明本机传输、配对或音频可用。
@@ -117,8 +119,8 @@
 - BOE 和 CSOT 路径均按启动几何判断 QSEED4 资格，全屏 `VIG0+VIG1 → LM0+LM1`（2×1600）和 4×800 均可。`DMA4+DMA5` 独立硬件光标另需四个混合器。双混合器 BOE 默认 `native-gop-display-hw-cursor=0`，WindowServer 合成光标，仍可直接翻页。
 - [PianoPower](drivers/soc/power/README.md) 桌面默认 `piano-power-policy=1`。公开无密钥版保留 5 V、符合条件的 9/12 V 固定 PD、QC、9 V PPS、充电上限和旁路。SC8541 电荷泵默认关闭。显式开启 `piano-power-cp=1` 且通过电源与温控检查后，标准 PPS 2:1 电源预算上限为 5000 mA。仅小米 MiPPS 5 A → 6 A 扩展需本地 `mipps_keys_local.h`、兼容适配器和认证成功，上限 6000 mA。`piano-power-mipps=0` 可禁认证。
 - Iris VPU 3.5 默认启用 VideoToolbox。8 位编码支持 8K 级尺寸和客户端低延迟码率控制。最多 16 路共享宏块与吞吐预算。所有 kext（含平台及相机）以 `-Werror -Wframe-larger-than=2048` 限制单帧，不能保证整个调用栈安全。
-- **调度**　XNU 按 6+2 Oryon 拓扑调度，后台任务默认限于六核簇。首次采样达到 94°C 即限制睿频，充电监管期间阻止空闲睡眠。
-- **认证**　个人构建的 `--fingerprint-helpers` 只暂存工具，启用与录入另行操作。`piano-fp-cli doctor` 仅查元数据，`validate-assets.pl --report` 离线检查同机同固件的 16 个文件，均不能证明实时匹配。
+- **调度**　XNU 按 6+2 Oryon 拓扑调度，后台任务默认限于六核簇。首次采样达到 94°C 即限制睿频，充电监管期间阻止空闲睡眠。挂起前取消不算完成睡眠周期。
+- **认证**　个人桌面构建的 `--fingerprint-helpers` 只暂存工具，启用与录入另行操作。`piano-fp-cli doctor` 仅查元数据，`validate-assets.pl --report` 离线检查同机同固件的 16 个文件，均不能证明实时匹配。可选的[平板四文件快照](docs/FAQ.md#为什么-piano-的系统设置里没有触控-id)仅存入私有 Data，不能用于手动安装。
 - **本地凭据**　PBKDF2 校验本地密码，`mobileactivationd` 已停用。设备缺少 SEP 支持的 `LocalPolicy`、`UIK`/`UCRT` 和设备所有者凭据。`acm_fastsim` 模式下，仅当 `aks_fv_verify_user_opts` 完成 100,000 轮 PBKDF2 密码与绑定令牌校验且携带合法 16 字节 ACM 句柄时，才经 `performCommandV3` 记录上下文凭据。
 
 </details>

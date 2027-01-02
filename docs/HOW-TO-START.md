@@ -10,7 +10,7 @@
 ## 从平板开始
 
 1. 在主机先运行只读 `python3 tools/install preflight`，再完成[准备](INSTALL.md#准备)。`OK-BACKUP-VERIFIED` 只核对 `gpt.bin` 摘要和 A 槽三镜像大小及摘要。另核对原始 `table.txt` 的 SHA-256 和来源。没有一键备份命令，不能指望稍后写入 ESP 的副本。
-2. 禁止手刷 `installer.img`、`UniXNU.efi` 或项目镜像到 `boot_a`、`boot_b`，禁止向 UFS 裸写 `disk.img` 或临时镜像，禁止重放计划中的稀疏写入。按[平板安装](INSTALL.md#在平板上安装)核验发布文件后才可从 RAM 启动。只有机主能长按 2 秒批准所选界面事务，EFI 确认可另写 ESP。
+2. 禁止手刷 `installer.img`、`UniXNU.efi` 或项目镜像到 `boot_a`、`boot_b`，禁止向 UFS 裸写 `disk.img` 或临时镜像，禁止重放计划中的稀疏写入。按[平板安装](INSTALL.md#在平板上安装)核验发布文件后才可从 RAM 启动。只有机主能长按 2 秒批准所选界面事务，EFI 确认可另写 ESP。主机下载后，内置六文件校验通过的[平板全新安装](INSTALL.md#在平板上安装)即使联网也跳过 GitHub 和菜单安装器，仍需联网获取 Apple 恢复文件和解密材料。保留已核验镜像，用于 `fastboot boot installer.img` 或稍后在主机执行 `update-installer`。续装和升级可能需要 GitHub。
 3. 已安装时按[升级](INSTALL.md#升级)选择路径。缺菜单项可用主机 `update-installer`。主机新装和重装只预览，见[操作清单](INSTALL-RUNBOOK.md)。保留 Linux 必须使用 `android-linux-macos`、原 `--android-gib` 和 `--linux-gib`、对应 bundle 及重装参数 `--keep-android-linux`。边界不符就停，不能去掉保留参数。
 
 ---
@@ -68,7 +68,7 @@ Apple 账户已可登录，但不支持「查找我的 Mac」、FileVault 或 iC
 - **切换系统**　在 UniXNU 倒计时内选 Android 只影响下一次启动。PianoStatus 确认后可请求 Android A 或 Fastboot。取消系统重启或重启报错后重开面板，若「下次启动」仍有目标，点「取消」并复核。即时失败时的回滚也可能失败。
 - 独立 `boot` 和 `desktop` 默认 300 秒复位。bundle 内部用 `--reset-after 0`，仍有 180 秒 WindowServer 保护。
 - PianoStatus 可提示新版本，有更新入口时可选择重启。安装器另行核验发布文件。
-- **交互测试**　打开 `/Applications/HardwareDiag.app`。逐项测试触控和按键、显示、左右声道、麦克风录音回放及 Wi-Fi 和 BLE 扫描。HardwareDiag 启动时请求蓝牙权限。手写笔霍尔值来自启动时的探测。蓝牙服务已注册只表示驱动可见，配对与连接还需实测。
+- **交互测试**　打开 `/Applications/HardwareDiag.app`。逐项测试触控和按键、显示、左右声道、麦克风录音回放及 Wi-Fi 和 BLE 扫描。HardwareDiag 启动时请求蓝牙权限。手写笔霍尔值来自启动时的探测。蓝牙服务已注册只表示驱动可见，配对与连接还需实测。SC96231 硬件仅探测。供电仲裁与故障关断仅在主机建模。启动时的霍尔读数和笔输入均不能证明无线充电可用，也没有充电开关。
 - **命令行与报告**　`hardware-diag` 输出设备快照，`--json` 输出 JSON，`--bench` 加测 Metal 数据拷贝和 64 MiB 临时文件读写。桌面导出的快照不含录音、按键日志和附近设备清单，分享前仍请检查。 即使退出码为 0，也要检查 `hardware-diag --json --bench` 输出中的 `metal_test` 和 `storage_bench`。
 - **Wi-Fi 省电**　默认 `sm8750-wifi-ps=1`。用 `sysctl machdep.sm8750_wifi_ps` 查看运行时设置。
 

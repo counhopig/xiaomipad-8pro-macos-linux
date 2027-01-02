@@ -60,7 +60,7 @@ python3 tools/installer-build --inputs "$INSTALLER_INPUTS" --output "$INSTALLER_
 
 The `tools/build installer` wrapper also forwards `--prebuilt-sums`. Only direct invocation accepts positive `--session-seconds` (default 900 for the host recovery deadline). Check the pinned kernel and DTB, v2 layout, AVB padding, initrd digest, XZ and nested archive inventory. Content checks cannot establish authorship or distribution rights. Review applicable notices, licenses and corresponding source obligations for each item.
 
-The release build verifies all six files in `DIST` and embeds them read-only under `/opt/installer/prebuilt/`. The tablet rechecks them against `/opt/installer/prebuilt.sha256` and the release identity before use. A normal `bundle` builds its installer without that argument. In its absence the tablet resolves the exact release and checks the API digest of the sums file. Both paths verify manifest and archive identity. Installer provisioning still requires GitHub metadata, a canonical three-part version tag, matching URLs and independent API digests for the image and installer manifest. Plan for network access.
+The release build verifies all six files in `DIST` and embeds them read-only under `/opt/installer/prebuilt/`. The tablet rechecks them against `/opt/installer/prebuilt.sha256` and the release identity before use. A normal `bundle` builds its installer without that argument. In its absence the tablet resolves the exact release and checks the API digest of the sums file. Both paths verify manifest and archive identity. Invalid embedded sets stop installation. After host acquisition, a [verified embedded fresh install](INSTALL.en.md#install-on-the-tablet) skips GitHub and the ESP installer even online. Apple restore assets and decryption material still require network access. Resume and updates may need GitHub. Fetching the menu installer requires GitHub metadata, a canonical three-part version tag, matching URLs and independent API digests for the image and installer manifest. Plan for network access.
 
 Regenerate all eight assets at the final commit if merging changes it. Check tag, version, full revision, unique names, URLs, digests and the four boot parts. Repeat fresh private assembly and the published tablet flow. The installer automatically discovers stable releases only. Coordinate asset availability with both changelogs because PianoStatus reads them directly from main.
 
@@ -99,7 +99,7 @@ The results are `boot-persistent.img`, the system disk `desktop/volumes/disk.img
 
 The default profile logs in automatically to the default account (see the [FAQ](FAQ.en.md#what-are-the-default-account-and-password)) and skips Setup Assistant, so the tablet starts straight into the desktop. To supply account options or additional files, pass `--recipe /path/to/private.toml`. The output contains account data and locally assembled Apple and vendor components. Keep it private. The build creates files on the host and performs no device operations.
 
-Only a personal `tools/build desktop` for `piano` accepts `--fingerprint-helpers`. It adds optional userspace utilities such as `piano-fp-cli`. Public mode, `bundle` and other targets reject it. The option controls neither the `PianoFingerprint` kext nor MiPPS key selection.
+Only a personal `tools/build desktop` for `piano` accepts `--fingerprint-helpers`. It adds optional userspace utilities such as `piano-fp-cli`. Public mode, `bundle` and other targets reject it. The option controls neither the `PianoFingerprint` kext nor MiPPS key selection. Staging does not enable authentication. The [16-file manual installer](FAQ.en.md#why-is-touch-id-missing-from-system-settings-on-piano) cannot use the four-file private Data snapshot.
 
 ## Load the desktop from the ESP
 
@@ -157,8 +157,6 @@ For an offline RAM installer also stage `linux-sm8750-e8702034.tar.gz`, the full
 Use the [installer module checklist](../pins/README.en.md) to recount paths and verify dependencies and symbol imports on the final `installer.img`.
 
 `tools/installer-build` sets `CLOCK_FLOOR` in `/etc/installer-board` to the later of the commit timestamp and 2026-01-01 UTC, using the latter when Git time is unavailable. The image uses `clk_ignore_unused pd_ignore_unused regulator_ignore_unused` to retain clocks, power domains and supplies through display handover. See [RAM installer startup and clock checks](ARCHITECTURE.en.md#ram-installer).
-
-`tools/installer-build` stamps the first 12 hex digits of the full commit into `/etc/installer-board`. `/init` exports `PROJECT_REVISION`. Runtime prefers the nonempty environment value, then `commit` in `release-identity.json` under `ROOT.parent` (12–40 hex digits, first 12 lowercased), then `git`. The packaged installer resolves the short revision offline without a Git checkout. Check project `VERSION`, short revision, full commit and Apple build `26C62` separately. Online installation still downloads release and Apple assets.
 
 ### Apple SDKs on Linux
 
@@ -306,6 +304,8 @@ At 200% the backing buffer matches the physical panel. [desktop.py](../tools/bui
 ## Version identity
 
 The root `VERSION` file and the Git revision at build time identify a build. See [version checks](FAQ.en.md#how-to-check-the-version). Check the Apple build separately with `sw_vers -buildVersion` (26C62). For a stable build, check that `CFBundleVersion`, `CFBundleShortVersionString`, project kext compatibility and in-project dependency versions all match the checked-out root `VERSION` file. Only pre-release builds need XNU stage suffixes.
+
+`tools/installer-build` stamps the first 12 hex digits of the full commit into `/etc/installer-board`. `/init` exports `PROJECT_REVISION`. Runtime prefers the nonempty environment value, then `commit` in `release-identity.json` under `ROOT.parent` (12–40 hex digits, first 12 lowercased), then `git`. The packaged installer resolves the short revision offline without a Git checkout.
 
 `boot-products/current` → `boot-products/<build-id>/`. REVISION, JSON VERSION, BUILD-MANIFEST.json, format-2 install.json. SHA256SUMS is optional. Verification covers listed files, excluding install.json itself, extras and source provenance.
 

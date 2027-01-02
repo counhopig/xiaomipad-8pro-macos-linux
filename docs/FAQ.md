@@ -10,15 +10,21 @@
 
 ## 为什么 Piano 的系统设置里没有触控 ID？
 
-在 macOS 26C62 上，原生系统设置的 `device.touchID` 与 AKS、ACM 之间的接口约定尚未验证，也无法验证 Goodix QTEE 匹配结果的真实来源。因此原生触控 ID（Route C）保持停用。Piano 不会伪造系统设置，也不会为此改动 FileVault、查找（Find My）、ADP 或 SecureToken。
+在 macOS 26C62 上，原生系统设置的 `device.touchID` 与 AKS、ACM 之间的接口约定尚未验证，也无法验证 Goodix QTEE 匹配结果的真实来源。原生触控 ID（Route C）默认关闭。Piano 不会伪造系统设置，也不会为此改动 FileVault、查找（Find My）、ADP 或 SecureToken。
 
 这里介绍的实验性 Route B 仅用于所有者在本机图形会话中执行的 `sudo`（例如在终端中），仍可回退到密码。驱动默认关闭（未指定 `piano-fp` 或设为 `piano-fp=0`）。如需试用，请编辑 `EFI/UniXNU/unixnu.toml` 中 `id = "macos"` 的启动项。在原有 `args` 引号内保留其他参数，确保只有一个 `piano-fp=1`。仅当没有该键时才添加 `args = "piano-fp=1"`。修改或移除该参数后需重启。
 
-Goodix 需[机主单独配置](../userland/fingerprint/README.md)代理、私有文件、PAM、录入和 `sudo-on`。PianoStatus 检查 ABI 和辅助程序安全性，再读取摘要中的录入数量和 sudo 状态，不代表现场匹配成功。已配置的个人设备以机主身份单独运行 `/private/var/piano/fingerprint/bin/piano-fp-cli doctor`，读取状态，禁用时也可能返回 0。
+Route B 需[机主单独配置](../userland/fingerprint/README.md)代理、私有文件、PAM、录入和 `sudo-on`。PianoStatus 检查 ABI 和辅助程序安全性，再读取摘要中的录入数量和 sudo 状态，不代表现场匹配成功。已配置的个人设备以机主身份单独运行 `/private/var/piano/fingerprint/bin/piano-fp-cli doctor`，读取状态，禁用时也可能返回 0。
 
-请准备来自同一设备和固件的 16 个私有文件。如果已备好完整 TA（`firmware/gfpia.mdt`）和 `persist/data/fingerprint_version`，还需 14 个文件，包括 4 个 `init/payload-{1000,1001,1005,1014}.bin`、6 个 `init/payload-1113-{asp,palm}-{0,1,2}.bin` 和 4 个 `data/vendor_de/0/fpdata/{gf_calibration,gf_fdt_base,gf_module_info_0,gf_otp_info}.so`。运行 `perl userland/fingerprint/validate-assets.pl --report /path/to/assets` 可离线只读检查全部 16 个路径。
+**两种私有布局。** [平板新建 Data](INSTALL.md#在平板上安装) 可暂存四个平铺文件（`gfpia.mdt`、4 字节的 `fingerprint_version`、`cap-s-2.bin` 和 `mistouch.bin`）。仅当旧版初始化包全部缺失时，运行时才从两个模型合成十个包。手动 `install.sh` 与 `validate-assets.pl --report` 均要求同机同固件的 [16 个分层文件](../userland/fingerprint/README.md#build-and-provision)，平铺文件不能补缺或通过手动校验。助手由个人桌面构建另行暂存。暂存和校验均不能证明匹配成功。
 
-安装器仅接受 `none` 或 `sudo`，无法启用指纹解锁屏幕。每次录入、重命名、删除指纹或更改策略时，代理服务都会通过 OpenDirectory 验证本机所有者的密码。
+手动安装脚本仅接受 `none` 或 `sudo`。每次录入、重命名、删除指纹或更改策略时，代理服务都会通过 OpenDirectory 验证本机所有者的密码。
+
+**Route C。** 仅同时设置 `piano-fp=1 piano-fp-native=1` 才发布 `/arm-io/mesa` 并启用内核接口。用非空密码解锁后须在 30 秒内完成一次录入与保存。“Fingerprint saved. Native unlock unavailable.” 表示已保存但未绑定。已有授权绑定、机主图形会话已锁定且代理正在上报状态时，`piano-fp-cli bio-unlock` 或 `piano_lock_agent --bio-unlock` 可请求[一次匹配](../userland/fingerprint/README.md#trust-and-limits)。成功仅表示 AKS 在 10 秒内接受了单次收据，令牌最长有效 30 秒。普通 verify 和 sudo 均不会触发。无自动扫描、ACM 或登录桥接、图形解锁、SEP 保护或 KeyMint MAC 校验。
+
+[/options 绑定](../SECURITY.md)最多保存十组 UID 与指纹 ID，用 `InstallationSecret` 认证。Data 回放无硬件防回滚保护。每次重启后首次解锁须用密码。删除或覆盖前先撤销绑定，操作失败也不恢复。应在功能开启时删除录入，避免残留过期绑定。卸载保留状态，原生与驱动参数须分别移除。重启持久性及实际认证仍待实机验证。
+
+**实验性熄屏唤醒。** 在同一 `args` 中保留 `piano-fp=1`，设置 `sm8750-sleep=1 sm8750-sleep-fp-gpio=85`，将 `0x20` 位并入 `sm8750-sleep-wake`。只替换一次掩码，保留其他唤醒源（默认 `0x3` 改为 `sm8750-sleep-wake=0x23`），然后重启。恢复时还原旧掩码并移除 GPIO 参数，再重启。须开盖、传感器已供电就绪，且客户端与控制器均活跃。唤醒不扫描、不认证，也无需原生解锁，尚待实机验证。
 
 ## 会清空数据吗，能装回 Android 吗
 
@@ -32,6 +38,8 @@ Goodix 需[机主单独配置](../userland/fingerprint/README.md)代理、私有
 
 有配套正式版时，机主可核验安装器镜像和清单，在平板联网组装。也可在 Linux 主机核验[六文件公开目录](BUILD.md#option-a-公开组件)后私下组装，或从源码构建。公开件不含 Apple 资产、专有固件或私钥。链接后的内核集合、`BOOT.BIN`、系统盘与完整安装包不得分发。常规主机组装（含预构建组件）需要 x86_64 Linux 和可读写 KVM。例外见[实验性 aarch64 Linux 离线组装](BUILD.md#apfs-系统卷)。Mac Fastboot 支持不代表 Apple Silicon 可构建。
 
+主机下载后，内置六文件校验通过的[平板全新安装](INSTALL.md#在平板上安装)即使联网也跳过 GitHub 和菜单安装器，仍需联网获取 Apple 恢复文件和解密材料。保留已核验镜像，用于 `fastboot boot installer.img` 或稍后在主机执行 `update-installer`。续装和升级可能需要 GitHub。
+
 - 仓库不提供 Apple 专有的恢复镜像、SDK、KDK 镜像或系统二进制文件。请按 Apple 许可自行获取。仓库包含开源 XNU 补丁和 12 份 IONetworkingFamily 头文件（APSL-1.1），来源与许可见 [NOTICE](../NOTICE)。
 - 私有内核集合将 GPL-2.0-only 的 Linux 驱动与 APSL-2.0 的 XNU、Apple 自有内核扩展链接在一起。该组合不可再分发。具体文件见 [NOTICE](../NOTICE)。
 - 安装包不包含单机身份（安装时按机生成），内存表在每次开机时从实时 ABL 设备树动态计算（见[目标平板的内存表](BUILD.md#目标平板的内存表)）。
@@ -40,7 +48,7 @@ Goodix 需[机主单独配置](../userland/fingerprint/README.md)代理、私有
 
 ## 能用 App Store 和 iCloud 吗
 
-基础 Apple 账户登录可用（App Store 下载与 iCloud 同步仍待验），但以下依赖 SEP 的功能仍不受支持：**查找我的 Mac 开关**、激活锁（`mobileactivationd` 已停用）、FileVault 和 iCloud 高级数据保护（ADP）。小米平板 8 Pro 上在有效 `EFI/DARWIN/IDENTITY.BIN` 环境下已实测通过基础登录（登录确认本地密码时请勿在系统设置弹窗中途切换窗口，以免嵌套远程视图丢失键盘焦点）。请保留本地备份。本地密码由 `KeyStoreStandIn::fvVerify` 使用真正的 PBKDF2 校验。`piano` 没有 Apple 硬件 SEP，无法提供由 SEP 支持的 `LocalPolicy`、`UIK`/`UCRT` 或设备所有者凭据。没有持久硬件 NVRAM 控制器，预留的 `macos_nvram` 也不提供此能力。`piano-persist.sh` 仅从 Data 回放部分变量。
+基础 Apple 账户登录可用（App Store 下载与 iCloud 同步仍待验），但以下依赖 SEP 的功能仍不受支持：**查找我的 Mac 开关**、激活锁（`mobileactivationd` 已停用）、FileVault 和 iCloud 高级数据保护（ADP）。小米平板 8 Pro 上在有效 `EFI/DARWIN/IDENTITY.BIN` 环境下已实测通过基础登录（登录确认本地密码时请勿在系统设置弹窗中途切换窗口，以免嵌套远程视图丢失键盘焦点）。请保留本地备份。本地密码由 `KeyStoreStandIn::fvVerify` 使用真正的 PBKDF2 校验。`piano` 没有 Apple 硬件 SEP，无法提供由 SEP 支持的 `LocalPolicy`、`UIK`/`UCRT` 或设备所有者凭据。没有持久硬件 NVRAM 控制器，预留的 `macos_nvram` 也不提供此能力。`piano-persist.sh` 仅从 Data 回放部分变量。其中可包括 `sm8750-keystore-fp-bindings`。
 
 ## 如何通过 Gatekeeper 的“仍要打开”批准第三方 arm64 应用？
 
@@ -98,7 +106,7 @@ grep -E 'SMShoveStep|systemmigrationd' /var/log/install.log | tail -n 200
 保留 ESP 的 `EFI/DARWIN/setup/`、`EFI/DARWIN/UPDATE.TXN` 和 `EFI/piano-installer/backup/`，以及主机原工作目录、升级目录和日志。平板仅按界面给出的原模式、布局和地区继续。不要手改事务文件或用旧 `resume` 续跑升级。
 
 - 若主机接管、触控不可用或停在只读提示，先检查 USB 和操作进度。写入期间或存在 `/run/installer-hold` 时不得强制重启。安全返回 Fastboot 后再按[准备](INSTALL.md#准备)检查。
-- **能扫描 Wi-Fi 却无法下载**　确认 DHCP、DNS 正常且 GitHub 无需门户跳转。原厂 RTC 可能停在 1970 年。安装器会[分两次校验 HTTPS 时间](ARCHITECTURE.md#ram-安装器)，第二次必须通过完整 TLS 检查。保留未确认标记并重试连接。实测样机已由 RTC 同步，未实测从 1970 年开始的 Wi-Fi 发布下载。
+- **能扫描 Wi-Fi 却无法下载**　检查 DHCP、DNS 及 Apple 恢复文件与解密材料是否可达，避免门户跳转。校时 HEAD 先试 `www.apple.com.cn`，失败后内置组件版试 `www.apple.com`，其他版试 `github.com`。未内置组件、补装菜单或升级时再检查 GitHub。内置组件损坏会停止安装。原厂 RTC 可能停在 1970 年。安装器会[分两次校验 HTTPS 时间](ARCHITECTURE.md#ram-安装器)，第二次必须通过完整 TLS 检查。保留未确认标记并重试连接。实测样机已由 RTC 同步，未实测从 1970 年开始的 Wi-Fi 发布下载。
 - 不确定停在哪一步时先做只读预检。`inspect` 会启动 RAM，见[平板开不了机](INSTALL.md#平板开不了机)。
 - **安装中断**：保存工作目录和日志，先看[恢复步骤](INSTALL.md#安装中途停下)。
 - 禁止递归 `chmod`。意外进入 Android 时查槽位成功和重试数，与[启动保护](ARCHITECTURE.md)分开。保留 `EFI/DARWIN/BOOT.PREV.BIN` 和 `EFI/DARWIN/BOOT.PREV.ID`、完整固件（含 `previous/`、`update.new/`、`update.old/`）。轮换有条件，仅兼容且 64 位十六进制根哈希匹配才允许第 3、4 次尝试，否则两次未确认即暂停。禁止清零修复。
@@ -123,7 +131,7 @@ grep -E 'SMShoveStep|systemmigrationd' /var/log/install.log | tail -n 200
 
 **实验性 USB-C DisplayPort** 默认开启。影响启动时**先拔掉扩展坞或转接器**再正常启动。仅经授权并备份 `EFI/UniXNU/unixnu.toml` 原件后，在 `id = "macos"` 入口保留所有其他参数，将唯一的 `args` 值内的 DP 参数替换或补成恰好一个 `sm8750-dp=0`。仅缺键时新增 `args = "sm8750-dp=0"`。此方法待实测。保持 KC 与 Project 配套。
 
-显示器睡眠唤醒不证明整机睡眠或外显可用。入睡至少 45 秒后处于稳定 DarkWake 时，新电源键、开盖或实体键盘输入仍可触发完全唤醒。充电监督期间阻止空闲睡眠。CPU 首次采样达到 94°C 即限制睿频。
+显示器睡眠唤醒不证明整机睡眠或外显可用。入睡至少 45 秒后处于稳定 DarkWake 时，新电源键、开盖或实体键盘输入仍可触发完全唤醒。充电监督期间阻止空闲睡眠。CPU 首次采样达到 94°C 即限制睿频。[GPIO85 唤醒](FAQ.md#为什么-piano-的系统设置里没有触控-id)和挂起前取消均不算完成睡眠测试。
 
 `PianoBacklight` 将零亮度请求限制在 `piano` 最低可见亮度。TurnipMetal 的 memoryless 缓冲池保留空闲缓冲区 15 秒，内存紧张时清空。显示唤醒后重新学习失效的矩阵基线，避免残留按压帧造成误触（#34）。手写笔扫描默认关闭（`piano-touch-stylus=0`）。在 BOE 面板上，启用扫描且手写笔服务运行时，驱动可发送鼠标事件。完整的原生 HID Pen 支持仍待实机验证。
 
