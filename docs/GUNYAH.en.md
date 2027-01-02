@@ -44,9 +44,17 @@ Replace `--console` with `--raw-console` only when stdin and stdout share the sa
 
 Unprivileged `gh-nat` provides user-mode IPv4 DHCP, UDP, DNS and TCP NAT and supplies `--net-fd` automatically. There is no `--net` flag. Each `--forward host_port:guest_port` listens for TCP on `127.0.0.1` only. Omit the address. Use up to 16 rules with ports 1–65535 and distinct host ports. There is no raw host bridge or virtio-fs folder sharing.
 
-In another macOS terminal run `ssh -p 2222 dev@127.0.0.1`. Compare the Ed25519 fingerprint with the guest console before accepting the host key. SSH allows only `dev` with public-key authentication. Passwords and root SSH login are disabled.
+In another macOS terminal run `ssh -p 2222 dev@127.0.0.1`. Compare the Ed25519 fingerprint with the guest console before accepting the host key. By default SSH allows only `dev` with public-key authentication. Passwords and root SSH login are disabled.
 
 With `--docker`, OpenRC starts rootful Docker with `overlay2` on ext4, unified cgroup2 (`cgroupfs`) and `iptables-nft`. The daemon listens only on the guest’s `/var/run/docker.sock`. The builder grants no Docker access to `dev`. If you already have guest administrator access, run `piano-docker-check` to verify the configuration.
+
+For optional Docker access from macOS, add `--docker-ssh-pubkey docker.pub` alongside `--docker` when building the image. Supply a separate single-line Ed25519 public key. Keep the private key on the Mac and load it into your SSH agent. Launch `gh-linux` through `gh-nat --forward 2222:22` as above and verify the host fingerprint first.
+
+Only this option creates `docker-ssh`. SSH accepts only public keys and forces `/usr/bin/docker system dial-stdio` without a shell session, PTY or forwarding. **Treat this key as guest root.** The account belongs to the `docker` group and can control the guest through the Unix socket. Docker opens no TCP listener. With the Docker CLI on macOS, run
+
+~~~sh
+DOCKER_HOST=ssh://docker-ssh@127.0.0.1:2222 docker version
+~~~
 
 To serve HTTP on the Mac’s loopback interface, add a second `--forward 8080:8080` before `--`. For a trusted arm64 image serving port 80, run `docker run -p 10.0.2.15:8080:80 IMAGE` as a guest administrator. This publishes on the guest’s DHCP address. Connect from macOS at `127.0.0.1:8080`.
 
