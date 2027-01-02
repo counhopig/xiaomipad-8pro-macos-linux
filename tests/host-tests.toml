@@ -27,7 +27,7 @@ run = "python3 -m unittest discover -s tests/collection"
 
 [[test]]
 name = "piano-fingerprint"
-paths = ["drivers/board/piano/fingerprint/", "drivers/common/irq/Sm8750Irq.h", "drivers/common/include/Sm8750ExtraRam.h", "drivers/common/include/Sm8750Bio.h"]
+paths = ["drivers/board/piano/fingerprint/", "drivers/common/irq/Sm8750Irq.h", "drivers/common/include/Sm8750ExtraRam.h", "drivers/common/include/Sm8750Bio.h", "drivers/common/include/MesaWire.h"]
 run = '''
 # Compile the production lock, power and wait methods against the host IOKit fixture.
 sed -n '/^constexpr uint32_t kPollIdlePeriodMs/,/^};/p
