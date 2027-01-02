@@ -428,6 +428,145 @@ class Tablet(unittest.TestCase):
         self.assertEqual(live.read_bytes(), b'boot')
         self.assertIn('--setro', run.call_args.args[0])
 
+    def check_space(self, required, *, boot=(146, 135, 146), loader=(4, 4, 4), ext4=2,
+                    stale=None, resume=False, unchanged=False, delta=(0, 0, 0), extra=0,
+                    frsize=4096, bsize=4096, firmware=None, padding=0, staged_peak=False, firmware_only=False):
+        # Sparse MiB fixtures. Exercise the actual preflight without copying the bundle.
+        app = self.app
+        app.args.layout = 'android-linux-macos'
+        app.manifest = dict(files={})
+        app.bundle = self.root / 'bundle'
+        app.bundle.mkdir(exist_ok=True)
+        sizes = dict(payload=boot[2], version=1, uni_xnu_efi=loader[2], stage0=50, uefi_esp=50, ext4_dxe=ext4)
+
+        def sparse(path, mib, offset=0):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open('wb') as stream:
+                stream.truncate(mib * tablet.MIB + offset)
+
+        for role, name in app.update_files().items():
+            offset = delta[2] if role == 'payload' else 0
+            sparse(app.bundle / name, sizes[role], offset)
+            app.manifest['files'][role] = dict(name=name, bytes=sizes[role] * tablet.MIB + offset, sha256='a' * 64)
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            esp = Path(directory)
+            live = {tablet.BOOT: boot[0], 'EFI/DARWIN/BOOT.PREV.BIN': boot[1],
+                    'EFI/UniXNU/UniXNU.efi': loader[0], 'EFI/UniXNU/UniXNU.prev.efi': loader[1]}
+            (esp / tablet.STAGED).mkdir(parents=True)
+            offsets = {tablet.BOOT: delta[0], 'EFI/DARWIN/BOOT.PREV.BIN': delta[1]}
+            for rel, mib in {**live, **(stale or {})}.items():
+                if mib:
+                    sparse(esp / rel, mib, offsets.get(rel, 0))
+            (esp / tablet.main.BOOT_PREV_ID).write_bytes(b'a' * 64 + b'\n')
+            app.update_firmware = []
+            if firmware:
+                current = esp / tablet.esp_firmware.BASE / 'current'
+                for rel, data in [('sub/file', b'x' * 4097), ('COMPLETE', b'index')]:
+                    source = app.bundle / Path(rel).name
+                    source.write_bytes(data)
+                    app.update_firmware.append((rel, source, sha(data)))
+                    if firmware != 'missing':
+                        path = current / rel
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(b'y' * len(data) if firmware == 'changed' and rel == 'sub/file' else data)
+            if firmware_only:
+                for role, rel in [('payload', tablet.BOOT), ('version', tablet.VERSION),
+                                  ('uni_xnu_efi', 'EFI/UniXNU/UniXNU.efi'), ('ext4_dxe', 'EFI/UniXNU/Ext4Dxe.efi')]:
+                    sparse(esp / rel, sizes[role])
+                    app.manifest['files'][role]['sha256'] = tablet.main.digest(esp / rel)
+                if resume:
+                    (esp / tablet.UPDATE_TXN).write_text('{"state":"PREPARED"}')
+            if unchanged:
+                app.manifest['files']['payload']['sha256'] = tablet.main.digest(esp / tablet.BOOT)
+            app.esp = lambda write=False: nullcontext(esp)
+            app.update_binding = Mock(return_value=dict(padding='x' * padding))
+            app.read_target = Mock()
+            fs = Mock(f_frsize=frsize, f_bsize=bsize)
+            with patch.object(shutil, 'disk_usage') as usage, patch.object(tablet, 'put') as put, \
+                    patch.object(os, 'statvfs', return_value=fs):
+                def check():
+                    if resume:
+                        app.check_update_space(esp)
+                    else:
+                        app.stage_target()
+
+                # Fresh updates retain target.json and PREPARED after staging.
+                if not resume and not staged_peak:
+                    extra += 2 * 4096
+                if firmware_only:
+                    # The old threshold leaves 33,550,336 bytes during the final rename.
+                    usage.return_value.free = required * tablet.MIB + extra - 4096
+                    with self.assertRaisesRegex(ValueError, 'Insufficient ESP space'):
+                        check()
+                if extra:
+                    usage.return_value.free = required * tablet.MIB
+                    with self.assertRaisesRegex(ValueError, 'Insufficient ESP space'):
+                        check()
+                usage.return_value.free = required * tablet.MIB + extra - 1
+                with self.assertRaisesRegex(ValueError, 'Insufficient ESP space for resumable update'):
+                    check()
+                put.assert_not_called()
+                usage.return_value.free += 1
+                check()
+                if required <= 450:
+                    usage.return_value.free = 450 * tablet.MIB
+                    check()
+
+    def test_resume_rounds_each_file_before_crediting_previous(self):
+        for frsize, bsize, cluster in ((512, 512, 4096), (4096, 4096, 4096), (0, 8192, 8192), (16384, 4096, 16384)):
+            with self.subTest(frsize=frsize, bsize=bsize):
+                self.check_space(189, resume=True, delta=(1, 0, -1), frsize=frsize, bsize=bsize, extra=cluster)
+        self.check_space(189, resume=True, delta=(-1, 1, 1))
+
+    def test_target_spans_two_clusters(self):
+        self.check_space(253 + 157 + 32, padding=4096, extra=4096)
+
+    def test_firmware_generation_survives_rotation(self):
+        # Three file clusters, two directories and possibly the firmware base.
+        for state, clusters in (('missing', 6), ('changed', 5), ('matching', 0)):
+            with self.subTest(state=state):
+                self.check_space(189, resume=True, firmware=state, extra=clusters * 4096)
+                self.check_space(253 + 189, firmware=state, extra=clusters * 4096)
+
+    def test_firmware_only_needs_committed_transaction_temporary(self):
+        # Five firmware clusters plus UPDATE.TXN.NEW alongside PREPARED.
+        for resume in (False, True):
+            with self.subTest(resume=resume):
+                self.check_space(32 if resume else 32 + 104, resume=resume, firmware='changed',
+                                 firmware_only=True, boot=(1, 1, 1), loader=(1, 1, 1), ext4=1, extra=6 * 4096)
+
+    def test_first_update_preserves_full_reserve(self):
+        self.check_space(253 + 153 + 150 + 32, boot=(146, 0, 146), loader=(4, 0, 4))
+
+    def test_previous_payload_released_only_after_copy(self):
+        for previous, peak in ((135, 157), (146, 146), (200, 146), (0, 292)):
+            with self.subTest(previous=previous):
+                self.check_space(253 + peak + 32, boot=(146, previous, 146))
+
+    def test_rotation_growth_and_shrink_across_roles(self):
+        self.check_space(285 + 191 + 32, boot=(146, 135, 180), loader=(4, 4, 2))
+        # After BOOT and VERSION, 10 - 8 + 1 MiB remains. Loader adds 6 - 2 + 20.
+        self.check_space(133 + 27 + 32, boot=(12, 8, 10), loader=(6, 2, 20))
+        # The loader copy peaks before its larger previous file is released.
+        self.check_space(115 + 23 + 32, boot=(12, 8, 10), loader=(20, 30, 2))
+        # Ext4Dxe is last and has no previous copy.
+        self.check_space(135 + 23 + 32, boot=(12, 8, 10), loader=(4, 4, 2), ext4=22, extra=4096)
+
+    def test_stale_stage_and_forward_temporaries(self):
+        staged = tablet.STAGED + '/BOOT.BIN'
+        self.check_space(253 - 80 - 20 + 146 + 32,
+                         stale={staged: 80, staged + '.NEW': 20, tablet.BOOT + '.NEW': 100})
+        # Replacing a large staged boot peaks before the old file is freed.
+        self.check_space(146 + 32, stale={staged: 300}, staged_peak=True)
+        # A resumed copy needs room for PREV.NEW before it can truncate BOOT.BIN.NEW.
+        self.check_space(146 + 32, resume=True, boot=(146, 146, 146),
+                         stale={staged: 146, tablet.BOOT + '.NEW': 146})
+        self.check_space(157 - 60 + 32, resume=True, stale={'EFI/DARWIN/BOOT.PREV.BIN.NEW': 60})
+        self.check_space(32, resume=True, extra=4096, stale={'EFI/DARWIN/BOOT.PREV.BIN.NEW': 160})
+
+    def test_resume_does_not_credit_skipped_rotation(self):
+        self.check_space(1 + 4 + 32, resume=True, unchanged=True, boot=(146, 200, 146))
+
     def update_device(self, case):
         root = self.root / case
         esp = root / 'run/esp'
@@ -475,10 +614,26 @@ class Tablet(unittest.TestCase):
     def test_resume_after_previous_id_rename_before_payload(self):
         root, esp = self.interrupted('rotation')
         expected = (esp / tablet.STAGED / 'BOOT.BIN').read_bytes()
+        (esp / (tablet.BOOT + '.NEW')).write_bytes(expected)
+        with patch.object(shutil, 'disk_usage', return_value=Mock(free=32 * tablet.MIB)):
+            self.assertRaisesRegex(ValueError, 'Insufficient ESP space', local_update, root)
+        self.lose_ram(root)
         self.assertTrue((esp / tablet.main.BOOT_PREV_ID).is_file())
         self.assertEqual((esp / tablet.BOOT).read_bytes(), b'old-payload')
         self.next_boot(root, esp, b'old-payload')
         self.assertEqual((esp / tablet.BOOT).read_bytes(), expected)
+
+    def test_matching_committed_resume_needs_transaction_headroom(self):
+        root, esp = self.interrupted('ESP_COMMITTED')
+        with patch.object(os, 'statvfs', return_value=Mock(f_frsize=8192)), patch.object(shutil, 'disk_usage') as usage:
+            for free in (0, 32 * tablet.MIB, 32 * tablet.MIB + 8191):
+                with self.subTest(free=free):
+                    usage.return_value.free = free
+                    self.assertRaisesRegex(ValueError, 'Insufficient ESP space', local_update, root)
+                    self.lose_ram(root)
+            usage.return_value.free = 32 * tablet.MIB + 8192
+            local_update(root)
+        self.assertFalse((esp / tablet.UPDATE_TXN).exists())
 
     def test_resume_exact_files_in_fresh_process_after_each_local_phase(self):
         for phase in ('PREPARED', 'ESP_COMMITTED'):
