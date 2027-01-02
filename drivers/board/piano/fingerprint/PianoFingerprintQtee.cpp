@@ -135,7 +135,7 @@ bool Qtee::reserve(Region &region, uint32_t size, bool low) {
     region.memory = memory;
     region.va = va;
     region.pa = pa;
-    region.size = size;
+    region.size = region.capacity = size;
     return true;
 }
 
@@ -151,13 +151,22 @@ bool Qtee::allocate(Region &region, uint32_t bytes, Usage usage) {
     if (region.inUse() || !bytes || bytes > PIANO_FP_IMAGE_MAX) return false;
     const uint32_t size = wire::sharedBytes(bytes);
     Region *staged = nullptr;
-    if (usage == Usage::TaImage) staged = &stagedTa_;
-    if (usage == Usage::Shared && size == wire::kInvokeBytes) staged = &stagedInvoke_;
-    if (usage == Usage::Shared && size == wire::sharedBytes(wire::kGpfsBytes)) staged = &stagedGpfs_;
-    if (staged && staged->size >= size) {
+    StagedKind kind = StagedKind::None;
+    if (usage == Usage::TaImage) {
+        staged = &stagedTa_;
+        kind = StagedKind::Ta;
+    } else if (usage == Usage::Shared && size == wire::kInvokeBytes) {
+        staged = &stagedInvoke_;
+        kind = StagedKind::Invoke;
+    } else if (usage == Usage::Shared && size == wire::sharedBytes(wire::kGpfsBytes)) {
+        staged = &stagedGpfs_;
+        kind = StagedKind::Gpfs;
+    }
+    if (staged && staged->capacity >= size) {
         region = *staged;
         *staged = {};
         region.size = size;
+        region.stagedKind = kind;
     } else if (!reserve(region, size, usage == Usage::Payload)) {
         lastResult_ = -ENOMEM;
         return false;
@@ -202,10 +211,26 @@ void Qtee::destroy(Region &region) {
             return;
         }
     }
-    wire::wipe(region.va, region.size);
-    sync(region.va, region.size);
-    region.memory->complete();
-    region.memory->release();
+    wire::wipe(region.va, region.capacity);
+    sync(region.va, region.capacity);
+    // Only checked-out regions carry a slot identity. Idle slots therefore
+    // release normally when stop() drains them after shutdown().
+    Region *slot = nullptr;
+    switch (region.stagedKind) {
+        case StagedKind::Ta: slot = &stagedTa_; break;
+        case StagedKind::Invoke: slot = &stagedInvoke_; break;
+        case StagedKind::Gpfs: slot = &stagedGpfs_; break;
+        case StagedKind::None: break;
+    }
+    if (slot && !slot->inUse()) {
+        slot->memory = region.memory;
+        slot->va = region.va;
+        slot->pa = region.pa;
+        slot->size = slot->capacity = region.capacity;
+    } else {
+        region.memory->complete();
+        region.memory->release();
+    }
     region = {};
 }
 

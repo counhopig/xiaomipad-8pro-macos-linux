@@ -26,11 +26,13 @@ public:
     uint32_t storageError() const { return storageError_; }
 
 private:
+    enum class StagedKind : uint8_t { None, Ta, Invoke, Gpfs };
     struct Region {
         IOBufferMemoryDescriptor *memory;
         uint8_t *va;
         uint64_t pa, bridge;
-        uint32_t size, object, mapping, mapRefs, objectRefs;
+        uint32_t size, capacity, object, mapping, mapRefs, objectRefs;
+        StagedKind stagedKind;
         bool bridged, retired, pinned;
         bool inUse() const { return memory != nullptr; }
     };
