@@ -116,9 +116,20 @@ void testWire() {
 
     std::vector<uint8_t> model(PIANO_FP_PAYLOAD_MAX);
     w::put32(model.data() + 0x7d008, 2);
-    w::put32(model.data() + 0x7d00c, 0x124ff4);
     w::put32(model.data() + 0x7d010, 1111);
-    assert(w::validGoodixPayload(1113, model.data(), model.size()));
+    for (auto total : {4096u, 4100u, 0x100000u, 0x124800u, 0x124ff4u}) {
+        w::put32(model.data() + 0x7d00c, total);
+        assert(w::validGoodixPayload(1113, model.data(), model.size()));
+        assert(!w::validGoodixPayload(1113, model.data(), model.size() - 1));
+    }
+    for (auto total : {0u, 4092u, 4097u, 0x124ff8u, UINT32_MAX}) {
+        w::put32(model.data() + 0x7d00c, total);
+        assert(!w::validGoodixPayload(1113, model.data(), model.size()));
+    }
+    w::put32(model.data() + 0x7d00c, 4096);
+    w::put32(model.data() + 0x7d010, 1112);
+    assert(!w::validGoodixPayload(1113, model.data(), model.size()));
+    w::put32(model.data() + 0x7d010, 1111);
     w::put32(model.data() + 0x7d008, 3);
     assert(!w::validGoodixPayload(1113, model.data(), model.size()));
 }

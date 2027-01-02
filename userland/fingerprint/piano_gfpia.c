@@ -4,7 +4,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { COMMON = 0x6c };
+enum {
+    COMMON = 0x6c, MODEL_CHUNK = 0x7cf9c, MODEL_MAX = 0x124ff4,
+    // Synthesized 1014 differs from the legacy owner GID. Pending live f51fb109 QTEE confirmation.
+    SYNTH_DB_GROUP = 1
+};
+_Static_assert(COMMON + MODEL_CHUNK == 0x7d008 && MODEL_MAX <= 3 * MODEL_CHUNK, "model layout");
+static const char db_path[] = "/data/vendor_de/0/fpdata";
 static const struct {
     uint32_t command, size, chunk;
     const char *path;
@@ -128,29 +134,137 @@ static GfResult load(GfEngine *e, const uint8_t *image, uint32_t bytes) {
     e->controller = response.controller;
     return GF_OK;
 }
-static GfResult init_payload(GfEngine *e, unsigned index) {
-    uint8_t *p = NULL;
-    uint32_t size = 0;
+void gf_free_asset(uint8_t *data, uint32_t bytes) {
+    if (!data) return;
+    volatile uint8_t *p = data;
+    while (bytes--) *p++ = 0;
+    free(data);
+}
+
+typedef struct {
+    uint8_t *data;
+    uint32_t size;
+} Asset;
+
+static bool valid_model_size(uint32_t size) {
+    return size >= 4096 && size <= MODEL_MAX && !(size & 3u);
+}
+
+static GfResult read_models(GfEngine *e, Asset models[2]) {
+    // Detect is absent. Reject partial legacy installations before sending anything.
+    for (unsigned i = 1; i < sizeof(initialization) / sizeof(*initialization); ++i) {
+        Asset packet = {0};
+        GfAssetResult status = e->io.read_asset(e->io.ctx, initialization[i].path,
+                                                initialization[i].size, &packet.data, &packet.size);
+        if (status != GF_ASSET_MISSING) {
+            gf_free_asset(packet.data, packet.size);
+            return GF_IO;
+        }
+    }
+
+    static const char *const names[] = {"cap-s-2.bin", "mistouch.bin"};
+    for (unsigned i = 0; i < 2; ++i) {
+        Asset *m = &models[i];
+        if (e->io.read_asset(e->io.ctx, names[i], MODEL_MAX, &m->data, &m->size) != GF_ASSET_OK)
+            return GF_IO;
+        if (m->size < 4096 || m->size > MODEL_MAX || (i == 0 && (m->size & 3u)))
+            return GF_PROTOCOL;
+    }
+    return GF_OK;
+}
+
+static uint8_t *synthesize(unsigned index, const Asset models[2]) {
+    uint8_t *p = calloc(1, initialization[index].size);
+    if (!p) return NULL;
+    put32(p + 0x44, index);
+    switch (initialization[index].command) {
+    case PianoFpDetect:
+        p[0x278] = 4;
+        break;
+    case PianoFpModel: {
+        const Asset *m = &models[index >= 5];
+        uint32_t chunk = initialization[index].chunk;
+        uint32_t offset = chunk * MODEL_CHUNK;
+        if (offset < m->size) {
+            uint32_t n = m->size - offset;
+            memcpy(p + COMMON, m->data + offset, n < MODEL_CHUNK ? n : MODEL_CHUNK);
+        }
+        put32(p + 0x7d008, chunk);
+        // ASP is already aligned. Palm padding and unused chunks stay zero.
+        put32(p + 0x7d00c, (m->size + 3u) & ~3u);
+        put32(p + 0x7d010, 1111);
+        break;
+    }
+    case PianoFpDbLoad:
+        put32(p + COMMON, SYNTH_DB_GROUP);
+        memcpy(p + COMMON + 4, db_path, sizeof(db_path));
+        break;
+    }
+    return p;
+}
+
+static GfResult init_payload(GfEngine *e, unsigned index, uint8_t *p, uint32_t size,
+                             bool synthesized, uint32_t *model_total) {
     uint32_t id = initialization[index].command;
-    e->last_command = id;
-    if (!e->io.read_asset(e->io.ctx, initialization[index].path, initialization[index].size, &p, &size))
-        return GF_IO;
     GfResult r = GF_PROTOCOL;
     if (size != initialization[index].size || get32(p + 0x44) != index) goto done;
     if (id == PianoFpDetect && p[0x278] != 4) goto done;
-    if (id == PianoFpModel && (get32(p + 0x7d008) != initialization[index].chunk ||
-                        get32(p + 0x7d00c) != 0x124ff4 || get32(p + 0x7d010) != 1111)) goto done;
-    if (id == PianoFpDbLoad && (get32(p + 0x6c) != GF_GROUP ||
-                        memcmp(p + 0x70, "/data/vendor_de/0/fpdata", sizeof("/data/vendor_de/0/fpdata")))) goto done;
+    if (id == PianoFpModel) {
+        uint32_t chunk = initialization[index].chunk, total = get32(p + 0x7d00c);
+        if (get32(p + 0x7d008) != chunk || !valid_model_size(total) ||
+            get32(p + 0x7d010) != 1111) goto done;
+        if (!chunk) *model_total = total;
+        else if (total != *model_total) goto done;
+        uint32_t offset = chunk * MODEL_CHUNK;
+        for (uint32_t i = total > offset ? total - offset : 0; i < MODEL_CHUNK; ++i)
+            if (p[COMMON + i]) goto done;
+    }
+    if (id == PianoFpDbLoad && (get32(p + COMMON) != (synthesized ? SYNTH_DB_GROUP : GF_GROUP) ||
+                        memcmp(p + COMMON + 4, db_path, sizeof(db_path)))) goto done;
     r = command(e, id, p, size);
     if (r == GF_OK && id == PianoFpDetect) {
         e->chip = p[0x70];
         if (e->chip != 0x31) r = GF_PROTOCOL;
     }
 done:
-    free(p);
+    gf_free_asset(p, size);
     return r;
 }
+
+static GfResult initialize(GfEngine *e, GfContinue go, void *ctx) {
+    Asset models[2] = {0};
+    uint32_t model_total = 0;
+    bool synthesized = false;
+    GfResult r = GF_IO;
+    const unsigned count = sizeof(initialization) / sizeof(*initialization);
+    for (unsigned i = 0; i < count; ++i) {
+        if (go && !go(ctx)) { r = GF_CANCELLED; break; }
+        e->last_command = initialization[i].command;
+        uint8_t *p = NULL;
+        uint32_t size = 0;
+        if (!synthesized) {
+            GfAssetResult status = e->io.read_asset(e->io.ctx, initialization[i].path,
+                                                    initialization[i].size, &p, &size);
+            if (!i && status == GF_ASSET_MISSING) {
+                r = read_models(e, models);
+                if (r != GF_OK) break;
+                synthesized = true;
+            } else if (status != GF_ASSET_OK) {
+                return GF_IO;
+            }
+        }
+        if (synthesized) {
+            size = initialization[i].size;
+            p = synthesize(i, models);
+            if (!p) { r = GF_IO; break; }
+        }
+        r = init_payload(e, i, p, size, synthesized, &model_total);
+        if (r != GF_OK) break;
+    }
+    for (unsigned i = 0; i < 2; ++i) gf_free_asset(models[i].data, models[i].size);
+    return r;
+}
+
 GfResult gf_init(GfEngine *e, GfContinue go, void *ctx) {
     if (go && !go(ctx)) return GF_CANCELLED;
     PianoFpInfo info;
@@ -184,17 +298,17 @@ GfResult gf_init(GfEngine *e, GfContinue go, void *ctx) {
     if (r == GF_DEVICE && !e->last_scm && (e->last_qtee == 2 || e->last_qtee == 0x17)) {
         uint8_t *image = NULL;
         uint32_t bytes = 0;
-        if (!e->io.read_asset(e->io.ctx, "firmware/gfpia.mdt", PIANO_FP_IMAGE_MAX, &image, &bytes))
-            return GF_IO;
+        GfAssetResult image_status = e->io.read_asset(e->io.ctx, "firmware/gfpia.mdt",
+                                                       PIANO_FP_IMAGE_MAX, &image, &bytes);
+        if (image_status == GF_ASSET_MISSING)
+            image_status = e->io.read_asset(e->io.ctx, "gfpia.mdt", PIANO_FP_IMAGE_MAX, &image, &bytes);
+        if (image_status != GF_ASSET_OK) return GF_IO;
         r = bytes >= 64 ? load(e, image, bytes) : GF_PROTOCOL;
-        free(image);
+        gf_free_asset(image, bytes);
     }
     if (r != GF_OK) return r;
-    for (unsigned i = 0; i < sizeof(initialization) / sizeof(*initialization); ++i) {
-        if (go && !go(ctx)) return GF_CANCELLED;
-        r = init_payload(e, i);
-        if (r != GF_OK) return r;
-    }
+    r = initialize(e, go, ctx);
+    if (r != GF_OK) return r;
     r = empty_command(e, PianoFpScreenOn);
     if (r == GF_OK) r = rearm(e);
     if (r == GF_OK) r = gf_info(e, &info);

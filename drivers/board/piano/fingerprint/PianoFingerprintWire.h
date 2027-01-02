@@ -257,8 +257,11 @@ constexpr uint32_t goodixPayloadSize(uint32_t command) {
 inline bool validGoodixPayload(uint32_t command, const uint8_t *p, uint32_t bytes) {
     if (!p || !bytes || goodixPayloadSize(command) != bytes) return false;
     if (command == 1014) return terminator(p + 0x70, bytes - 0x70) != nullptr;
-    if (command == 1113)
-        return get32(p + 0x7d008) <= 2 && get32(p + 0x7d00c) == 0x124ff4 && get32(p + 0x7d010) == 1111;
+    if (command == 1113) {
+        const uint32_t total = get32(p + 0x7d00c);
+        return total >= 4096 && total <= 0x124ff4 && !(total & 3u) &&
+               get32(p + 0x7d008) <= 2 && get32(p + 0x7d010) == 1111;
+    }
     return true;
 }
 

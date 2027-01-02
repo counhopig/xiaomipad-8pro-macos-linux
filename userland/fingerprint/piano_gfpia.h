@@ -27,12 +27,17 @@ typedef struct {
     GfFinger finger;
 } GfEvent;
 
+typedef enum { GF_ASSET_OK, GF_ASSET_MISSING, GF_ASSET_ERROR } GfAssetResult;
+
 // call returns the IOKit status, with fixed input/output sizes from the ABI.
-// read_asset returns a malloc-owned buffer. All calls are synchronous.
+// Only ENOENT allows fallback. Successful reads transfer malloc ownership.
+// All calls are synchronous.
+void gf_free_asset(uint8_t *data, uint32_t bytes);
+
 typedef struct {
     void *ctx;
     int32_t (*call)(void *, uint32_t, const void *, size_t, void *, size_t);
-    bool (*read_asset)(void *, const char *, uint32_t, uint8_t **, uint32_t *);
+    GfAssetResult (*read_asset)(void *, const char *, uint32_t, uint8_t **, uint32_t *);
     uint64_t (*monotonic_ms)(void *);
     uint64_t (*local_ms)(void *);
 } GfTransport;

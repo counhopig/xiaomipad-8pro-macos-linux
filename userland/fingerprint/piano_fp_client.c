@@ -30,13 +30,13 @@ static int32_t call(void *ctx, uint32_t selector, const void *in, size_t in_size
     kern_return_t r = IOConnectCallStructMethod(client->connection, selector, in, in_size, out, &size);
     return r == KERN_SUCCESS && size != out_size ? kIOReturnBadMessageID : r;
 }
-static bool read_asset(void *ctx, const char *relative, uint32_t limit, uint8_t **out, uint32_t *bytes) {
+static GfAssetResult read_asset(void *ctx, const char *relative, uint32_t limit, uint8_t **out, uint32_t *bytes) {
     (void)ctx;
     char path[PIANO_FP_PATH_BYTES];
     int n = snprintf(path, sizeof(path), "%s%s", PIANO_FP_STORAGE_BASE, relative);
-    if (n < 0 || (size_t)n >= sizeof(path)) return false;
+    if (n < 0 || (size_t)n >= sizeof(path)) return GF_ASSET_ERROR;
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    if (fd < 0) return false;
+    if (fd < 0) return errno == ENOENT ? GF_ASSET_MISSING : GF_ASSET_ERROR;
     struct stat st;
     bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && !st.st_uid && st.st_nlink == 1 &&
               !(st.st_mode & 022) && st.st_size > 0 && st.st_size <= limit;
@@ -50,12 +50,12 @@ static bool read_asset(void *ctx, const char *relative, uint32_t limit, uint8_t 
     }
     close(fd);
     if (!data || offset != size) {
-        free(data);
-        return false;
+        gf_free_asset(data, (uint32_t)offset);
+        return GF_ASSET_ERROR;
     }
     *out = data;
     *bytes = (uint32_t)size;
-    return true;
+    return GF_ASSET_OK;
 }
 static uint64_t monotonic_ms(void *ctx) {
     (void)ctx;

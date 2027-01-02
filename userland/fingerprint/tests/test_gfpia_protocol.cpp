@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: mccding/Snapdragon8Elite-Hackintosh PR 18 @ e28f14af (see NOTICE)
 #include "piano_gfpia.h"
+#include "../../../drivers/board/piano/fingerprint/PianoFingerprintWire.h"
+#include <map>
 #include <array>
 #include <cassert>
 #include <cstdio>
@@ -59,13 +61,64 @@ struct Fixture {
         put(p, uint32_t(v));
         put(p + 4, uint32_t(v >> 32));
     }
-    static bool read(void *ctx, const char *path, uint32_t maximum, uint8_t **data, uint32_t *bytes) {
+    std::map<std::string, std::vector<uint8_t>> files;
+    uint32_t legacy_total = 0x124ff4;
+    unsigned changed_total = 0, dirty_padding = 0;
+
+    void raw_assets(unsigned asp, unsigned palm) {
+        files["gfpia.mdt"].resize(64);
+        files["fingerprint_version"].resize(4);
+        files["cap-s-2.bin"].resize(asp);
+        files["mistouch.bin"].resize(palm);
+        for (auto &[name, data] : files) {
+            for (size_t i = 0; i < data.size(); ++i)
+                data[i] = uint8_t((i + i / 256 + name[0]) % 255 + 1);
+        }
+    }
+
+    void check_packet(const PianoFpSendRequestData &req, const uint8_t *p) {
+        static const unsigned ids[] = {1000,1001,1113,1113,1113,1113,1113,1113,1005,1014};
+        unsigned i = commands.size();
+        assert(req.command == ids[i]);
+        assert(pianofp::wire::validGoodixPayload(req.command, p, req.payloadBytes));
+        std::vector<uint8_t> expected(req.payloadBytes);
+        expected[0x44] = i;
+        if (i == 0) expected[0x278] = 4;
+        if (i >= 2 && i <= 7) {
+            const auto &raw = files.at(i < 5 ? "cap-s-2.bin" : "mistouch.bin");
+            unsigned chunk = (i - 2) % 3;
+            for (size_t j = 0; j < 0x7cf9c; ++j) {
+                size_t pos = chunk * 0x7cf9c + j;
+                if (pos < raw.size()) expected[0x6c + j] = raw[pos];
+            }
+            put(expected.data() + 0x7d008, chunk);
+            put(expected.data() + 0x7d00c, ((raw.size() + 3) / 4) * 4);
+            put(expected.data() + 0x7d010, 1111);
+        }
+        if (i == 9) {
+            expected[0x6c] = 1;
+            std::strcpy(reinterpret_cast<char *>(expected.data() + 0x70), "/data/vendor_de/0/fpdata");
+        }
+        assert(!std::memcmp(p, expected.data(), expected.size()));
+    }
+
+    static GfAssetResult read(void *ctx, const char *path, uint32_t maximum, uint8_t **data, uint32_t *bytes) {
         auto &f = *static_cast<Fixture *>(ctx);
+        if (!f.files.empty()) {
+            auto it = f.files.find(path);
+            if (it == f.files.end()) return GF_ASSET_MISSING;
+            if (it->second.empty() || it->second.size() > maximum) return GF_ASSET_ERROR;
+            *bytes = it->second.size();
+            *data = static_cast<uint8_t *>(std::malloc(*bytes));
+            assert(*data);
+            std::memcpy(*data, it->second.data(), *bytes);
+            return GF_ASSET_OK;
+        }
         if (!std::strcmp(path, "firmware/gfpia.mdt")) {
             assert(maximum == PIANO_FP_IMAGE_MAX);
             *bytes = 64;
             *data = static_cast<uint8_t *>(std::calloc(1, 64));
-            return *data;
+            return *data ? GF_ASSET_OK : GF_ASSET_ERROR;
         }
         static const char *paths[] = {"1000", "1001", "1113-asp-0", "1113-asp-1", "1113-asp-2",
                                     "1113-palm-0", "1113-palm-1", "1113-palm-2", "1005", "1014"};
@@ -83,16 +136,18 @@ struct Fixture {
         if (index == 0) p[0x278] = 4;
         if (index >= 2 && index <= 7) {
             put(p + 0x7d008, (index - 2) % 3);
-            put(p + 0x7d00c, 0x124ff4);
+            put(p + 0x7d00c, index == f.changed_total ? 0x124ff0 : f.legacy_total);
+            if (index == f.dirty_padding) p[0x6c + (index == 2 ? 4096 : 0)] = 1;
             put(p + 0x7d010, f.corrupt_model ? 1112 : 1111);
         }
         if (index == 9) std::strcpy(reinterpret_cast<char *>(p + 0x70), "/data/vendor_de/0/fpdata");
-        return true;
+        return GF_ASSET_OK;
     }
     int32_t send(const PianoFpSendRequestData &req, PianoFpSendResponse &out) {
         assert(controller && req.localTimeMs == 84000);
         assert(req.payloadInAddress == req.payloadOutAddress);
         auto *p = reinterpret_cast<uint8_t *>(req.payloadOutAddress);
+        if (!files.empty() && commands.size() < 10) check_packet(req, p);
         commands.push_back(req.command);
         out = {{0, 0, 1, 3, 1, 0}, 0x40, req.payloadBytes, 0, 0, {}};
         if (short_reply) --out.payloadBytes;
@@ -381,7 +436,83 @@ static void irq_bounds() {
 
 }
 
+static void synthesized_init() {
+    for (auto size : {4096u, 0x7cf9cu, 0xf9f38u, 0x100000u, 0x124800u, 0x124ff4u}) {
+        Fixture f;
+        f.raw_assets(size, size);
+        f.init();
+        assert(f.engine.ready && f.commands.size() == 11 && f.commands.back() == 1017);
+    }
+    for (auto size : {4097u, 0x7cf9du, 0xf9f39u, 0x124ff3u}) {
+        Fixture f;
+        f.raw_assets(0x124800, size);
+        f.init();
+        assert(f.engine.ready && f.commands.size() == 11);
+    }
+    auto reject = [](Fixture &f) {
+        assert(gf_init(&f.engine, nullptr, nullptr) != GF_OK);
+        assert(!f.engine.ready && f.commands.empty());
+    };
+    for (auto name : {"cap-s-2.bin", "mistouch.bin"}) {
+        for (auto size : {4095u, 0x124ff5u}) {
+            Fixture f;
+            f.raw_assets(4096, 4096);
+            f.files[name].resize(size);
+            reject(f);
+        }
+    }
+    for (auto name : {"cap-s-2.bin", "mistouch.bin", "gfpia.mdt"}) {
+        Fixture f;
+        f.raw_assets(4096, 4096);
+        f.files.erase(name);
+        reject(f);
+    }
+    Fixture odd;
+    odd.raw_assets(4097, 4096);
+    reject(odd);
+    Fixture partial;
+    partial.raw_assets(4096, 4096);
+    partial.files["init/payload-1001.bin"].resize(0x168);
+    reject(partial);
+    Fixture invalid;
+    invalid.raw_assets(4096, 4096);
+    invalid.files["init/payload-1000.bin"].clear();
+    reject(invalid);
+    Fixture failure;
+    failure.raw_assets(4096, 4097);
+    failure.failed_command = 1113;
+    assert(gf_init(&failure.engine, nullptr, nullptr) == GF_DEVICE && !failure.engine.ready);
+    Fixture cancelled;
+    cancelled.raw_assets(4096, 4097);
+    assert(gf_init(&cancelled.engine, [](void *ctx) {
+        return static_cast<Fixture *>(ctx)->commands.size() < 3;
+    }, &cancelled) == GF_CANCELLED);
+    Fixture legacy;
+    legacy.legacy_total = 0x124800;
+    legacy.init();
+    for (unsigned index = 2; index <= 7; ++index) {
+        Fixture f;
+        f.changed_total = index;
+        assert(gf_init(&f.engine, nullptr, nullptr) == GF_PROTOCOL && !f.engine.ready);
+        // A changed first chunk becomes inconsistent at the second chunk.
+        assert(f.commands.size() == index + ((index - 2) % 3 == 0));
+    }
+    for (unsigned index : {2u, 3u, 7u}) {
+        Fixture f;
+        f.legacy_total = 4096;
+        f.dirty_padding = index;
+        assert(gf_init(&f.engine, nullptr, nullptr) == GF_PROTOCOL && !f.engine.ready);
+        assert(f.commands.size() == index);
+    }
+    for (auto total : {4092u, 4097u, 0x124ff8u}) {
+        Fixture f;
+        f.legacy_total = total;
+        assert(gf_init(&f.engine, nullptr, nullptr) == GF_PROTOCOL && f.commands.size() == 2);
+    }
+}
+
 int main() {
+    synthesized_init();
     init_and_recovery();
     enroll_and_delete();
     verify_and_cancel();
