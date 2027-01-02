@@ -8,6 +8,7 @@
 // Governor.h to its CPU caps, and machdep.sm8750_sleep's parse and its read resolved (EPERM: the boot arguments; ENOENT: absent).
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. policy_host.cpp -o /tmp/policy_host && /tmp/policy_host
 #include "Policy.h"
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -659,6 +660,42 @@ static void parse()
   CHECK(on && mask == 0);
 }
 
+static void sleepRead()
+{
+  // SYSCTL_OUT counts the trailing NUL. Also exercise a full write without one.
+  for (size_t bytes : {64, 733, 2048, 2049}) {
+    std::string reply = "on; wake mask 0x13, ";
+    reply.resize(bytes - 1, 'x');
+    SleepBuffer buf;
+    std::memset(buf, '!', sizeof buf);
+    const int err = readSleep(buf, [&](const char *name, void *out, size_t *len, void *, size_t) {
+      CHECK(std::strcmp(name, "machdep.sm8750_sleep") == 0);
+      CHECK(*len == 2048);
+      const size_t copied = bytes < *len ? bytes : *len;
+      std::memcpy(out, reply.c_str(), copied);
+      *len = bytes;  // Even a reported required size must not index past the buffer.
+      return copied < bytes ? ENOMEM : 0;
+    });
+    bool on = true;
+    uint32_t mask = 0x13;
+    const SleepSource source = resolveSleep(err, buf, 1, 0x13, &on, &mask);
+    if (bytes <= 2048) {
+      CHECK(err == 0 && source == SleepSource::kernel && on && mask == 0x13);
+      CHECK(std::memcmp(buf, reply.c_str(), bytes) == 0);
+    } else {
+      CHECK(err == ENOMEM && source == SleepSource::unreadable && !on && mask == 0);
+    }
+    if (bytes >= 2048) CHECK(buf[2048] == '\0');
+  }
+  SleepBuffer full;
+  std::memset(full, '!', sizeof full);
+  const int err = readSleep(full, [](const char *, void *out, size_t *len, void *, size_t) {
+    std::memset(out, 'x', *len);
+    return 0;
+  });
+  CHECK(err == 0 && full[2047] == 'x' && full[2048] == '\0');
+}
+
 // machdep.sm8750_sleep's read resolved (2026-11-12, queue5 P10: every 0062-0064 kernel answered EPERM, the OID without CTLFLAG_KERN,
 // and Sm8750Policy took it for "absent": no sleep on close).
 static void resolve()
@@ -818,6 +855,7 @@ int main()
   profileReachesThermal();
   observe();
   parse();
+  sleepRead();
   resolve();
   if (failures) {
     std::printf("policy_host: %d of %d checks FAILED\n", failures, checks);
