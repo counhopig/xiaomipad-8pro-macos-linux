@@ -157,8 +157,14 @@ inline void runDueThreadCalls()
 
 inline void *IOMallocZero(size_t n) { return std::calloc(1, n); }
 inline void IOFree(void *p, size_t) { std::free(p); }
+inline std::function<void(const void *, size_t)> gOnFreeData;
 inline void *IOMallocData(size_t n) { return std::malloc(n); }
-inline void IOFreeData(void *p, size_t) { std::free(p); }
+inline void IOFreeData(void *p, size_t n)
+{
+    if (p && gOnFreeData)
+        gOnFreeData(p, n);
+    std::free(p);
+}
 // Log lines, kept so a test can check that none carries a password.
 inline std::vector<std::string> gLog;
 inline std::mutex gLogMutex;

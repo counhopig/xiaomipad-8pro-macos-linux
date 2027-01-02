@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <cassert>
+#include <climits>
 #include <future>
 #include <initializer_list>
 #include <map>
@@ -2689,6 +2690,584 @@ int main()
         IOExternalMethodArguments q502{&otherBag, 1, nullptr, 0, stBuf, sizeof(stBuf)};
         assert(infoKeys501->externalMethod(142, &q502) == kAksNotFound);
         infoKeys501->release();
+    }
+
+    // Selector 42 (_aks_verify_password): counts {1,4,5}, entitlement gate on bag 0 or <= -10,
+    // staging/small handle safety, 2-item LE 4-byte-aligned packed array edge cases, buffer wiping,
+    // verified 0xe00002ce vs 0xe00002d8 error mapping, and rate limiting.
+    {
+        auto appendLe32 = [](std::vector<uint8_t> &out, uint32_t v) {
+            out.push_back(static_cast<uint8_t>(v));
+            out.push_back(static_cast<uint8_t>(v >> 8));
+            out.push_back(static_cast<uint8_t>(v >> 16));
+            out.push_back(static_cast<uint8_t>(v >> 24));
+        };
+        auto packVerify = [&](const std::vector<uint8_t> &pw, const std::vector<uint8_t> &aux, uint8_t padByte = 0) {
+            std::vector<uint8_t> buf;
+            appendLe32(buf, 2u);
+            for (const std::vector<uint8_t> *item : {&pw, &aux}) {
+                appendLe32(buf, static_cast<uint32_t>(item->size()));
+                buf.insert(buf.end(), item->begin(), item->end());
+                const size_t pad = (size_t(0) - item->size()) & size_t(3);
+                buf.insert(buf.end(), pad, padByte);
+            }
+            return buf;
+        };
+        auto bytesOf = [](const char *s) {
+            return std::vector<uint8_t>(reinterpret_cast<const uint8_t *>(s),
+                                        reinterpret_cast<const uint8_t *>(s) + std::strlen(s));
+        };
+        auto callVerify4 = [](IOUserClient *c, uint64_t handle, uint64_t flag1, const void *ptr, uint64_t len) {
+            uint64_t in[4] = {handle, flag1, reinterpret_cast<uintptr_t>(ptr), len};
+            IOExternalMethodArguments args{in, 4};
+            return c->externalMethod(42, &args);
+        };
+        auto callVerify5 = [](IOUserClient *c, uint64_t handle, uint64_t flag1, const void *ptr, uint64_t len,
+                              uint64_t flag2) {
+            uint64_t in[5] = {handle, flag1, reinterpret_cast<uintptr_t>(ptr), len, flag2};
+            IOExternalMethodArguments args{in, 5};
+            return c->externalMethod(42, &args);
+        };
+        auto u64h = [](int32_t h) { return static_cast<uint64_t>(static_cast<int64_t>(h)); };
+
+        // Pure helper contracts.
+        assert(verifyPasswordOptions(0, 0) == 0x200u);
+        assert(verifyPasswordOptions(1, 0) == 0x280u);
+        assert(verifyPasswordOptions(0, 1) == 0x300u);
+        assert(verifyPasswordOptions(7, 9) == 0x380u);
+        assert(mapVerifyPasswordError(kAksSepUnavailableError) == kIOReturnNotReady);
+        assert(mapVerifyPasswordError(kAksAuthError) == static_cast<IOReturn>(0xe00002ce));
+        assert(mapVerifyPasswordError(kIOReturnSuccess) == kIOReturnSuccess);
+        assert(mapVerifyPasswordError(kIOReturnBadArgument) == kIOReturnBadArgument);
+
+        // Fresh service instance keeps throttle state isolated from earlier tests.
+        auto *verifySvc = new AppleKeyStore;
+        assert(verifySvc->init());
+        installUsers(sample("User"));
+        gSessionUid = 501;
+
+        MockTask verifyOnlyTask{false, {"com.apple.keystore.device.verify"}};
+        IOUserClient *verifyOnly = openAs(verifySvc, verifyOnlyTask, 501);
+        IOUserClient *verifyAsUser = openAs(verifySvc, userauthd, 501);
+        IOUserClient *noVerifyLw = openAs(verifySvc, loginwindow, 501);
+        IOUserClient *noVerifySecd = openAs(verifySvc, userSecd, 501);
+        IOUserClient *noVerifyAksd = openAs(verifySvc, applekeystored, 0);
+        IOUserClient *noVerifyPlain = openAs(verifySvc, plainNonRoot, 501);
+        IOUserClient *stateReader = openAs(verifySvc, chronod, 501);
+
+        const std::vector<uint8_t> goodPw = bytesOf("secret");
+        const std::vector<uint8_t> badPw = bytesOf("wrong-pw");
+        const std::vector<uint8_t> auxCanary = bytesOf("aux-canary-bytes!");
+        const std::vector<uint8_t> validPacked = packVerify(goodPw, {});
+        const std::vector<uint8_t> validWithAux = packVerify(goodPw, auxCanary, 0xa5);
+        const std::vector<uint8_t> badPacked = packVerify(badPw, auxCanary, 0x5a);
+
+        // Track every heap buffer freed via IOFreeData and verify secret/packed/record buffers were zero-wiped.
+        // Skip zero-check only on readShadowHash's 8192-byte readdir buffer, checking instead that no secret leaked.
+        std::vector<size_t> freedSizes;
+        bool allFreedZero = true;
+        bool readdirClean = true;
+        gOnFreeData = [&](const void *p, size_t n) {
+            const auto *b = static_cast<const uint8_t *>(p);
+            if (n == kDirectoryChunk) {
+                std::string raw(reinterpret_cast<const char *>(b), n);
+                if (raw.find("secret") != std::string::npos || raw.find("wrong-pw") != std::string::npos ||
+                    raw.find("aux-canary-bytes") != std::string::npos)
+                    readdirClean = false;
+                return;
+            }
+            freedSizes.push_back(n);
+            for (size_t i = 0; i < n; ++i) {
+                if (b[i] != 0)
+                    allFreedZero = false;
+            }
+        };
+        auto resetWipeWatch = [&] {
+            freedSizes.clear();
+            allFreedZero = true;
+            readdirClean = true;
+        };
+        auto sawFreedSize = [&](size_t want) {
+            return std::find(freedSizes.begin(), freedSizes.end(), want) != freedSizes.end();
+        };
+
+        // 1. Bad scalar/output/structure counts rejected cleanly.
+        for (uint32_t badCount : {0u, 2u, 3u, 6u, 7u}) {
+            uint64_t in[7] = {u64h(-501), 0, reinterpret_cast<uintptr_t>(validPacked.data()), validPacked.size(), 0, 0,
+                              0};
+            IOExternalMethodArguments args{in, badCount};
+            assert(verifyOnly->externalMethod(42, &args) == kIOReturnBadArgument);
+            assert(noVerifyPlain->externalMethod(42, &args) == kIOReturnBadArgument);
+        }
+        {
+            IOExternalMethodArguments nullPtr{nullptr, 4};
+            assert(verifyOnly->externalMethod(42, &nullPtr) == kIOReturnBadArgument);
+            uint64_t in[5] = {u64h(-501), 0, reinterpret_cast<uintptr_t>(validPacked.data()), validPacked.size(), 0};
+            uint64_t outScalar = 0;
+            IOExternalMethodArguments badScalarOut{in, 4, &outScalar, 1};
+            assert(verifyOnly->externalMethod(42, &badScalarOut) == kIOReturnBadArgument);
+            uint8_t outBuf[8]{};
+            IOExternalMethodArguments badStructOut{in, 4, nullptr, 0, outBuf, sizeof(outBuf)};
+            assert(verifyOnly->externalMethod(42, &badStructOut) == kIOReturnBadArgument);
+            uint8_t descBacking[8]{};
+            IOMemoryDescriptor *outDesc = IOMemoryDescriptor::withAddress(descBacking, sizeof(descBacking), 0);
+            assert(outDesc);
+            IOExternalMethodArguments badStructOutDesc{in, 4, nullptr, 0, nullptr, 0, outDesc, 0};
+            assert(verifyOnly->externalMethod(42, &badStructOutDesc) == kIOReturnBadArgument);
+            IOExternalMethodArguments badStructIn{in, 4, nullptr, 0, nullptr, 0, nullptr, 0, descBacking,
+                                                  sizeof(descBacking)};
+            assert(verifyOnly->externalMethod(42, &badStructIn) == kIOReturnBadArgument);
+            IOExternalMethodArguments badStructInDesc{in, 4, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, outDesc,
+                                                      0};
+            assert(verifyOnly->externalMethod(42, &badStructInDesc) == kIOReturnBadArgument);
+            outDesc->release();
+            // Reject upper 32 bits set on flag1 or flag2.
+            assert(callVerify4(verifyOnly, u64h(-501), 1ULL << 32, validPacked.data(), validPacked.size()) ==
+                   kIOReturnBadArgument);
+            assert(callVerify5(verifyOnly, u64h(-501), 0, validPacked.data(), validPacked.size(), 1ULL << 32) ==
+                   kIOReturnBadArgument);
+        }
+
+        // Exact 1-element array tests count == 1 without reading out of bounds (checked by ASan).
+        {
+            uint64_t h0[1] = {u64h(0)};
+            IOExternalMethodArguments c1Bag0{h0, 1};
+            assert(noVerifyPlain->externalMethod(42, &c1Bag0) == kIOReturnNotPermitted);
+            uint64_t h501[1] = {u64h(-501)};
+            IOExternalMethodArguments c1Bag501{h501, 1};
+            assert(verifyOnly->externalMethod(42, &c1Bag501) == kIOReturnBadArgument);
+            uint64_t h1[1] = {u64h(1)};
+            IOExternalMethodArguments c1Stage{h1, 1};
+            assert(noVerifyPlain->externalMethod(42, &c1Stage) == kIOReturnBadArgument);
+        }
+
+        // 2. Missing entitlement rejected on 0, -10, -501, INT32_MIN, -3, -2, -6 (sign- and zero-extended).
+        for (IOUserClient *unentitled : {noVerifyLw, noVerifySecd, noVerifyAksd, noVerifyPlain}) {
+            for (uint64_t h : {u64h(0), u64h(-10), static_cast<uint64_t>(static_cast<uint32_t>(-10)), u64h(-501),
+                               u64h(INT32_MIN), static_cast<uint64_t>(static_cast<uint32_t>(INT32_MIN)), u64h(-3),
+                               u64h(-2), u64h(-6)}) {
+                assert(callVerify4(unentitled, h, 0, validPacked.data(), validPacked.size()) == kIOReturnNotPermitted);
+            }
+        }
+        // Root/no-session -3 and -2 still require device.verify.
+        gSessionUid = 0;
+        IOUserClient *noVerifyRoot = openAs(verifySvc, applekeystored, 0);
+        assert(callVerify4(noVerifyRoot, u64h(-3), 0, validPacked.data(), validPacked.size()) == kIOReturnNotPermitted);
+        assert(callVerify4(noVerifyRoot, u64h(-2), 0, validPacked.data(), validPacked.size()) == kIOReturnNotPermitted);
+        noVerifyRoot->release();
+        gSessionUid = 501;
+
+        // device.verify alone must NOT grant any other privileged selector.
+        {
+            uint64_t bag0 = 0, out1 = 0;
+            uint8_t buf[64]{};
+            for (uint32_t sel : {2u, 3u, 4u, 5u, 6u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 23u, 32u, 40u, 43u, 74u,
+                                 75u, 76u, 77u, 78u, 84u, 85u, 142u, 160u}) {
+                IOExternalMethodArguments a{&bag0, 1, &out1, 1, buf, sizeof(buf)};
+                assert(verifyOnly->externalMethod(sel, &a) == kIOReturnNotPermitted);
+            }
+        }
+
+        // 3. Staging and small handles bypass the entitlement gate without exposing any ShadowHash oracle.
+        {
+            uint64_t stageHandle = 0;
+            IOExternalMethodArguments createArgs{nullptr, 0, &stageHandle, 1};
+            assert(noVerifyAksd->externalMethod(2, &createArgs) == kIOReturnSuccess && stageHandle == 1);
+            uint64_t setSysIn[2] = {stageHandle, 501};
+            IOExternalMethodArguments setSysArgs{setSysIn, 2};
+            assert(noVerifyAksd->externalMethod(5, &setSysArgs) == kIOReturnSuccess);
+            std::vector<uint8_t> badCount(12, 0);
+            for (int32_t h : {1, 2, 9, -1, -4, -5, -7, -8, -9}) {
+                resetWipeWatch();
+                gSha512Finals = 0;
+                const IOReturn rc = callVerify4(noVerifyPlain, u64h(h), 0, validWithAux.data(), validWithAux.size());
+                assert(rc == kAksError && rc != kIOReturnNotPermitted && gSha512Finals == 0);
+                assert(sawFreedSize(validWithAux.size()) && sawFreedSize(goodPw.size()) && allFreedZero && readdirClean);
+                // Malformed payload on small handle returns kIOReturnBadArgument (not kIOReturnNotPermitted).
+                assert(callVerify4(noVerifyPlain, u64h(h), 0, badCount.data(), badCount.size()) ==
+                       kIOReturnBadArgument);
+            }
+            // Malformed 64-bit handles are rejected.
+            assert(callVerify4(verifyOnly, 0x0000000100000000ULL, 0, validPacked.data(), validPacked.size()) ==
+                   kAksError);
+            assert(callVerify4(verifyOnly, 0xffffffff00000001ULL, 0, validPacked.data(), validPacked.size()) ==
+                   kAksError);
+            IOExternalMethodArguments unloadArgs{&stageHandle, 1};
+            assert(noVerifyAksd->externalMethod(4, &unloadArgs) == kIOReturnSuccess);
+        }
+
+        // 4. 2-item LE 4-byte-aligned packed input parse edge cases and buffer wiping on malformed inputs.
+        {
+            assert(callVerify4(verifyOnly, u64h(-501), 0, nullptr, validPacked.size()) == kIOReturnBadArgument);
+            for (uint64_t badLen : {0u, 1u, 4u, 8u, 11u})
+                assert(callVerify4(verifyOnly, u64h(-501), 0, validPacked.data(), badLen) == kIOReturnBadArgument);
+            const std::vector<uint8_t> tooLarge(4097, 0);
+            assert(callVerify4(verifyOnly, u64h(-501), 0, tooLarge.data(), tooLarge.size()) == kIOReturnBadArgument);
+
+            // Exactly 4096 bytes succeeds (password + padded aux item).
+            const std::vector<uint8_t> exactAux(4096 - 4 - 4 - 8 - 4, 0x5a);
+            const std::vector<uint8_t> exact4096 = packVerify(goodPw, exactAux, 0xcc);
+            assert(exact4096.size() == 4096);
+            resetWipeWatch();
+            assert(callVerify4(verifyOnly, u64h(-501), 0, exact4096.data(), exact4096.size()) == kIOReturnSuccess);
+            assert(sawFreedSize(exact4096.size()) && sawFreedSize(goodPw.size()) && allFreedZero && readdirClean);
+
+            // Trailing bytes after item 1 (within the 4096-byte cap) are tolerated and wiped.
+            std::vector<uint8_t> withTrailing = validWithAux;
+            withTrailing.insert(withTrailing.end(), {0xde, 0xad, 0xbe, 0xef, 0x77});
+            resetWipeWatch();
+            assert(callVerify4(verifyOnly, u64h(-501), 0, withTrailing.data(), withTrailing.size()) ==
+                   kIOReturnSuccess);
+            assert(sawFreedSize(withTrailing.size()) && sawFreedSize(goodPw.size()) && allFreedZero && readdirClean);
+
+            // Malformed buffers: bad counts, truncated item headers/bodies/padding, and overflowing item lengths.
+            auto makeRaw = [&](uint32_t count, const std::vector<std::pair<uint32_t, std::vector<uint8_t>>> &items) {
+                std::vector<uint8_t> b;
+                appendLe32(b, count);
+                for (const auto &[lenField, payload] : items) {
+                    appendLe32(b, lenField);
+                    b.insert(b.end(), payload.begin(), payload.end());
+                }
+                return b;
+            };
+            const std::vector<std::vector<uint8_t>> malformed = {
+                makeRaw(0, {{0, {}}, {0, {}}}),                                 // count 0
+                makeRaw(1, {{6, goodPw}, {0, {}}}),                             // count 1
+                makeRaw(3, {{6, goodPw}, {0, {}}}),                             // count 3
+                makeRaw(UINT32_MAX, {{6, goodPw}, {0, {}}}),                    // count UINT32_MAX
+                makeRaw(2, {{6, {'s', 'e', 'c', 'r', 'e', 't'}}}),              // truncated before item 1 header
+                makeRaw(2, {{6, {'s', 'e', 'c', 'r', 'e', 't', 0}}}),           // truncated item 0 pad + item 1
+                makeRaw(2, {{6, {'s', 'e', 'c', 'r', 'e', 't', 0, 0}}, {1, {'a'}}}),  // missing item 1 pad bytes
+                makeRaw(2, {{10, goodPw}, {0, {}}}),                            // item 0 length exceeds buffer
+                makeRaw(2, {{6, {'s', 'e', 'c', 'r', 'e', 't', 0, 0}}, {4, {'a', 'b'}}}),  // item 1 exceeds buffer
+                makeRaw(2, {{0xffffffffu, goodPw}, {0, {}}}),                   // item 0 overflow wrap
+                makeRaw(2, {{0xfffffffdu, goodPw}, {0, {}}}),                   // item 0 pad wrap
+                makeRaw(2, {{0x80000000u, goodPw}, {0, {}}}),                   // item 0 high bit
+                makeRaw(2, {{0, {}}, {0xffffffffu, {}}}),                       // item 1 overflow wrap
+                makeRaw(2, {{0, {}}, {0xfffffffcu, {}}}),                       // item 1 large length
+                // ASN.1 DER is NOT accepted by selector 42.
+                {0x30, 0x0c, 0x04, 0x06, 's', 'e', 'c', 'r', 'e', 't', 0x04, 0x00},
+            };
+            for (const auto &bad : malformed) {
+                assert(bad.size() >= 12);
+                resetWipeWatch();
+                assert(callVerify4(verifyOnly, u64h(-501), 0, bad.data(), bad.size()) == kIOReturnBadArgument);
+                assert(sawFreedSize(bad.size()) && allFreedZero && readdirClean);
+            }
+            // Oversized password (> 1024 bytes) rejected and wiped; exact 1024-byte password accepted and wiped.
+            const std::vector<uint8_t> pwTooLong = packVerify(std::vector<uint8_t>(1025, 'x'), {});
+            resetWipeWatch();
+            assert(callVerify4(verifyOnly, u64h(-501), 0, pwTooLong.data(), pwTooLong.size()) == kIOReturnBadArgument);
+            assert(sawFreedSize(pwTooLong.size()) && allFreedZero && readdirClean);
+            const std::vector<uint8_t> pw1024 = packVerify(std::vector<uint8_t>(1024, 'y'), {});
+            resetWipeWatch();
+            assert(callVerify4(verifyOnly, u64h(-501), 0, pw1024.data(), pw1024.size()) == kAksAuthError);
+            assert(sawFreedSize(pw1024.size()) && sawFreedSize(1024) && allFreedZero && readdirClean);
+            // Reset UID 501's single failure from the 1024-byte test before lock-state checks.
+            assert(callVerify4(verifyOnly, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+        }
+
+        // 5. Entitled verification succeeds without changing device/session lock state and wipes buffers.
+        {
+            uint64_t h501 = u64h(-501);
+            IOExternalMethodArguments lock501{&h501, 1};
+            assert(noVerifyAksd->externalMethod(13, &lock501) == kIOReturnSuccess);
+            assert(lockState(stateReader, -3) == kNeverUnlocked);
+
+            resetWipeWatch();
+            assert(callVerify4(verifyOnly, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+            assert(sawFreedSize(validPacked.size()) && sawFreedSize(goodPw.size()) && allFreedZero && readdirClean);
+            resetWipeWatch();
+            assert(callVerify5(verifyOnly, u64h(-3), 1, validWithAux.data(), validWithAux.size(), 1) ==
+                   kIOReturnSuccess);
+            assert(sawFreedSize(validWithAux.size()) && sawFreedSize(goodPw.size()) && allFreedZero && readdirClean);
+            assert(callVerify4(verifyOnly, u64h(-2), 1, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+            // Device and user session bags remain locked (pure verification).
+            assert(lockState(stateReader, -3) == kNeverUnlocked);
+            uint64_t bagBits = 0;
+            IOExternalMethodArguments ls501{&h501, 1, &bagBits, 1};
+            assert(noVerifySecd->externalMethod(7, &ls501) == kIOReturnSuccess && bagBits == kLockedState);
+
+            // System bag 0, -10, -499, INT32_MIN, and entitled root no-session -3/-2 return kAksError (no UB).
+            for (int32_t h : {0, -10, -499, INT32_MIN})
+                assert(callVerify4(verifyOnly, u64h(h), 0, validPacked.data(), validPacked.size()) == kAksError);
+            gSessionUid = 0;
+            IOUserClient *verifyRoot = openAs(verifySvc, verifyOnlyTask, 0);
+            assert(callVerify4(verifyRoot, u64h(-3), 0, validPacked.data(), validPacked.size()) == kAksError);
+            assert(callVerify4(verifyRoot, u64h(-2), 0, validPacked.data(), validPacked.size()) == kAksError);
+            verifyRoot->release();
+            gSessionUid = 501;
+
+            // Empty password is verified against ShadowHash (rejected for User with 0xe00002ce, accepted for Empty).
+            const std::vector<uint8_t> emptyPacked = packVerify({}, {});
+            assert(emptyPacked.size() == 12);
+            assert(callVerify4(verifyOnly, u64h(-501), 0, emptyPacked.data(), emptyPacked.size()) == kAksAuthError);
+            installUsers(sample("Empty"));
+            assert(callVerify4(verifyOnly, u64h(-501), 0, emptyPacked.data(), emptyPacked.size()) == kIOReturnSuccess);
+            installUsers(sample("User"));
+        }
+
+        // 6. Wrong-password (0xe00002ce), backoff-locked (0xe00002d8), wiping, notifications, and clock behavior.
+        {
+            gLog.clear();
+            takeMessages(verifySvc);
+            for (int attempt = 0; attempt < 5; ++attempt) {
+                resetWipeWatch();
+                assert(callVerify4(verifyOnly, u64h(-501), 0, badPacked.data(), badPacked.size()) == kAksAuthError);
+                assert(sawFreedSize(badPacked.size()) && sawFreedSize(badPw.size()) && allFreedZero && readdirClean);
+            }
+            // Entering backoff emits a lock-state-changed notification without unlocking the bag.
+            assert((takeMessages(verifySvc) == Messages{kChanged}));
+            assert(lockState(stateReader, -3) == kNeverUnlocked);
+            for (const std::string &line : gLog) {
+                assert(line.find("wrong-pw") == std::string::npos);
+                assert(line.find("aux-canary-bytes") == std::string::npos);
+                assert(line.find("secret") == std::string::npos);
+            }
+            // Active 5s lockout rejects even the valid password with 0xe00002d8 without running PBKDF2;
+            // temporary copyin/password buffers are still wiped before return.
+            resetWipeWatch();
+            gSha512Finals = 0;
+            assert(callVerify4(verifyOnly, u64h(-501), 0, validPacked.data(), validPacked.size()) ==
+                   kIOReturnNotReady);
+            assert(gSha512Finals == 0 && sawFreedSize(validPacked.size()) && sawFreedSize(goodPw.size()) &&
+                   allFreedZero && readdirClean);
+            // Continuous clock drives backoff: advancing only absolute time must NOT unlock.
+            gAbsoluteTime += 10 * NSEC_PER_SEC;
+            gSha512Finals = 0;
+            assert(callVerify4(verifyOnly, u64h(-501), 0, validPacked.data(), validPacked.size()) ==
+                   kIOReturnNotReady);
+            assert(gSha512Finals == 0);
+            advanceAwake(4 * NSEC_PER_SEC);
+            gSha512Finals = 0;
+            assert(callVerify4(verifyOnly, u64h(-501), 0, validPacked.data(), validPacked.size()) ==
+                   kIOReturnNotReady);
+            assert(gSha512Finals == 0);
+            // At 5s expiry, wrong attempt #6 returns 0xe00002ce and triggers 10s backoff.
+            advanceAwake(1 * NSEC_PER_SEC);
+            gSha512Finals = 0;
+            assert(callVerify4(verifyOnly, u64h(-501), 0, badPacked.data(), badPacked.size()) == kAksAuthError);
+            assert(gSha512Finals > 0);
+            advanceAwake(9 * NSEC_PER_SEC);
+            gSha512Finals = 0;
+            assert(callVerify4(verifyOnly, u64h(-501), 0, validPacked.data(), validPacked.size()) ==
+                   kIOReturnNotReady);
+            assert(gSha512Finals == 0);
+            // At 10s expiry, valid password succeeds, resets the failure counter, and announces backoff clearance.
+            advanceAwake(1 * NSEC_PER_SEC);
+            takeMessages(verifySvc);
+            assert(callVerify4(verifyOnly, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+            assert((takeMessages(verifySvc) == Messages{kChanged}));
+
+            // Cross-handle sharing: 4 failures on -501 + 1 failure on -3 lock out -2.
+            for (int attempt = 0; attempt < 4; ++attempt)
+                assert(callVerify4(verifyOnly, u64h(-501), 0, badPacked.data(), badPacked.size()) == kAksAuthError);
+            assert(callVerify4(verifyOnly, u64h(-3), 0, badPacked.data(), badPacked.size()) == kAksAuthError);
+            gSha512Finals = 0;
+            assert(callVerify4(verifyOnly, u64h(-2), 0, validPacked.data(), validPacked.size()) == kIOReturnNotReady);
+            assert(gSha512Finals == 0);
+            gContinuousTime += 5 * NSEC_PER_SEC;
+            assert(callVerify4(verifyOnly, u64h(-2), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+
+            // Missing user record returns 0xe00002ce and wipes temporary buffers.
+            resetWipeWatch();
+            assert(callVerify4(verifyOnly, u64h(-999), 0, validWithAux.data(), validWithAux.size()) == kAksAuthError);
+            assert(sawFreedSize(validWithAux.size()) && sawFreedSize(goodPw.size()) && allFreedZero && readdirClean);
+
+            // Concurrent calls serialize cleanly without races.
+            gOnFreeData = nullptr;
+            std::vector<std::future<IOReturn>> futs;
+            for (int i = 0; i < 6; ++i) {
+                futs.push_back(std::async(std::launch::async, [&] {
+                    return callVerify4(verifyAsUser, u64h(-501), 0, badPacked.data(), badPacked.size());
+                }));
+            }
+            int authErrs = 0, blocked = 0;
+            for (auto &f : futs) {
+                const IOReturn rc = f.get();
+                if (rc == kAksAuthError)
+                    ++authErrs;
+                else if (rc == kIOReturnNotReady)
+                    ++blocked;
+                else
+                    assert(false);
+            }
+            assert(authErrs == 5 && blocked == 1);
+            advanceAwake(6 * NSEC_PER_SEC);
+            assert(callVerify4(verifyOnly, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+        }
+
+        // 7. Regression tests for throttle slot isolation and non-eviction.
+        {
+            // Helper: clone sample("User") with a different 3-digit UID (501..517), preserving bplist00 offsets.
+            const std::vector<uint8_t> userBase = sample("User");
+            const std::vector<uint8_t> uid501Marker = {0x53, '5', '0', '1'};
+            size_t markerPos = std::string::npos;
+            for (size_t i = 0; i + uid501Marker.size() <= userBase.size(); ++i) {
+                if (std::memcmp(userBase.data() + i, uid501Marker.data(), uid501Marker.size()) == 0) {
+                    assert(markerPos == std::string::npos);
+                    markerPos = i;
+                }
+            }
+            assert(markerPos != std::string::npos);
+            auto recordForUid = [&](uint32_t uid) {
+                std::vector<uint8_t> rec = userBase;
+                char digits[4];
+                std::snprintf(digits, sizeof(digits), "%03u", uid);
+                std::memcpy(rec.data() + markerPos + 1, digits, 3);
+                return rec;
+            };
+
+            // Repro A (pre-lockout eviction): flooding nonexistent UIDs must not evict uid 501 failures 1..4.
+            {
+                auto *svc = new AppleKeyStore;
+                assert(svc->init());
+                installUsers(userBase);
+                IOUserClient *c = openAs(svc, verifyOnlyTask, 501);
+                for (int attempt = 0; attempt < 4; ++attempt)
+                    assert(callVerify4(c, u64h(-501), 0, badPacked.data(), badPacked.size()) == kAksAuthError);
+                for (int cycle = 0; cycle < 3; ++cycle) {
+                    for (int32_t dummy = 1000; dummy < 1016; ++dummy) {
+                        gSha512Finals = 0;
+                        const IOReturn rc = callVerify4(c, u64h(-dummy), 0, badPacked.data(), badPacked.size());
+                        assert((rc == kAksAuthError || rc == kIOReturnNotReady) && gSha512Finals == 0);
+                    }
+                }
+                assert(callVerify4(c, u64h(-501), 0, badPacked.data(), badPacked.size()) == kAksAuthError);
+                gSha512Finals = 0;
+                assert(callVerify4(c, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnNotReady);
+                assert(gSha512Finals == 0);
+                c->release();
+                destroyService(svc);
+            }
+
+            // Repro B (expired-backoff eviction) + 3600s max backoff clamp.
+            {
+                auto *svc = new AppleKeyStore;
+                assert(svc->init());
+                installUsers(userBase);
+                IOUserClient *c = openAs(svc, verifyOnlyTask, 501);
+                // Failures 1..10: 5..9 incur 5,10,20,40,80s; 10th incurs 160s.
+                for (int attempt = 1; attempt <= 10; ++attempt) {
+                    assert(callVerify4(c, u64h(-501), 0, badPacked.data(), badPacked.size()) == kAksAuthError);
+                    if (attempt >= 5 && attempt < 10)
+                        advanceAwake((5ULL << (attempt - 5)) * NSEC_PER_SEC);
+                }
+                advanceAwake(161 * NSEC_PER_SEC);  // backoff expired; failures==10 must remain tracked
+                for (int32_t dummy = 2000; dummy < 2020; ++dummy) {
+                    gSha512Finals = 0;
+                    const IOReturn rc = callVerify4(c, u64h(-dummy), 0, badPacked.data(), badPacked.size());
+                    assert((rc == kAksAuthError || rc == kIOReturnNotReady) && gSha512Finals == 0);
+                }
+                // 11th failure must apply 320s backoff (not reset to 5s).
+                assert(callVerify4(c, u64h(-501), 0, badPacked.data(), badPacked.size()) == kAksAuthError);
+                advanceAwake(319 * NSEC_PER_SEC);
+                gSha512Finals = 0;
+                assert(callVerify4(c, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnNotReady);
+                assert(gSha512Finals == 0);
+                advanceAwake(1 * NSEC_PER_SEC);
+                // Continue through failure 16 to confirm clamp at 3600s.
+                const uint64_t expectedSecs[] = {640, 1280, 2560, 3600, 3600};
+                for (uint64_t waitSec : expectedSecs) {
+                    assert(callVerify4(c, u64h(-501), 0, badPacked.data(), badPacked.size()) == kAksAuthError);
+                    advanceAwake((waitSec - 1) * NSEC_PER_SEC);
+                    gSha512Finals = 0;
+                    assert(callVerify4(c, u64h(-501), 0, validPacked.data(), validPacked.size()) ==
+                           kIOReturnNotReady);
+                    assert(gSha512Finals == 0);
+                    advanceAwake(1 * NSEC_PER_SEC);
+                }
+                assert(callVerify4(c, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                c->release();
+                destroyService(svc);
+            }
+
+            // Repro C (missing-UID DoS): flooding nonexistent UIDs must not lock out legitimate uid 501.
+            {
+                auto *svc = new AppleKeyStore;
+                assert(svc->init());
+                installUsers(userBase);
+                IOUserClient *c = openAs(svc, verifyOnlyTask, 501);
+                int missingAuth = 0, missingBlocked = 0;
+                for (int32_t dummy = 3000; dummy < 3016; ++dummy) {
+                    for (int attempt = 0; attempt < 5; ++attempt) {
+                        gSha512Finals = 0;
+                        const IOReturn rc = callVerify4(c, u64h(-dummy), 0, badPacked.data(), badPacked.size());
+                        assert(gSha512Finals == 0);
+                        if (rc == kAksAuthError)
+                            ++missingAuth;
+                        else if (rc == kIOReturnNotReady)
+                            ++missingBlocked;
+                        else
+                            assert(false);
+                    }
+                }
+                assert(missingAuth == 5 && missingBlocked == 75);
+                assert(callVerify4(c, u64h(-501), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                c->release();
+                destroyService(svc);
+            }
+
+            // 17th real UID when 16 real UIDs hold failures > 0 (pre-lockout and expired backoff) must fail closed
+            // without evicting any of the 16 tracked real UIDs.
+            {
+                auto *svc = new AppleKeyStore;
+                assert(svc->init());
+                gFiles.clear();
+                gFiles[kUsers] = MockFile{{}, 0, 0755, true};
+                for (uint32_t uid = 501; uid <= 517; ++uid)
+                    gFiles[kUsers + "/user" + std::to_string(uid) + ".plist"] = MockFile{recordForUid(uid)};
+                IOUserClient *c = openAs(svc, verifyOnlyTask, 501);
+                // 501..508: pre-lockout (failures == 1); 509..516: backoff-locked then expired (failures == 5).
+                for (int32_t uid = 501; uid <= 508; ++uid)
+                    assert(callVerify4(c, u64h(-uid), 0, badPacked.data(), badPacked.size()) == kAksAuthError);
+                for (int32_t uid = 509; uid <= 516; ++uid) {
+                    for (int attempt = 0; attempt < 5; ++attempt)
+                        assert(callVerify4(c, u64h(-uid), 0, badPacked.data(), badPacked.size()) == kAksAuthError);
+                }
+                advanceAwake(6 * NSEC_PER_SEC);
+                // 17th real UID (517) fails closed with 0 PBKDF2 for both valid and wrong passwords.
+                gSha512Finals = 0;
+                assert(callVerify4(c, u64h(-517), 0, validPacked.data(), validPacked.size()) == kIOReturnNotReady);
+                assert(callVerify4(c, u64h(-517), 0, badPacked.data(), badPacked.size()) == kIOReturnNotReady);
+                assert(gSha512Finals == 0);
+                // None of 501..508 lost their failure count (4 more failures trigger backoff).
+                for (int32_t uid = 501; uid <= 508; ++uid) {
+                    for (int attempt = 0; attempt < 4; ++attempt)
+                        assert(callVerify4(c, u64h(-uid), 0, badPacked.data(), badPacked.size()) == kAksAuthError);
+                    gSha512Finals = 0;
+                    assert(callVerify4(c, u64h(-uid), 0, validPacked.data(), validPacked.size()) ==
+                           kIOReturnNotReady);
+                    assert(gSha512Finals == 0);
+                }
+                // None of 509..516 lost their expired failure count (1 failure triggers 10s backoff).
+                for (int32_t uid = 509; uid <= 516; ++uid) {
+                    assert(callVerify4(c, u64h(-uid), 0, badPacked.data(), badPacked.size()) == kAksAuthError);
+                    gSha512Finals = 0;
+                    assert(callVerify4(c, u64h(-uid), 0, validPacked.data(), validPacked.size()) ==
+                           kIOReturnNotReady);
+                    assert(gSha512Finals == 0);
+                }
+                advanceAwake(9 * NSEC_PER_SEC);
+                assert(callVerify4(c, u64h(-509), 0, validPacked.data(), validPacked.size()) == kIOReturnNotReady);
+                advanceAwake(1 * NSEC_PER_SEC);
+                // Once uid 509 succeeds (freeing a slot), real uid 517 can verify and succeed.
+                assert(callVerify4(c, u64h(-509), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                assert(callVerify4(c, u64h(-517), 0, validPacked.data(), validPacked.size()) == kIOReturnSuccess);
+                c->release();
+                destroyService(svc);
+            }
+        }
+
+        gOnFreeData = nullptr;
+        verifyOnly->release();
+        verifyAsUser->release();
+        noVerifyLw->release();
+        noVerifySecd->release();
+        noVerifyAksd->release();
+        noVerifyPlain->release();
+        stateReader->release();
+        destroyService(verifySvc);
     }
 
     secd501r->release();

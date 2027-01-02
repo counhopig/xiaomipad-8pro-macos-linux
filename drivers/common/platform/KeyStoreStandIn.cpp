@@ -125,12 +125,15 @@ constexpr uint32_t kSelInternalState = 142;
 constexpr uint32_t kSelSystemCapability = 150;
 constexpr uint32_t kSelRefKey = 43;
 constexpr uint32_t kSelLockDevice = 8, kSelUnlockDevice = 9, kSelChangeSecret = 15, kSelLockDeviceNow = 32;
+constexpr uint32_t kSelVerifyPassword = 42;
 constexpr uint32_t kSelFvNewVek = 74, kSelFvVerify = 75, kSelFvNewKek = 76;
 constexpr uint32_t kSelFvRewrap = 77, kSelFvGetSize = 78, kSelFvSetProtection = 84, kSelFvGetBlobState = 85;
 
 constexpr size_t kMinChipIdBytes = 8, kTagBytes = 8, kMaxKeyBytes = 256, kUserBlobBytes = 24;
 constexpr size_t kMaxConfigBytes = 1024;  // a configuration DER: the grace period plus a passcode or ACM handle
 constexpr size_t kMaxSecretBytes = 1024;  // loginwindow sends strnlen(password, 1024) bytes to MKBUnlockDevice
+constexpr size_t kMaxVerifyPackedBytes = 4096;  // selector 42 packed 2-item input cap
+constexpr uint32_t kVerifyOptBase = 0x200u, kVerifyOptFlag1 = 0x80u, kVerifyOptFlag2 = 0x100u;
 constexpr int64_t kMaxGracePeriod = 0x7fffffff;  // MobileKeyBag reads this value as "screen lock off"
 constexpr uint64_t kSystemHandle = 0, kLockedState = 1, kUnlockedSinceBoot = 4;
 constexpr uint32_t kStateFlags = 4, kUnlockedState = 0, kMinUserUid = 500;
@@ -138,6 +141,10 @@ constexpr int64_t kLockingState = 2;  // MobileKeyBag's "locking": a lock reques
 constexpr int32_t kStagingHandle = 1, kSessionHandle = -2, kDeviceHandle = -3, kAnyCallerDeviceHandle = -6;
 constexpr IOReturn kAksError = static_cast<IOReturn>(0xe00002bc);
 constexpr IOReturn kAksAuthError = static_cast<IOReturn>(0xe00002ce);  // kIOReturnNotReadable -> PlistFile invalid credentials
+// Selector 42 status mapping (verified against 26C62 AppleSEPKeyStore):
+//   - wrong password / missing record -> kAksAuthError (0xe00002ce, kIOReturnNotReadable / _err_sks_to_aks(-5))
+//   - unavailable / backoff-locked    -> kIOReturnNotReady (0xe00002d8 / _err_sks_to_aks(-8))
+constexpr IOReturn kAksSepUnavailableError = static_cast<IOReturn>(0xe007c008);
 constexpr IOReturn kAksUnsupported = static_cast<IOReturn>(0xe00002e6);  // kIOReturnUnsupportedMode -> ownership not supported
 constexpr IOReturn kAksNotFound = static_cast<IOReturn>(0xe00002f0);  // kIOReturnNotFound -> MobileKeyBag -8
 
@@ -151,6 +158,7 @@ constexpr uint32_t kCapFileVault = 1u << 5;     // software FileVault / SecureTo
 constexpr uint32_t kCapDomainSelect = 1u << 6;  // console-domain selection in aks_fv_verify_user_opts (opts & 2)
 constexpr uint32_t kCapInfo = 1u << 8;          // keystore.info internal-state query (selector 142)
 constexpr uint32_t kCapBagUuid = 1u << 9;       // device keybag UUID query (selector 23)
+constexpr uint32_t kCapDeviceVerify = 1u << 10; // password verification on bag 0 or <= -10 (selector 42)
 constexpr uint32_t kCapRefKey = 1u << 7;        // software EC/KEM reference keys (selector 43: oc/osgn/ock/okd/oke/odel/ovk/oskc)
 
 struct ClientRule {
@@ -174,6 +182,7 @@ struct ClientRule {
 //   - domain.select (root): opendirectoryd, applekeystored (console domain opts & 2 in aks_fv_verify_user_opts)
 //   - info: AppleKeyStore read-only internal-state query (selector 142)
 //   - device.uuid: sharingd (device keybag UUID query via selector 23)
+//   - device.verify: keybagd, coreauthd, userauthd, laRemote (password verification via selector 42)
 constexpr ClientRule kClientPolicy[] = {
     {"com.apple.keystore.access-keychain-keys", nullptr, false, kCapState | kCapKeys | kCapRefKey},
     {"com.apple.keystore.sik.access", nullptr, false, kCapRefKey},
@@ -185,13 +194,31 @@ constexpr ClientRule kClientPolicy[] = {
     {"com.apple.keystore.domain.select", nullptr, true, kCapDomainSelect},
     {"com.apple.keystore.info", nullptr, false, kCapInfo},
     {"com.apple.keystore.device.uuid", nullptr, false, kCapBagUuid},
+    {"com.apple.keystore.device.verify", nullptr, false, kCapDeviceVerify},
 };
+
+static_assert((kCapState | kCapKeys | kCapBags | kCapDevice | kCapConfig | kCapFileVault | kCapDomainSelect |
+               kCapRefKey | kCapInfo | kCapBagUuid | kCapDeviceVerify) == 0x7ffu,
+              "capability flags must occupy distinct bits");
 
 void wipe(void *buf, size_t n)
 {
     volatile uint8_t *p = static_cast<volatile uint8_t *>(buf);
     for (size_t i = 0; i < n; ++i)
         p[i] = 0;
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : : "r"(buf) : "memory");
+#endif
+}
+
+uint32_t verifyPasswordOptions(uint32_t flag1, uint32_t flag2)
+{
+    return kVerifyOptBase | (flag1 ? kVerifyOptFlag1 : 0u) | (flag2 ? kVerifyOptFlag2 : 0u);
+}
+
+IOReturn mapVerifyPasswordError(IOReturn backendRc)
+{
+    return backendRc == kAksSepUnavailableError ? kIOReturnNotReady : backendRc;
 }
 
 bool ctEqual(const uint8_t *a, const uint8_t *b, size_t n)
@@ -220,6 +247,34 @@ uint32_t getLe32(const uint8_t in[4])
 {
     return static_cast<uint32_t>(in[0]) | (static_cast<uint32_t>(in[1]) << 8) |
            (static_cast<uint32_t>(in[2]) << 16) | (static_cast<uint32_t>(in[3]) << 24);
+}
+
+struct PackedItem {
+    const uint8_t *data = nullptr;
+    size_t len = 0;
+};
+
+// Parses AppleKeyStore's 2-item LE 4-byte-aligned packed array:
+//   u32 count (== 2), followed by 2 * (u32 itemLen, byte[itemLen], 0..3 pad bytes).
+// Padding bytes are unchecked and trailing bytes after item 1 are tolerated within the caller's cap.
+bool parsePackedItems2(const uint8_t *buf, size_t len, PackedItem items[2])
+{
+    if (!buf || len < 12 || len > kMaxVerifyPackedBytes || getLe32(buf) != 2u)
+        return false;
+    size_t off = 4;
+    for (size_t i = 0; i < 2; ++i) {
+        if (len - off < 4)
+            return false;
+        const size_t itemLen = getLe32(buf + off);
+        off += 4;
+        const size_t pad = (size_t(0) - itemLen) & size_t(3);
+        const size_t rem = len - off;
+        if (itemLen > rem || pad > rem - itemLen)
+            return false;
+        items[i] = PackedItem{buf + off, itemLen};
+        off += itemLen + pad;
+    }
+    return true;
 }
 
 bool normHandle(uint64_t raw, int32_t &out)
@@ -1235,6 +1290,169 @@ public:
     }
 };
 
+// Bounded per-UID failure backoff for selector 42, using the continuous clock so sleep does not reset it.
+// Per-UID slots hold only existing UIDs with failures > 0 and are never evicted until password verification
+// succeeds. Missing/nonexistent UIDs share a separate bucket so floods cannot evict or lock out real UIDs.
+constexpr size_t kMaxThrottleSlots = 16;
+constexpr uint32_t kVerifyFreeAttempts = 5;       // consecutive failures allowed before backoff begins
+// Software-only exponential backoff policy (no hardware/SEP timer constant exists):
+// 5 s base doubling per extra failure, shift capped at 10 (5120 s) and clamped to 3600 s (1 hour).
+constexpr uint32_t kVerifyMaxBackoffShift = 10;
+constexpr uint64_t kVerifyBaseBackoffSec = 5;
+constexpr uint64_t kVerifyMaxBackoffSec = 3600;
+
+class VerifyThrottle {
+    struct Slot {
+        uint32_t uid;
+        uint32_t failures;
+        uint64_t blockedUntil;
+
+        bool isBlocked(uint64_t now) const { return blockedUntil != 0 && now < blockedUntil; }
+
+        void recordFailure(uint64_t now)
+        {
+            if (failures < UINT32_MAX)
+                ++failures;
+            if (failures >= kVerifyFreeAttempts) {
+                const uint32_t extra = failures - kVerifyFreeAttempts;
+                const uint32_t shift = extra < kVerifyMaxBackoffShift ? extra : kVerifyMaxBackoffShift;
+                uint64_t secs = kVerifyBaseBackoffSec << shift;
+                if (secs > kVerifyMaxBackoffSec)
+                    secs = kVerifyMaxBackoffSec;
+                uint64_t ticks = 0;
+                nanoseconds_to_absolutetime(secs * NSEC_PER_SEC, &ticks);
+                blockedUntil = ticks > UINT64_MAX - now ? UINT64_MAX : now + ticks;
+            } else {
+                blockedUntil = 0;
+            }
+        }
+    };
+    IOLock *fLock = nullptr;
+    bool fBusy = false;
+    Slot fSlots[kMaxThrottleSlots]{};
+    Slot fMissing{};
+
+    Slot *findSlotLocked(uint32_t uid)
+    {
+        for (Slot &s : fSlots) {
+            if (s.uid == uid)
+                return &s;
+        }
+        return nullptr;
+    }
+
+    Slot *findFreeSlotLocked()
+    {
+        for (Slot &s : fSlots) {
+            if (s.uid == 0)
+                return &s;
+        }
+        return nullptr;
+    }
+
+    void releaseBusyLocked()
+    {
+        fBusy = false;
+        IOLockWakeup(fLock, &fBusy, false);
+        IOLockUnlock(fLock);
+    }
+
+public:
+    bool init()
+    {
+        fLock = IOLockAlloc();
+        return fLock != nullptr;
+    }
+
+    void destroy()
+    {
+        if (fLock) {
+            IOLockFree(fLock);
+            fLock = nullptr;
+        }
+        fBusy = false;
+        wipe(fSlots, sizeof(fSlots));
+        wipe(&fMissing, sizeof(fMissing));
+    }
+
+    // Read-only slot check: never allocates, mutates, or evicts any slot before ShadowHash lookup.
+    bool begin(uint32_t uid)
+    {
+        if (!fLock)
+            return false;
+        IOLockLock(fLock);
+        while (fBusy)
+            IOLockSleep(fLock, &fBusy, THREAD_UNINT);
+        const uint64_t now = mach_continuous_time();
+        const Slot *slot = findSlotLocked(uid);
+        if (slot && slot->isBlocked(now)) {
+            IOLockUnlock(fLock);
+            return false;
+        }
+        fBusy = true;
+        IOLockUnlock(fLock);
+        return true;
+    }
+
+    bool canTrackRealUid(uint32_t uid)
+    {
+        IOLockLock(fLock);
+        const bool ok = findSlotLocked(uid) != nullptr || findFreeSlotLocked() != nullptr;
+        IOLockUnlock(fLock);
+        return ok;
+    }
+
+    void abort()
+    {
+        IOLockLock(fLock);
+        releaseBusyLocked();
+    }
+
+    // Records a missing-record lookup without allocating or evicting any real-UID slot.
+    // Returns true if the separate missing-UID bucket was already backed off (caller returns kIOReturnNotReady).
+    bool finishMissing(uint32_t uid, bool &backoffChanged)
+    {
+        backoffChanged = false;
+        IOLockLock(fLock);
+        const uint64_t now = mach_continuous_time();
+        if (Slot *slot = findSlotLocked(uid)) {
+            slot->recordFailure(now);
+            backoffChanged = slot->blockedUntil != 0;
+            releaseBusyLocked();
+            return false;
+        }
+        const bool wasBlocked = fMissing.isBlocked(now);
+        if (!wasBlocked)
+            fMissing.recordFailure(now);
+        releaseBusyLocked();
+        return wasBlocked;
+    }
+
+    bool finishReal(uint32_t uid, bool matched)
+    {
+        bool backoffChanged = false;
+        IOLockLock(fLock);
+        const uint64_t now = mach_continuous_time();
+        if (matched) {
+            if (Slot *slot = findSlotLocked(uid)) {
+                backoffChanged = slot->blockedUntil != 0;
+                *slot = Slot{};
+            }
+        } else {
+            Slot *slot = findSlotLocked(uid);
+            if (!slot)
+                slot = findFreeSlotLocked();
+            if (slot) {
+                slot->uid = uid;
+                slot->recordFailure(now);
+                backoffChanged = slot->blockedUntil != 0;
+            }
+        }
+        releaseBusyLocked();
+        return backoffChanged;
+    }
+};
+
 class DeviceLock {
     using Binding = BindingStore::Binding;
     // Only bio events touch the table. Take fBioLock before fLock and
@@ -1314,6 +1532,7 @@ class DeviceLock {
     IOService *fService = nullptr;
     IOLock *fLock = nullptr;
     thread_call_t fExpiry = nullptr;
+    VerifyThrottle fVerifyThrottle;
     bool fLocked = true, fBeenUnlocked = false;
     uint32_t fPasswordUid = 0;  // No cached match. deviceBagUser only accepts UIDs >= kMinUserUid.
     uint8_t fRecordDigest[SHA256_DIGEST_LENGTH] = {};
@@ -1401,7 +1620,7 @@ public:
         fLock = IOLockAlloc();
         fExpiry = fLock ? thread_call_allocate(expire, this) : nullptr;
         if (fNative) fBioLock = IOLockAlloc();
-        return fExpiry && (!fNative || (fBioLock && fPersistence.init(secret)));
+        return fExpiry && fVerifyThrottle.init() && (!fNative || (fBioLock && fPersistence.init(secret)));
     }
 
     void destroy()
@@ -1411,6 +1630,7 @@ public:
             thread_call_free(fExpiry);
             fExpiry = nullptr;
         }
+        fVerifyThrottle.destroy();
         if (fLock) {
             IOLockFree(fLock);
             fLock = nullptr;
@@ -1544,6 +1764,43 @@ public:
         if (first)
             announce(kFirstUnlockMessage);
         return rc;
+    }
+
+    // Pure credential verification for selector 42: enforces per-UID backoff without altering keybag lock state
+    // or minting any session/enrollment grant.
+    IOReturn verifyUserPassword(uint32_t uid, const uint8_t *password, size_t len, uint32_t opts)
+    {
+        (void)opts;
+        if (!fVerifyThrottle.begin(uid))
+            return mapVerifyPasswordError(kAksSepUnavailableError);
+        ShadowHash hash{};
+        const bool found = readShadowHash(uid, hash);
+        if (!found) {
+            wipe(&hash, sizeof(hash));
+            bool backoffChanged = false;
+            const bool missingBlocked = fVerifyThrottle.finishMissing(uid, backoffChanged);
+            if (backoffChanged)
+                announce(kLockStateChangedMessage);
+            if (missingBlocked)
+                return mapVerifyPasswordError(kAksSepUnavailableError);
+            IOLog("AppleKeyStore: password verify for uid %u refused: no usable password record\n", uid);
+            return kAksAuthError;
+        }
+        if (!fVerifyThrottle.canTrackRealUid(uid)) {
+            wipe(&hash, sizeof(hash));
+            fVerifyThrottle.abort();
+            return mapVerifyPasswordError(kAksSepUnavailableError);
+        }
+        const bool matched = passwordMatches(password, len, hash);
+        wipe(&hash, sizeof(hash));
+        const bool backoffChanged = fVerifyThrottle.finishReal(uid, matched);
+        if (backoffChanged)
+            announce(kLockStateChangedMessage);
+        if (!matched) {
+            IOLog("AppleKeyStore: password verify for uid %u refused: the password does not match\n", uid);
+            return kAksAuthError;
+        }
+        return kIOReturnSuccess;
     }
 };
 
@@ -2301,17 +2558,21 @@ struct FvDerBuf {
     FvDerBuf() = default;
     FvDerBuf(const FvDerBuf &) = delete;
     FvDerBuf &operator=(const FvDerBuf &) = delete;
-    ~FvDerBuf()
+    void clear()
     {
         if (data) {
             wipe(data, len);
             IOFreeData(data, len);
+            data = nullptr;
+            len = 0;
         }
     }
 
-    IOReturn copyinFrom(uint64_t addr, uint64_t ulen)
+    ~FvDerBuf() { clear(); }
+
+    IOReturn copyinFrom(uint64_t addr, uint64_t ulen, size_t maxBytes = kMaxFvDerBytes)
     {
-        if (!ulen || ulen > kMaxFvDerBytes)
+        if (!ulen || ulen > maxBytes)
             return kIOReturnBadArgument;
         data = static_cast<uint8_t *>(IOMallocData(static_cast<size_t>(ulen)));
         if (!data)
@@ -2326,12 +2587,7 @@ struct FvDerBuf {
     {
         if (!n)
             return kIOReturnBadArgument;
-        if (data) {
-            wipe(data, len);
-            IOFreeData(data, len);
-            data = nullptr;
-            len = 0;
-        }
+        clear();
         data = static_cast<uint8_t *>(IOMallocData(n));
         if (!data)
             return kIOReturnNoMemory;
@@ -2964,6 +3220,105 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         if (matched && fStore)
             fStore->setUnlocked(static_cast<uint64_t>(-static_cast<int64_t>(uid)), true);
         return fDevice->unlock(matched, len ? uid : 0, session);
+    }
+
+    // Resolves selector 42 handle into the signed effective bag handle and optional user UID.
+    bool resolveVerifyBag(uint64_t raw, int32_t &resolvedBag, uint32_t &uidOut, bool &hasUid) const
+    {
+        int32_t h = 0;
+        if (!normHandle(raw, h))
+            return false;
+        resolvedBag = h;
+        uidOut = 0;
+        hasUid = false;
+        if (h == 0 || h == kAnyCallerDeviceHandle) {
+            resolvedBag = 0;
+            return true;
+        }
+        if (h == kDeviceHandle) {
+            uint32_t uid = 0;
+            if (sessionUser(uid)) {
+                resolvedBag = -static_cast<int32_t>(uid);
+                uidOut = uid;
+                hasUid = true;
+            } else {
+                resolvedBag = 0;
+            }
+            return true;
+        }
+        if (h == kSessionHandle) {
+            if (fUid >= kMinUserUid && fUid <= 0x7fffffff) {
+                resolvedBag = -static_cast<int32_t>(fUid);
+                uidOut = fUid;
+                hasUid = true;
+            } else {
+                resolvedBag = 0;
+            }
+            return true;
+        }
+        if (h <= -10) {
+            const int64_t neg = -static_cast<int64_t>(h);
+            if (neg >= kMinUserUid && neg <= 0x7fffffffLL) {
+                uidOut = static_cast<uint32_t>(neg);
+                hasUid = true;
+            }
+        }
+        return true;
+    }
+
+    // _aks_verify_password (selector 42): scalars (handle[, flag1, packedPtr, packedLen[, flag2]]); no outputs.
+    // Unpacks AppleKeyStore's 2-item LE 4-byte-aligned array (password, optional aux), wipes temporary buffers
+    // immediately, and keeps device/session lock state unchanged.
+    IOReturn verifyPassword(IOExternalMethodArguments *args) const
+    {
+        const uint32_t count = args->scalarInputCount;
+        if ((count != 1 && count != 4 && count != 5) || !args->scalarInput || args->scalarOutputCount != 0 ||
+            args->structureOutputSize != 0 || args->structureOutputDescriptor || args->structureInputSize != 0 ||
+            args->structureInputDescriptor)
+            return kIOReturnBadArgument;
+        int32_t resolvedBag = 0;
+        uint32_t uid = 0;
+        bool hasUid = false;
+        if (!resolveVerifyBag(args->scalarInput[0], resolvedBag, uid, hasUid))
+            return kAksError;
+        if ((resolvedBag == 0 || resolvedBag <= -10) && !hasCap(kCapDeviceVerify))
+            return kIOReturnNotPermitted;
+        uint32_t flag1 = 0, flag2 = 0;
+        uint64_t packedPtr = 0, packedLen = 0;
+        if (count >= 4) {
+            if ((args->scalarInput[1] >> 32) != 0)
+                return kIOReturnBadArgument;
+            flag1 = static_cast<uint32_t>(args->scalarInput[1]);
+            packedPtr = args->scalarInput[2];
+            packedLen = args->scalarInput[3];
+        }
+        if (count == 5) {
+            if ((args->scalarInput[4] >> 32) != 0)
+                return kIOReturnBadArgument;
+            flag2 = static_cast<uint32_t>(args->scalarInput[4]);
+        }
+        if (!packedPtr || packedLen < 12 || packedLen > kMaxVerifyPackedBytes)
+            return kIOReturnBadArgument;
+        static_assert(kMaxVerifyPackedBytes == kMaxFvDerBytes, "verify packed buffer cap");
+        FvDerBuf packed;
+        IOReturn rc = packed.copyinFrom(packedPtr, packedLen, kMaxVerifyPackedBytes);
+        if (rc != kIOReturnSuccess)
+            return rc;
+        PackedItem items[2];
+        if (!parsePackedItems2(packed.data, packed.len, items) || items[0].len > kMaxSecretBytes)
+            return kIOReturnBadArgument;
+        FvDerBuf password;
+        if (items[0].len) {
+            rc = password.alloc(items[0].len);
+            if (rc != kIOReturnSuccess)
+                return rc;
+            memcpy(password.data, items[0].data, items[0].len);
+        }
+        packed.clear();
+        if (!hasUid)
+            return kAksError;
+        const uint32_t opts = verifyPasswordOptions(flag1, flag2);
+        return fDevice->verifyUserPassword(uid, password.data, password.len, opts);
     }
 
     // aks_change_secret: bag, generation, flags byte, old and new password, KEK, further secret, [option flags];
@@ -3909,6 +4264,8 @@ public:
             return lockDevice(args, true);
         case kSelUnlockDevice:
             return unlockDevice(args);
+        case kSelVerifyPassword:
+            return verifyPassword(args);
         case kSelChangeSecret:
             return changeDeviceSecret(args);
         case kSelCreateBag: {
