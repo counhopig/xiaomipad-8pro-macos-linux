@@ -214,6 +214,22 @@ RUBY
 [ ! -e /private/var/db/.AppleSetupDone ] || install_setup_pages ||
     say "could not retain Setup Assistant preferences" >&2
 
+# ESP-only updates keep Data, including older seed_settings.py defaults. Apple OTA cannot boot our pinned kernel.
+disable_macos_updates() (
+    [ ! -e /private/var/db/piano-allow-macos-updates ] || exit 0
+    domain=/Library/Preferences/com.apple.SoftwareUpdate
+    file=$domain.plist
+    [ -d "${domain%/*}" ] && [ -w "${domain%/*}" ] && [ ! -L "$file" ] || exit 0
+    if [ -e "$file" ]; then
+        [ -f "$file" ] && [ -w "$file" ] && /usr/bin/plutil -lint "$file" >/dev/null || exit 0
+    fi
+    for key in AutomaticCheckEnabled AutomaticDownload AutomaticallyInstallMacOSUpdates ConfigDataInstall CriticalUpdateInstall; do
+        [ "$(/usr/bin/plutil -extract "$key" raw -expect bool -o - "$file" 2>/dev/null)" = false ] ||
+            /usr/bin/defaults write "$domain" "$key" -bool false || say "could not disable $key" >&2
+    done
+)
+disable_macos_updates
+
 # Use a successful parse of the entire dictionary. A failed defaults lookup
 # can report a missing key even when the file was inaccessible or malformed.
 airdrop_missing() {

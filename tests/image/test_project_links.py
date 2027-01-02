@@ -160,6 +160,88 @@ def run(listed, applied=None, overrides=(), gui_overrides=(), running=(), loaded
         )
 
 
+class SoftwareUpdate(unittest.TestCase):
+    keys = ('AutomaticCheckEnabled', 'AutomaticDownload', 'AutomaticallyInstallMacOSUpdates',
+            'ConfigDataInstall', 'CriticalUpdateInstall')
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.plist = self.root / 'com.apple.SoftwareUpdate.plist'
+        self.writes = self.root / 'writes'
+        self.writes.touch()
+        tool = self.root / 'tool'
+        tool.write_text(f'#!{sys.executable}\n' + r'''
+import plistlib, sys
+from pathlib import Path
+args = sys.argv[1:]
+p = Path('com.apple.SoftwareUpdate.plist')
+raw = p.read_bytes() if p.exists() else b''
+data = plistlib.loads(raw) if p.exists() else {}
+if args == ['-lint', str(p.absolute())]:
+    sys.exit(0)
+if args[0] == '-extract':
+    assert args[2:] == ['raw', '-expect', 'bool', '-o', '-', str(p.absolute())]
+    value = data.get(args[1])
+    if type(value) is not bool:
+        sys.exit(1)
+    print(str(value).lower())
+else:
+    assert args[:2] == ['write', str(p.absolute().with_suffix(''))] and args[3:] == ['-bool', 'false']
+    with open('writes', 'a') as log:
+        print(args[2], file=log)
+    data[args[2]] = False
+    p.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_BINARY if raw.startswith(b'bplist') else plistlib.FMT_XML))
+''')
+        tool.chmod(0o755)
+        script = SCRIPT.read_text()
+        script = script[script.index('disable_macos_updates()'):script.index('\ndisable_macos_updates\n') + 1]
+        script = script.replace('/Library/Preferences/', str(self.root) + '/').replace('/private/var/db/', './')
+        self.script = script.replace('/usr/bin/plutil', './tool').replace('/usr/bin/defaults', './tool')
+
+    def boot(self):
+        self.writes.write_text('')
+        subprocess.run(['sh', '-uc', self.script + 'disable_macos_updates'], cwd=self.root, check=True, capture_output=True)
+        return self.writes.read_text().splitlines()
+
+    def test_missing_then_unchanged(self):
+        self.assertCountEqual(self.boot(), self.keys)
+        before = self.plist.read_bytes()
+        self.assertEqual(set(plistlib.loads(before)), set(self.keys))
+        self.assertTrue(all(value is False for value in plistlib.loads(before).values()))
+        self.assertEqual(self.boot(), [])
+        self.assertEqual(self.plist.read_bytes(), before)
+
+    def test_upgrade_preserves_other_keys_and_only_writes_changes(self):
+        for fmt in (plistlib.FMT_XML, plistlib.FMT_BINARY):
+            data = dict.fromkeys(self.keys, False)
+            data.update(ConfigDataInstall=True, CriticalUpdateInstall=True, AutomaticDownload=0, Other={'a': [1]})
+            self.plist.write_bytes(plistlib.dumps(data, fmt=fmt))
+            self.assertCountEqual(self.boot(), ['ConfigDataInstall', 'CriticalUpdateInstall', 'AutomaticDownload'])
+            values = plistlib.loads(self.plist.read_bytes())
+            for key in self.keys:
+                self.assertIs(values.pop(key), False)
+            self.assertEqual(values, {'Other': {'a': [1]}})
+            self.assertEqual(self.boot(), [])
+
+    def test_invalid_link_read_only_and_opt_out(self):
+        self.plist.write_bytes(b'invalid')
+        self.assertEqual(self.boot(), [])
+        self.assertEqual(self.plist.read_bytes(), b'invalid')
+        self.plist.unlink()
+        self.plist.symlink_to('missing')
+        self.assertEqual(self.boot(), [])
+        self.plist.unlink()
+        original = plistlib.dumps({'AutomaticDownload': True})
+        self.plist.write_bytes(original)
+        if self.plist.stat().st_uid != 0:
+            self.plist.chmod(0o444)
+            self.assertEqual(self.boot(), [])
+            self.plist.chmod(0o644)
+        (self.root / 'piano-allow-macos-updates').touch()
+        self.assertEqual(self.boot(), [])
+        self.assertEqual(self.plist.read_bytes(), original)
+
+
 class PairingPreference(unittest.TestCase):
     def check_boot(self, contents, *, write=False, error=None, unreadable=False, dangling=False):
         with tempfile.TemporaryDirectory() as directory:

@@ -152,7 +152,7 @@ def overlay(path, volume, recipe, settings, originals):
 def original_settings(tools, os_image, tmp):
     archive = tmp / 'originals.tar'
     empty(archive, 16 << 20)
-    sources = ' '.join(map(q, (seed.USERS, seed.STAFF, seed.ADMIN, seed.LOGIN, seed.DISABLED)))
+    sources = ' '.join(map(q, (seed.USERS, seed.STAFF, seed.ADMIN, seed.LOGIN, seed.DISABLED, seed.SOFTWARE_UPDATE)))
     script = f'''cd System/Library/Templates/Data
 set --
 for path in {sources} {q(seed.TEMPLATE)}/*/{q(seed.GLOBAL)}; do

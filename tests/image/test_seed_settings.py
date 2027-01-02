@@ -31,6 +31,16 @@ def seeded(originals=None, **settings):
 
 
 class NativeDefaults(unittest.TestCase):
+    def test_software_update_seed(self):
+        path = 'Library/Preferences/com.apple.SoftwareUpdate.plist'
+        for originals in ({}, {path: plistlib.dumps({'Catalog': ['keep'], 'AutomaticDownload': True})}):
+            values, *owner = seeded(originals)[path]
+            self.assertEqual(owner, [0o644, 0, 0])
+            for key in ('AutomaticCheckEnabled', 'AutomaticDownload', 'AutomaticallyInstallMacOSUpdates',
+                        'ConfigDataInstall', 'CriticalUpdateInstall'):
+                self.assertIs(values.pop(key), False)
+            self.assertEqual(values, {'Catalog': ['keep']} if originals else {})
+
     def test_seeded_account_allows_software_securetoken(self):
         for auto_login in (True, False):
             with self.subTest(auto_login=auto_login):

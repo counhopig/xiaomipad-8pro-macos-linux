@@ -9,6 +9,7 @@ import re
 import tomllib
 import uuid
 
+SOFTWARE_UPDATE = 'Library/Preferences/com.apple.SoftwareUpdate.plist'
 LOGIN = 'Library/Preferences/com.apple.loginwindow.plist'
 DISABLED_DIR = 'private/var/db/com.apple.xpc.launchd'
 DISABLED = DISABLED_DIR + '/disabled.plist'
@@ -114,10 +115,10 @@ def files(settings, originals):
         board = tomllib.loads((Path(__file__).resolve().parents[1] / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml').read_text())
         yield updated('Library/Preferences/com.apple.keyboardtype.plist',
                       {'keyboardtype': dict(board['desktop']['keyboard_types'])})
-    # macOS updates need Apple's personalised boot, which this hardware cannot take; security data files stay on.
-    yield updated('Library/Preferences/com.apple.SoftwareUpdate.plist', {
+    # macOS updates need Apple's personalised boot, which this hardware cannot take. Keep in sync with project-links.sh.
+    yield updated(SOFTWARE_UPDATE, {
         'AutomaticCheckEnabled': False, 'AutomaticDownload': False, 'AutomaticallyInstallMacOSUpdates': False,
-        'ConfigDataInstall': True, 'CriticalUpdateInstall': True})
+        'ConfigDataInstall': False, 'CriticalUpdateInstall': False})
     name = settings.get('user')
     if not name:
         if settings.get('auto_login') or settings.get('accessibility_keyboard'):
