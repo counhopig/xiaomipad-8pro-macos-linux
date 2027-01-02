@@ -27,6 +27,10 @@ The protected 2 ms turn starts on arrival. Memory diagnostics count PM4
 framing at publication and distinguish contention, requests and arrivals.
 Surface timings separate queue delay, charging, wiring, mapping and job
 scans. SMMU counters track invalidations and status retries.
+`machdep.sm8750_gpu_memory` groups TLBI cuts by origin (unmap, release,
+purge, evict, rebind) and page span (`<=16`, `17–64`, `65–128`, `129–256`,
+`257–512`, `>512`). Each bucket reports cuts, transactions and elapsed
+microseconds excluding wake settle. Total TLBI time includes settle.
 
 Submissions hold the GPU awake through `A830PowerState::acquire/release`. The clock is `A830Governor.h`'s: what the work and the
 frames the display waits for need, no more; `machdep.sm8750_gpu_busy` shows the time spent at each clock.

@@ -39,7 +39,7 @@ Toggle the bundled `PianoTouchKeyboard` in PianoStatus. Choose docked or split, 
 ## 2. Host & Device Preparation
 
 ### 2.1 Linux Host (x86_64)
-Even with prebuilt components the macOS bundle needs this host. Mac Fastboot support does not establish an Apple Silicon build path. Use x86_64 Linux with read/write KVM, Docker, Python 3.12+, file, adb and fastboot. Eight CPUs are recommended. Reserve 75 GiB fresh or 25 GiB with the disk image plus 8 GiB for uncached Docker.
+These requirements cover standard host assembly, including prebuilt bundles. See also [experimental offline assembly on aarch64 Linux](BUILD.en.md#apfs-volumes). Mac Fastboot support does not establish an Apple Silicon build path. Use x86_64 Linux with read/write KVM, Docker, Python 3.12+, file, adb and fastboot. Eight CPUs are recommended. Reserve 75 GiB fresh or 25 GiB with the disk image plus 8 GiB for uncached Docker.
 
 ### 2.2 External Inputs (No Proprietary Binaries in This Repo)
 Stage private host inputs outside the checkout. With `--prebuilt` add zstd/libzstd, keep Docker and KVM and use a fresh empty output. This route skips SDK/KDK checks.
@@ -123,6 +123,8 @@ The desktop ships both `piano-bench` and `piano-metal-probe`. The first two comm
 Check the [gesture settings](https://support.apple.com/guide/mac-help/mchlp1226/mac) in **System Settings → Trackpad → More Gestures**. If set to three fingers, swipe up for Mission Control and down for App Exposé. Use two desktops or one full-screen window to test swiping left and right. To check that macOS controls the action, temporarily turn off the Mission Control gesture, swipe up again, then restore the original setting and repeat.
 
 In `hardware-diag --json`, the item with `key` set to `keyboard` has `metrics` for `mtEndpointSeen`, `trackpadDriverSeen`, `mtRequested`, `mtHostAtLastTouch`, `mtFrameAttempts` and `mtFrameErrors`. Unsampled numeric fields are omitted. Canvas counts appear only in the GUI and its desktop report.
+
+With native multitouch active, the driver waits 80 ms after you lift your finger from a single tap. Starting a two-finger scroll during that interval cancels the pending click to prevent accidental clicks. Physical presses have no such delay.
 
 The optional `piano-keyboard-mt=0` boot argument keeps the pointer, two-finger wheel scrolling and the default three-finger `Control` plus arrow shortcuts. Native pinch is unavailable in this mode. A desktop switch alone may come from the shortcut.
 

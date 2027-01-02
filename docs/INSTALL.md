@@ -17,7 +17,7 @@
 
 `python3 tools/piano-doctor.py --no-device --work-dir "$WORK"` 的 `OK-BACKUP-VERIFIED` 只核对 `gpt.bin` 的 SHA-256 和三镜像的大小、SHA-256。另将 `sha256sum "$WORK/backup/table.txt"` 与原记录 `table_sha256` 比对，核实序列号、磁盘 GUID、解析后的受保护分区前缀及 `android_source` 的原厂来源。缺项或不符就停。
 
-确认 OTA 已完全合并，无待处理快照。禁止手改 `super`。独立启动 Android A，按 `adb devices` 核实授权与序列号后执行下列检查。
+确认 OTA 已完全合并，无待处理快照。遇到 `Unfinished LP snapshot` 时，`stock-probe` / `probe-stock` 会输出限长、只读且脱敏的 COW/OTA 诊断信息（`snapshot_diag=ok/err/oversize`）。即使诊断成功，安装仍会被拒绝。禁止手改 `super`。独立启动 Android A，按 `adb devices` 核实授权与序列号后执行下列检查。
 
 ```sh
 adb -s "$SERIAL" shell getprop ro.boot.slot_suffix

@@ -8,7 +8,7 @@
 ## Scope & Invariants
 
 - Confirm authorization for the device, action and data scope. Recheck the serial after mode changes. Never patch code, bypass checks or switch slots to pass a gate.
-- The macOS bundle, including prebuilt assembly, requires the host below. Gunyah guest images use a separate disposable arm64 Linux builder.
+- Standard macOS bundle assembly, including prebuilt bundles, requires the host below. See also [experimental offline assembly on aarch64 Linux](BUILD.en.md#apfs-volumes). Gunyah guest images use a separate disposable arm64 Linux builder.
 - x86_64 Linux · Python 3.12+ · Docker · KVM (rw) · file · adb · fastboot · 75 GiB (25 GiB cached disk) + 8 GiB (uncached Docker).
 - Run read-only `python3 tools/install preflight` first, then complete [preparation](INSTALL.en.md#preparation). `inspect` boots RAM. Independently verify the digest for direct `--installer-image`. Never manually flash `installer.img`, `UniXNU.efi` or project images to `boot_a` or `boot_b`, write raw `disk.img` or scratch images to UFS, or replay printed sparse operations.
 - Host fresh and reinstall stop at preview. Local fresh starts only from stock. Resume interrupted work only as recorded. Only the owner may hold for 2 seconds to confirm the selected UI transaction. EFI confirmation may write ESP independently. Assistants must never confirm. Follow host progress only during takeover.
@@ -45,7 +45,7 @@ ADB buckets are estimates. Use Phase 2 inspection for uncertain or conflicting g
 - Use a clean checkout matching the release tag and full manifest commit. Check `VERSION`, `git rev-parse HEAD` and Apple build 26C62. Keep keyless inputs, build output and work directories outside the checkout, with none nested inside another. At setup, only `OUT` starts empty. `WORK` must already contain the stock backup, including `$WORK/backup/backup.json`. Use a fresh, empty `UPDATE_WORK` for updates.
 - Source builds need KDK 26.5.2 (25F84), `iPhoneOS26.5.sdk`, `MacOSX26.1.sdk` and owner firmware. The `--prebuilt` route needs zstd/libzstd, all 17 private files and the matching six-file directory or HTTPS URL. Both need Apple restore members and RAM installer dependencies. See [offline inputs](BUILD.en.md#inputs).
 - Check the [firmware rules](BUILD.en.md#inputs). OS3 and OS4 have reference records. Later OTAs remain subject to partition, path, format and size limits. Check the Wi-Fi board file against `androidboot.hwc` independently of the UI region. Global and CSOT hardware remain unverified.
-- Stop unless OTA is fully merged. Never edit `super` by hand or use recursive `chmod`. See [installer architecture](ARCHITECTURE.en.md).
+- Stop unless OTA is fully merged. On `Unfinished LP snapshot`, `stock-probe` / `probe-stock` prints bounded, read-only, redacted COW/OTA diagnostics (`snapshot_diag=ok/err/oversize`). Installation remains blocked even if diagnostics succeed. Never edit `super` by hand or use recursive `chmod`. See [installer architecture](ARCHITECTURE.en.md).
 - Below is the source route. For prebuilt assembly omit `--inputs "$INPUTS"` from Doctor calls to avoid source SDK/KDK checks. Verify actual inputs through the matching build preflight and assembly.
 - **Command**:
   ```sh

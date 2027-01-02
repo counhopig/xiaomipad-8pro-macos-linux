@@ -13,7 +13,14 @@ Cross-reset boot-target mailbox bridging macOS userspace (`PianoStatus.app`, `bo
 - The same privilege applies to `clear-attempts=true`. Clear the guard
   first, then acknowledge a configured trial. An ACK failure still returns
   failure. SDAM offsets are request 0x50, stage 0x4b and trial 0x45.
-- `"fastboot"` writes the PMIC restart reason byte (`PPID 0x071`, reg `0x48`) so the next reset lands directly in Fastboot; other targets update the SDAM2 cross-reset slot read by Stage 0.
+- For `"fastboot"`, the mailbox first calls the kernel KPI
+  `_sm8750_prepare_fastboot()` to mark the restart in progress. On success
+  it clears the SDAM request and writes the PMIC restart reason byte
+  (`PPID 0x071`, reg `0x48`) for the next reset. Other targets update the
+  SDAM2 cross-reset slot read by Stage 0.
+- If reboot fails after `boot-switch next fastboot`, the CLI attempts to
+  clear its request only if the mailbox was initially empty and still
+  shows Fastboot. It leaves pre-existing and unverified requests intact.
 - `BootInventory.h` tracks boot inventory metadata.
 
 ## Read-only OTA status

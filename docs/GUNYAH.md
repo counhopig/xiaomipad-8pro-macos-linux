@@ -3,7 +3,7 @@
 
 [English](GUNYAH.en.md)
 
-以下流程以 `96fa3913` 为准。[更新日志](../CHANGELOG.md)记录了 `f51fb109` 上 Stage 16 只读共享的实机验证。本提交的完整流程仍待平板验证。
+以下流程以 `dev`（`20102d4f`） 为准。[更新日志](../CHANGELOG.md)记录了 `f51fb109` 上 Stage 16 只读共享的实机验证。本提交的完整流程仍待平板验证。
 
 [随包的 `piano-virt`](ARCHITECTURE.md#gunyah-客体) 使用 vmnet，支持[只读探测 `--probe`](BUILD.md#输入)。本指南要求在运行 macOS 的 piano 上另备 `gh-nat` 和 `gh-linux`。非 root 任务可打开 `Sm8750Gunyah` 的类型 1 客户端。驱动检查调用任务，因此 `gh-linux` 须具备 `com.apple.security.hypervisor` 权限。
 

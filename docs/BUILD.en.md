@@ -31,7 +31,7 @@ Public assets omit Apple material, proprietary firmware, calibration and private
 
 ### Owner assembly on a host
 
-Check out the exact commit in the release manifest. The host still needs x86_64 Linux, Python 3.12+, working Docker, read/write KVM, QEMU, static busybox, mtools, zstd/libzstd and the other preflight tools. This route skips SDK/KDK checks, handles Apple restore members locally and builds its RAM installer separately. Set `DIST` to a trusted six-file directory or `https://github.com/counhopig/xiaomipad-8pro-macos-linux/releases/download/v<VERSION>` (replace `<VERSION>` with the version number). For another HTTPS mirror append a trusted digest of the sums file as `#sha256=<64 lowercase hex digits>`. Downloads use a temporary directory. Plain HTTP is rejected. Supply a directory or URL only.
+Check out the exact commit in the release manifest. Standard assembly requires x86_64 Linux, Python 3.12+, working Docker, read/write KVM, QEMU, static busybox, mtools, zstd/libzstd and the other preflight tools. This route skips SDK/KDK checks, handles Apple restore members locally and builds its RAM installer separately. Set `DIST` to a trusted six-file directory or `https://github.com/counhopig/xiaomipad-8pro-macos-linux/releases/download/v<VERSION>` (replace `<VERSION>` with the version number). For another HTTPS mirror append a trusted digest of the sums file as `#sha256=<64 lowercase hex digits>`. Downloads use a temporary directory. Plain HTTP is rejected. Supply a directory or URL only.
 
 Keep `PRIVATE_INPUTS`, empty `HOST_OUT` and any local distribution separate outside the repository. Set `OWNER_FW` to the complete 17-file root. Inspect capacity in a separate directory. This dual-boot example uses inspected sectors and approved Android GiB. For updates match the installed layout exactly. Do not combine with `--development` or `--from-source`.
 
@@ -194,7 +194,18 @@ A Linux build host needs x86_64 QEMU with access to `/dev/kvm`, busybox-static, 
 
 For synthetic image tests, explicitly select `Arm64Tools` (single disk) or `Arm64VolumeTools` (multiple volumes, up to three disks with at most one writable) in `image/apfs_vm.py` to run an ARM64 Linux guest under QEMU TCG. Keep the trusted offline kit read-only throughout. Construction verifies it against the [ARM64 pins](../pins/arm64-apfs.lock.toml). Standard host builds still use x86_64 KVM. Tablet Local and installer entry points are unchanged.
 
-The experimental [ARM64 assembler](../tools/build-support/arm64_bundle.py) builds a private `android-macos` bundle in `/work/bundle`. In an isolated process with trusted read-only inputs, `assemble` uses a verified system disk and `assemble_from_apple` creates one from seven pinned Apple members. Both require matching release artifacts and firmware. Native ARM64 execution awaits validation.
+The experimental [ARM64 assembler](../tools/build-support/arm64_bundle.py) builds a private `android-macos` bundle in `/work/bundle`. In an isolated process with trusted read-only inputs, `assemble` uses a verified system disk and `assemble_from_apple` creates one from seven pinned Apple members. Both require matching release artifacts and firmware.
+
+On `aarch64` Linux, a non-root user can try offline assembly of prebuilt bundles with Python 3.12+ and Bubblewrap (`bwrap`) for isolation. Native execution still awaits validation.
+
+```sh
+tools/build bundle --board piano --prebuilt "$DIST" --arm64-release "$RELEASE" \
+  --inputs "$INPUTS" --output "$OUT" --layout android-macos \
+  --disk-sectors "$SECTORS" --android-gib "$ANDROID_GIB" \
+  --sums-sha256 "$SUMS_SHA256" --manifest-sha256 "$MANIFEST_SHA256"
+```
+
+Use a local directory for `DIST`, a clean release Git checkout for `RELEASE` and a new or empty directory for `OUT`. Supply two positive integers for the exact target GPT sector count (4096 bytes per sector) and Android userdata size in GiB. Obtain the SHA-256 digests of `PREBUILT-SHA256SUMS` and `installer-manifest.json`, respectively, from an independent trusted source (64 lowercase hex digits each). Provide `kit/`, `apple/26C62/`, `installer.img`, `installer-manifest.json` and `piano-firmware/` under `INPUTS`, or specify the firmware directory separately with `--firmware-root`.
 
 Standard host assembly and scanning require x86_64 Linux. See [Apple Silicon build host](#apple-silicon-build-host). The tablet uses native APFS tools inside its arm64 RAM environment. The 1 GiB iSC has three volumes (xART, Hardware, iSCPreboot) and four slots. At `1988ee6a` the pinned `apfsprogs-volume-limit.patch` lets `apfsck` accept four slots while retaining the size-based minimum and upper bound of 100. Rebuild stale tools from current pins if they report `bad maximum volume number`.
 
