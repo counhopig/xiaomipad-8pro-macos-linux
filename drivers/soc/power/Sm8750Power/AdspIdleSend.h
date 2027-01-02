@@ -17,7 +17,8 @@ struct AdspIdleSend {
         return true;
     }
     AdspIdleSend take(unsigned queued) {
-        AdspIdleSend job = queued ? AdspIdleSend{} : *this;
+        AdspIdleSend job = *this;
+        if (queued) job.length = 0; // Report refusal after releasing the lock.
         *this = {};
         return job;
     }
@@ -25,7 +26,15 @@ struct AdspIdleSend {
     // DSP thread only, after releasing the client lock. Never request a
     // remote intent or retry on TX backpressure.
     bool attempt(QcomGlink *g, QcomGlinkChannel *c, IOLock *lock, const uint32_t &queued) const {
-        if (!fill || !c || !c->up || g->broken) return false;
+        if (!fill) return false;
+        if (length && submit(g,c,lock,queued)) return true;
+        fill(token,nullptr,0);
+        return false;
+    }
+
+private:
+    bool submit(QcomGlink *g, QcomGlinkChannel *c, IOLock *lock, const uint32_t &queued) const {
+        if (!c || !c->up || g->broken) return false;
         if (g->retry_pending || qcom_glink_tx_avail(&g->tx) < ((16 + length + 7) & ~7u)) return false;
         for (const auto &intent : c->remote) {
             if (!intent.valid || intent.busy || intent.size < length) continue;

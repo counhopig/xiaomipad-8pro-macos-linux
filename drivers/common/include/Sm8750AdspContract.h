@@ -51,7 +51,8 @@ int sm8750_adsp_send_checked(Sm8750AdspChannel *channel, const void *data, uint3
 
 /* Best-effort diagnostic only. One replaceable callback per channel, outside
  * the reliable FIFO. Return nonzero to supply a still-current frame on the
- * DSP thread. A successful offer (0) does not guarantee transmission. */
+ * DSP thread. A refused dispatch calls fill(token, NULL, 0) outside the
+ * client lock, possibly after supplying bytes. Superseded offers are silent. */
 typedef int (*Sm8750AdspFill)(uint32_t token, uint8_t *data, uint32_t length);
 int sm8750_adsp_send_idle(Sm8750AdspChannel *channel, Sm8750AdspFill fill, uint32_t token, uint32_t length);
 

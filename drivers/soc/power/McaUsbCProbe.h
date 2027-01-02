@@ -12,7 +12,25 @@ class McaUsbCProbe {
         const char *status;
         uint32_t rc, size, words[3];
     } samples[8] = {};
-    unsigned done = 0;
+    unsigned done = 0, retries = 0;
+    uint64_t nextOffer = 0, nextStart = 0;
+    unsigned attachment = 0;
+    uint32_t generation = 0;
+
+    bool refused(int rc) {
+        pending = false;
+        // Two more idle opportunities per slot, spaced by a worker tick
+        // (100 ms during UCSI). Never retry a possible wire timeout.
+        if (rc == -1 && retries < 2) {
+            ++retries;
+            nextOffer = sent + 100;
+            return false;
+        }
+        samples[done++] = {"send", uint32_t(rc), 0, {}};
+        invalid = true;
+        retries = 0;
+        return true;
+    }
     uint64_t sent = 0;
     bool pending = false, invalid = false;
     uint32_t offers[7][3] = {};
@@ -55,7 +73,7 @@ public:
     struct Reply {
         uint32_t epoch, pd, id, prop, size;
         uint64_t at, deadline;
-        bool duplicate, waking;
+        bool duplicate, waking, busy;
         uint8_t bytes[280];
 
         void wake() {
@@ -91,7 +109,7 @@ public:
         }
 
         bool capture(uint32_t link, uint32_t service, const uint8_t *p, unsigned n, uint64_t now) {
-            if (!prop || epoch != link || pd != service || n < 24 || pbat_le32(p) != PBM_OWNER ||
+            if (busy || !prop || epoch != link || pd != service || n < 24 || pbat_le32(p) != PBM_OWNER ||
                 pbat_le32(p+4) != PBM_TYPE_REQUEST || pbat_le32(p+8) != 1 ||
                 pbat_le32(p+12) != prop || pbat_le32(p+20) != id) return false;
             if (!size) {
@@ -139,30 +157,54 @@ public:
         return true;
     }
 
+    // Track the published snapshot. Pending notifications and age suspend
+    // write authorization without changing the attachment. Retire under the inbox
+    // lock, even while control owns the bus. Wait one quiet second and
+    // space starts by at least one full eight-slot timeout window.
+    bool observe(Reply &r, const Sm8750ChargeContract &c, uint64_t now) {
+        const unsigned state = !c.status_valid ? 1 :
+            2u | (c.connected ? 4u : 0u) | (c.connected && c.sink ? 8u : 0u) |
+            (c.valid ? 16u : 0u) | (sm8750_contract_power_mode(&c) << 5);
+        if (!attachment || (attachment == state && generation == c.generation)) {
+            generation = c.generation;
+            attachment = state;
+            return false;
+        }
+        const auto limit = nextStart;
+        r = {};
+        *this = {};
+        attachment = state;
+        generation = c.generation;
+        nextStart = limit;
+        nextOffer = now + McaInput::kTimeoutMs;
+        if (nextOffer < limit) nextOffer = limit;
+        return true;
+    }
+
     bool complete() const { return done == 8; }
 
     // True when a send error completed a slot immediately.
     template<class Send>
     bool poll(McaInput &in, uint64_t now, Send send) {
-        if (complete() || pending || in.pending || in.source.busy() || in.field != McaInput::Count) return false;
+        if (now < nextOffer || complete() || pending || in.pending || in.source.busy() || in.field != McaInput::Count) return false;
+        if (!done && !retries) nextStart = now + 8*McaInput::kTimeoutMs;
         sent = now;
         pending = true;
         int rc = 0;
         if (!in.read(props[done%4], [&](const uint8_t *p, unsigned n) {
             rc = send(p,n);
             return rc;
-        },true)) {
-            samples[done++] = {"send", uint32_t(rc), 0, {}};
-            invalid = true;
-            pending = false;
-            return true;
-        }
+        },true)) return refused(rc);
         return false;
     }
 
     // Called under the inbox lock. Match the entire fixed GET payload,
     // including all seven possible OS3 PDO tuples, across both rounds.
     bool collect(Reply &r, uint64_t now) {
+        if (pending && r.busy) {
+            r = {};
+            return refused(-1);
+        }
         if (!pending || (!r.size && now - sent < McaInput::kTimeoutMs)) return false;
         Sample &s = samples[done];
         s.size = r.size;
@@ -181,6 +223,7 @@ public:
                 else if (word != v) invalid = true;
             } else if (i ? v != 0 : done >= 4 && samples[done-4].words[0] != v) invalid = true;
         }
+        retries = 0;
         ++done;
         pending = false;
         r = {};
