@@ -161,12 +161,14 @@ def run(listed, applied=None, overrides=(), gui_overrides=(), running=(), loaded
 
 
 class SoftwareUpdate(unittest.TestCase):
-    keys = ('AutomaticCheckEnabled', 'AutomaticDownload', 'AutomaticallyInstallMacOSUpdates',
+    keys = ('SplatEnabled', 'AutomaticDownload', 'AutomaticallyInstallMacOSUpdates',
             'ConfigDataInstall', 'CriticalUpdateInstall')
 
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.plist = self.root / 'com.apple.SoftwareUpdate.plist'
+        self.managed = self.root / 'Managed Preferences' / self.plist.name
+        self.allow = self.root / 'piano-allow-macos-updates'
         self.writes = self.root / 'writes'
         self.writes.touch()
         tool = self.root / 'tool'
@@ -174,7 +176,7 @@ class SoftwareUpdate(unittest.TestCase):
 import plistlib, sys
 from pathlib import Path
 args = sys.argv[1:]
-p = Path('com.apple.SoftwareUpdate.plist')
+p = Path(args[1]) if args[0] == '-lint' else Path('com.apple.SoftwareUpdate.plist')
 raw = p.read_bytes() if p.exists() else b''
 data = plistlib.loads(raw) if p.exists() else {}
 if args == ['-lint', str(p.absolute())]:
@@ -196,11 +198,16 @@ else:
         script = SCRIPT.read_text()
         script = script[script.index('disable_macos_updates()'):script.index('\ndisable_macos_updates\n') + 1]
         script = script.replace('/Library/Preferences/', str(self.root) + '/').replace('/private/var/db/', './')
+        script = script.replace('/Library/Managed Preferences', str(self.managed.parent))
+        script = script.replace('/usr/sbin/chown 0:0', 'true')
         self.script = script.replace('/usr/bin/plutil', './tool').replace('/usr/bin/defaults', './tool')
 
     def boot(self):
         self.writes.write_text('')
-        subprocess.run(['sh', '-uc', self.script + 'disable_macos_updates'], cwd=self.root, check=True, capture_output=True)
+        script = 'say() { echo "$*"; }\n' + self.script + 'disable_macos_updates\necho continued'
+        result = subprocess.run(['sh', '-euc', script], cwd=self.root, check=True, capture_output=True, text=True)
+        self.assertEqual(result.stdout, 'continued\n')
+        self.stderr = result.stderr
         return self.writes.read_text().splitlines()
 
     def test_missing_then_unchanged(self):
@@ -210,6 +217,88 @@ else:
         self.assertTrue(all(value is False for value in plistlib.loads(before).values()))
         self.assertEqual(self.boot(), [])
         self.assertEqual(self.plist.read_bytes(), before)
+
+    def test_managed_policy_matches_seed_and_opt_out_removes_only_ours(self):
+        self.boot()
+        seed = runpy.run_path(str(SCRIPT.with_name('seed_settings.py')))
+        files = {name: data for name, data, *_ in seed['files']({}, {})}
+        policy = self.managed.read_bytes()
+        self.assertEqual(policy, files['Library/Managed Preferences/' + self.plist.name])
+        self.assertEqual(self.managed.stat().st_mode & 0o777, 0o644)
+        before = self.managed.stat().st_mtime_ns
+        self.assertEqual(self.boot(), [])
+        self.assertEqual(self.managed.stat().st_mtime_ns, before)
+        self.allow.touch()
+        self.assertEqual(self.boot(), [])
+        self.assertFalse(self.managed.exists())
+        self.allow.unlink()
+        self.boot()
+        self.assertEqual(self.managed.read_bytes(), policy)
+
+    def replace_after_comparison(self):
+        self.boot()
+        self.allow.touch()
+        replacement = self.root / 'mdm'
+        replacement.write_bytes(plistlib.dumps({'Catalog': ['managed']}))
+        compare = self.root / 'compare'
+        compare.write_text('#!/bin/sh\n/usr/bin/cmp "$@" || exit $?\nmv mdm "Managed Preferences/' + self.plist.name + '"\n')
+        compare.chmod(0o755)
+        self.script = self.script.replace('/usr/bin/cmp', './compare')
+        return replacement.stat().st_ino
+
+    def test_opt_out_preserves_replacement_after_comparison(self):
+        identity = self.replace_after_comparison()
+        self.assertEqual(self.boot(), [])
+        self.assertEqual(self.managed.stat().st_ino, identity)
+        self.assertEqual(plistlib.loads(self.managed.read_bytes()), {'Catalog': ['managed']})
+
+    def test_restore_never_clobbers_a_second_writer(self):
+        identity = self.replace_after_comparison()
+        (self.root / 'second').write_bytes(b'newer')
+        self.script = self.script.replace('link $saved, $path', 'rename "second", $path or die $!; link $saved, $path')
+        self.assertEqual(self.boot(), [])
+        self.assertEqual(self.managed.read_bytes(), b'newer')
+        saved, = self.managed.parent.glob('.piano.*/policy')
+        self.assertEqual(saved.stat().st_ino, identity)
+        self.assertIn(str(saved), self.stderr)
+
+    def test_comparison_error_logged_and_boot_continues(self):
+        self.boot()
+        self.allow.touch()
+        self.script = self.script.replace('/usr/bin/cmp', 'sh -c "exit 2"')
+        self.assertEqual(self.boot(), [])
+        self.assertIn('Software Update policy', self.stderr)
+        self.assertTrue(self.managed.exists())
+
+    def test_bad_plists_logged_and_boot_continues(self):
+        self.managed.parent.mkdir()
+        self.managed.write_bytes(b'bad managed')
+        self.plist.write_bytes(b'bad ordinary')
+        self.assertEqual(self.boot(), [])
+        self.assertIn('Software Update policy', self.stderr)
+        self.assertIn('Software Update preferences', self.stderr)
+        self.assertEqual(self.managed.read_bytes(), b'bad managed')
+        self.assertEqual(self.plist.read_bytes(), b'bad ordinary')
+        self.managed.unlink()
+        self.managed.mkdir()
+        self.plist.unlink()
+        self.assertCountEqual(self.boot(), self.keys)
+        self.assertIn('Software Update policy', self.stderr)
+        self.assertTrue(self.managed.is_dir())
+
+    def test_preserve_custom_policy_and_neighbors(self):
+        self.managed.parent.mkdir()
+        pages = self.managed.with_name('com.apple.SetupAssistant.managed.plist')
+        user = self.managed.parent / 'admin' / self.plist.name
+        user.parent.mkdir()
+        custom = plistlib.dumps(dict.fromkeys((*self.keys, 'AutomaticCheckEnabled'), False))
+        for path in (pages, user, self.managed):
+            path.write_bytes(custom)
+        self.boot()
+        self.allow.touch()
+        self.assertEqual(self.boot(), [])
+        for path in (pages, user, self.managed):
+            self.assertEqual(path.read_bytes(), custom)
 
     def test_upgrade_preserves_other_keys_and_only_writes_changes(self):
         for fmt in (plistlib.FMT_XML, plistlib.FMT_BINARY):

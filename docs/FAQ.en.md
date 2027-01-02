@@ -77,9 +77,13 @@ Apple Universal Control does not work out of the box on `piano`. [Apple requires
 
 ## How do I check for and install updates
 
-Apple OTA updates can break the kernel and drivers pinned to `26C62`. On fresh installs and after ESP-only upgrades, piano turns off automatic macOS checks, downloads and installation at boot, including system data and critical security updates. This leaves security fixes unapplied. Manual OTA updates remain unsupported. App Store installs and PianoStatus checks are separate.
+Apple OTA updates can break the kernel and drivers pinned to `26C62`. Manual OTA remains unsupported. App Store installs and PianoStatus checks run independently.
 
-Inspect with `defaults read /Library/Preferences/com.apple.SoftwareUpdate`. Advanced users can run `sudo touch /var/db/piano-allow-macos-updates` before changing Software Update settings. This skips enforcement on future boots without restoring previous values. To enforce again, run `sudo rm /var/db/piano-allow-macos-updates` and restart.
+On fresh installs and at each boot, including ESP-only upgrades, piano sets five values to `false` in `/Library/Preferences/com.apple.SoftwareUpdate.plist`. They cover automatic downloads (`AutomaticDownload`), macOS upgrades (`AutomaticallyInstallMacOSUpdates`), system data (`ConfigDataInstall`), critical security updates (`CriticalUpdateInstall`) and Background Security Improvements (`SplatEnabled`, RSR). Security fixes may go unapplied.
+
+Inspect both files with `plutil -p`, quoting paths with spaces. In `/Library/Managed Preferences/com.apple.SoftwareUpdate.plist`, piano adds `AutomaticCheckEnabled` to the five keys. On macOS 27.3 (`26C62`), CFPreferences reported all six as forced and false. Apple force-enrolls `autoCheckForUpdates` at boot and removes the ordinary `AutomaticCheckEnabled` default. Consequently, `softwareupdate --schedule` may still report checking on even with downloads and installation disabled. Cold-boot enforcement still needs verification.
+
+To opt out, run `sudo touch /var/db/piano-allow-macos-updates` and reboot. This removes piano’s unchanged managed file and stops reapplying defaults. Custom policies remain intact. Previous values are not restored. Adjust Software Update settings yourself. To reapply piano’s policy, run `sudo rm /var/db/piano-allow-macos-updates` and reboot.
 
 PianoStatus compares its build version from root `VERSION` with the highest eligible version in both changelogs on main. Ties favor installed-version coverage, entry count and then language preference. Checks normally run daily or on demand. A restart is optional when an update target exists.
 

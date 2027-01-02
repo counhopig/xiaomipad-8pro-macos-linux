@@ -6,6 +6,7 @@ import io
 import json
 import os
 import platform
+import plistlib
 import re
 import shutil
 import subprocess
@@ -358,6 +359,47 @@ class VolumePermissions(unittest.TestCase):
             os.umask(previous)
         for directory in ('Cryptexes', 'Cryptexes/OS', 'Library', 'Library/Displays'):
             self.assertEqual((root / directory).stat().st_mode & 0o777, 0o755)
+
+    def test_update_recipes_merge_once_with_template(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        ordinary, managed = build_volumes.seed.SOFTWARE_UPDATE, build_volumes.seed.MANAGED_UPDATE
+        originals = {path: plistlib.dumps({'Template': 1, 'Catalog': 'old'}) for path in (ordinary, managed)}
+        custom = {'Catalog': ['keep'], 'AutomaticDownload': True}
+        (root / 'custom').write_bytes(plistlib.dumps(custom))
+        files = [dict(volume='Data', path=path, source='custom', mode=0o640) for path in (ordinary, managed)]
+        for allow in (False, True):
+            archive = root / f'{allow}.tar'
+            if allow:
+                originals[build_volumes.seed.ALLOW_UPDATES] = b''
+            build_volumes.overlay(archive, 'Data', {'base': root, 'file': files}, {}, originals)
+            with tarfile.open(archive) as tar:
+                for path in (ordinary, managed):
+                    self.assertEqual(tar.getnames().count(path), 1)
+                    self.assertEqual(tar.getmember(path).mode, 0o640)
+                    expected = dict(custom, Template=1)
+                    if path == ordinary and not allow:
+                        expected.update(dict.fromkeys(('AutomaticDownload', 'AutomaticallyInstallMacOSUpdates',
+                                                       'ConfigDataInstall', 'CriticalUpdateInstall', 'SplatEnabled'), False))
+                    self.assertEqual(plistlib.loads(tar.extractfile(path).read()), expected)
+
+        with self.assertRaisesRegex(ValueError, 'duplicate update destination'):
+            build_volumes.overlay(root / 'duplicate.tar', 'Data', {'base': root, 'file': files * 2}, {}, {})
+
+    def test_data_recipe_preserves_managed_updates_and_opt_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            managed = 'Library/Managed Preferences/com.apple.SoftwareUpdate.plist'
+            (root / 'custom').write_bytes(b'custom')
+            (root / 'allow').touch()
+            files = [{'volume': 'Data', 'path': managed, 'source': 'custom'},
+                     {'volume': 'Data', 'path': 'private/var/db/piano-allow-macos-updates', 'source': 'allow'}]
+            for count in (1, 2):
+                archive = root / f'{count}.tar'
+                build_volumes.overlay(archive, 'Data', {'base': root, 'file': files[:count]}, {}, {})
+                with tarfile.open(archive) as tar:
+                    self.assertEqual(tar.getnames().count(managed), 1)
+                    self.assertEqual(tar.extractfile(managed).read(), b'custom')
+                    self.assertEqual('Library/Preferences/com.apple.SoftwareUpdate.plist' in tar.getnames(), count == 1)
 
     def test_overlay_parents(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

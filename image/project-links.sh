@@ -216,14 +216,74 @@ RUBY
 
 # ESP-only updates keep Data, including older seed_settings.py defaults. Apple OTA cannot boot our pinned kernel.
 disable_macos_updates() (
-    [ ! -e /private/var/db/piano-allow-macos-updates ] || exit 0
+    allow=/private/var/db/piano-allow-macos-updates
+    managed='/Library/Managed Preferences/com.apple.SoftwareUpdate.plist'
+    keys='AutomaticDownload AutomaticallyInstallMacOSUpdates ConfigDataInstall CriticalUpdateInstall SplatEnabled'
+    # 26C62 removes AutomaticCheckEnabled from ordinary defaults. Match seed_settings.py byte for byte
+    # so opt-out leaves third-party policies alone, even if they set the same keys.
+    policy() {
+        printf '%s' '<plist version="1.0"><dict><!-- piano -->'
+        printf '<key>%s</key><false/>' AutomaticCheckEnabled $keys
+        printf '%s\n' '</dict></plist>'
+    }
+    valid_plist() {
+        [ -f "$1" ] && /usr/bin/plutil -lint "$1" >/dev/null
+    }
+    remove_policy() (
+        # Keep the compared inode open. A management agent can rename a new
+        # policy over the public name even after a successful comparison.
+        exec 3< "$managed" || exit 1
+        policy | /usr/bin/cmp -s - /dev/fd/3 || { [ "$?" = 1 ] && exit 0; exit 1; }
+        stage=$(/usr/bin/mktemp -d "$dir/.piano.XXXXXXXX") || exit 1
+        trap '/bin/rmdir "$stage"' EXIT
+        # Only unlink in our private directory. Restore a raced replacement
+        # exclusively. If another writer wins too, retain and report its path.
+        policy | /usr/bin/perl -e '
+            my ($path, $saved) = @ARGV;
+            open my $file, "<&=3" or die $!;
+            my @before = stat $file or die $!;
+            my $expected = <STDIN>;
+            defined $expected or die "missing policy";
+            rename $path, $saved or die $!;
+            my @after = lstat $saved;
+            my $data;
+            my $same = @after && -f _ && $before[0] == $after[0] && $before[1] == $after[1];
+            my $size = $same && seek($file, 0, 0) && read($file, $data, length($expected) + 1);
+            unless ($size && $data eq $expected) {
+                link $saved, $path or die "policy retained at $saved: $!";
+            }
+            unlink $saved or die "$saved: $!";
+        ' "$managed" "$stage/policy"
+    )
+    manage_policy() (
+        dir=${managed%/*}
+        [ ! -L "$dir" ] && [ ! -L "$managed" ] || exit 1
+        if [ -e "$managed" ]; then
+            valid_plist "$managed" || exit 1
+            [ ! -e "$allow" ] || remove_policy
+            exit $?
+        fi
+        [ ! -e "$allow" ] || exit 0
+        /bin/mkdir -p "$dir" || exit 1
+        tmp=$(/usr/bin/mktemp "$managed.XXXXXXXX") || exit 1
+        trap '/bin/rm -f "$tmp"' EXIT
+        # Publish exclusively so a concurrent management write wins.
+        policy > "$tmp" && /usr/sbin/chown 0:0 "$tmp" && /bin/chmod 0644 "$tmp" &&
+            /usr/bin/perl -e 'link($ARGV[0], $ARGV[1]) or die $!' "$tmp" "$managed"
+    )
+    manage_policy || say "could not apply Software Update policy" >&2
+    [ ! -e "$allow" ] || exit 0
     domain=/Library/Preferences/com.apple.SoftwareUpdate
     file=$domain.plist
-    [ -d "${domain%/*}" ] && [ -w "${domain%/*}" ] && [ ! -L "$file" ] || exit 0
-    if [ -e "$file" ]; then
-        [ -f "$file" ] && [ -w "$file" ] && /usr/bin/plutil -lint "$file" >/dev/null || exit 0
-    fi
-    for key in AutomaticCheckEnabled AutomaticDownload AutomaticallyInstallMacOSUpdates ConfigDataInstall CriticalUpdateInstall; do
+    writable_preferences() {
+        [ -d "${domain%/*}" ] && [ -w "${domain%/*}" ] && [ ! -L "$file" ] || return 1
+        [ ! -e "$file" ] || { [ -w "$file" ] && valid_plist "$file"; }
+    }
+    writable_preferences || {
+        say "invalid or inaccessible Software Update preferences: $file" >&2
+        exit 0
+    }
+    for key in $keys; do
         [ "$(/usr/bin/plutil -extract "$key" raw -expect bool -o - "$file" 2>/dev/null)" = false ] ||
             /usr/bin/defaults write "$domain" "$key" -bool false || say "could not disable $key" >&2
     done

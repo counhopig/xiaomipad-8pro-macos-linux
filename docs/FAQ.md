@@ -77,9 +77,13 @@ xattr -dr com.apple.quarantine /Applications/Example.app
 
 ## 怎么检查和安装更新
 
-Apple OTA 更新可能导致固定在 `26C62` 的内核和驱动失效。全新安装或仅升级 ESP 后，piano 每次启动都会关闭 macOS 自动检查、下载和安装，包括系统数据和关键安全更新。这意味着安全修复也不会自动安装。仍不支持手动 OTA 更新。App Store 安装和 PianoStatus 检查独立运行。
+Apple OTA 更新可能导致固定在 `26C62` 的内核和驱动失效。仍不支持手动 OTA 更新。App Store 安装和 PianoStatus 检查独立运行。
 
-用 `defaults read /Library/Preferences/com.apple.SoftwareUpdate` 查看设置。高级用户可先运行 `sudo touch /var/db/piano-allow-macos-updates`，再自行调整「软件更新」设置。此后启动会跳过设置，不会恢复旧值。要重新启用保护，运行 `sudo rm /var/db/piano-allow-macos-updates` 并重启。
+新装和每次启动时（含仅升级 ESP 后），piano 将 `/Library/Preferences/com.apple.SoftwareUpdate.plist` 中的五项设为 `false`，分别控制自动下载（`AutomaticDownload`）、macOS 升级（`AutomaticallyInstallMacOSUpdates`）、系统数据（`ConfigDataInstall`）、关键安全更新（`CriticalUpdateInstall`）和后台安全改进（`SplatEnabled`，RSR）。这可能导致安全修复未安装。
+
+可用 `plutil -p` 查看两个文件，含空格的路径需加引号。piano 在 `/Library/Managed Preferences/com.apple.SoftwareUpdate.plist` 中另加 `AutomaticCheckEnabled`。macOS 27.3（`26C62`）实测 CFPreferences 将这六项均读为强制的假值。Apple 在启动时强制启用 `autoCheckForUpdates`，并删除普通偏好中的 `AutomaticCheckEnabled`。因此即使已禁用自动下载和安装，`softwareupdate --schedule` 仍可能显示检查已开启。冷启动后的执行效果仍待验证。
+
+如需退出，运行 `sudo touch /var/db/piano-allow-macos-updates` 并重启。系统会移除 piano 写入且未经修改的管理文件，停止重设默认值，保留自定义策略。旧值不会自动恢复，请自行调整「软件更新」设置。要重新启用保护，运行 `sudo rm /var/db/piano-allow-macos-updates` 并重启。
 
 PianoStatus 从根目录 `VERSION` 取得构建版本，与 main 双语日志中最高合格版本比较。版本相同时依次考虑已装版覆盖、条目数和语言偏好。通常每天自动检查一次，也可手动检查。有更新启动项时可选择重启。
 

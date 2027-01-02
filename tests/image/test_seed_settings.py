@@ -36,10 +36,17 @@ class NativeDefaults(unittest.TestCase):
         for originals in ({}, {path: plistlib.dumps({'Catalog': ['keep'], 'AutomaticDownload': True})}):
             values, *owner = seeded(originals)[path]
             self.assertEqual(owner, [0o644, 0, 0])
-            for key in ('AutomaticCheckEnabled', 'AutomaticDownload', 'AutomaticallyInstallMacOSUpdates',
+            for key in ('SplatEnabled', 'AutomaticDownload', 'AutomaticallyInstallMacOSUpdates',
                         'ConfigDataInstall', 'CriticalUpdateInstall'):
                 self.assertIs(values.pop(key), False)
             self.assertEqual(values, {'Catalog': ['keep']} if originals else {})
+
+    def test_preserve_custom_managed_preferences_and_opt_out(self):
+        custom = 'Library/Managed Preferences/com.apple.SoftwareUpdate.plist'
+        self.assertNotIn(custom, seeded({custom: plistlib.dumps({'Custom': True})}))
+        out = seeded({'private/var/db/piano-allow-macos-updates': b''})
+        self.assertNotIn(custom, out)
+        self.assertNotIn(seed.SOFTWARE_UPDATE, out)
 
     def test_seeded_account_allows_software_securetoken(self):
         for auto_login in (True, False):
