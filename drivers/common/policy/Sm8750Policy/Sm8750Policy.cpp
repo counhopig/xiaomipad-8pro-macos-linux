@@ -276,6 +276,7 @@ class Sm8750Policy : public IOService {
   uint32_t fStatusRisesSeen = 0;
   // PM general interest publishes the actual entry time, zero on abort/resume.
   uint64_t fSleepEnterMs = 0;
+  SleepBuffer fSleepBuffer = {};   // Only start() uses this, before launching the policy thread.
   bool fSleepOn = false;
   uint32_t fWakeMask = 0;
   // Counters.
@@ -329,10 +330,8 @@ bool Sm8750Policy::start(IOService *provider)
   fEngine = Engine(fConfig);
   // System sleep and its wake mask, as the kernel has them (k27 0062; absent before it; from the boot arguments when a kernel
   // whose OID lacks CTLFLAG_KERN refuses the read: resolveSleep).
-  char sleep[640] = {};   // 0062's string is at most 512 bytes
-  size_t len = sizeof sleep - 1;
-  const int err = kernel_sysctlbyname("machdep.sm8750_sleep", sleep, &len, nullptr, 0);
-  const SleepSource sleepFrom = resolveSleep(err, sleep, gArgs.sleep, gArgs.sleepWake, &fSleepOn, &fWakeMask);
+  const int err = readSleep(fSleepBuffer, kernel_sysctlbyname);
+  const SleepSource sleepFrom = resolveSleep(err, fSleepBuffer, gArgs.sleep, gArgs.sleepWake, &fSleepOn, &fWakeMask);
   note("start: sm8750-policy=%u (%s), cover %s, Power Saver GPU ceiling %u MHz, power key %s, keyboard wake %s (hold-off %u ms)",
        gArgs.level, fConfig.act ? "acting" : "decisions only: nothing sent",
        !fConfig.lid ? "not acted on (sm8750-policy-lid=0)" : fConfig.lidConflict ? "NOT acted on: piano-keyboard-lid is set" : "acted on",
@@ -344,7 +343,7 @@ bool Sm8750Policy::start(IOService *provider)
   const char *const wakeKbd = fWakeMask & kWakeKeyboard ? ", keyboard" : "";
   switch (sleepFrom) {
     case SleepSource::kernel:
-      note("system sleep: %s, wake mask %#x (%s%s%s); machdep.sm8750_sleep: %.120s", state, fWakeMask, wakeKey, wakeLid, wakeKbd, sleep);
+      note("system sleep: %s, wake mask %#x (%s%s%s); machdep.sm8750_sleep: %.120s", state, fWakeMask, wakeKey, wakeLid, wakeKbd, fSleepBuffer);
       break;
     case SleepSource::bootArgs:
       // (one console line: at most 255 characters)

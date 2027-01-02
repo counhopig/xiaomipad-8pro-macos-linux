@@ -21,6 +21,7 @@
 #ifndef SM8750_POLICY_POLICY_H
 #define SM8750_POLICY_POLICY_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 namespace sm8750policy {
@@ -378,6 +379,18 @@ class Engine {
   uint64_t screenOffMs_ = 0;
   bool keyboardWoke_ = false;
 };
+
+// k27 bsd/dev/arm64/sysctl.c formats up to 2048 bytes including NUL. Reserve a local terminator too.
+using SleepBuffer = char[2048 + 1];
+
+template <typename Sysctl>
+inline int readSleep(SleepBuffer &buf, Sysctl sysctl)
+{
+  size_t len = sizeof buf - 1;
+  const int err = sysctl("machdep.sm8750_sleep", buf, &len, nullptr, 0);
+  buf[len < sizeof buf ? len : sizeof buf - 1] = '\0';
+  return err;
+}
 
 // machdep.sm8750_sleep (k27 0062: "on; state 1, poll 100 ms, wake mask 0x13, ..."; "off; ..." without sm8750-sleep=1; absent before
 // 0062): whether system sleep exists, and the kernel's wake mask.
