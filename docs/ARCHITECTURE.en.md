@@ -112,7 +112,7 @@ When UniXNU recovers identity from Android v4 bootconfig, `lfdt_records()` follo
 
 ### Boot guard and fallback
 
-“Install and update” is a Linux-type menu entry and consumes no installed-OS attempts. When macOS pauses, an available installer can be selected without a countdown. Refresh verifies `EFI/installer/<version>-<manifest-sha256>/{Image,initramfs.img,piano.dtb,cmdline,.installer-manifest.json}` before switching the menu. Retain the previous generation until a matching EFI re-entry after restart confirms and cleans up. Direct Fastboot boot cannot confirm. OS update is separate. A host bundle alone does not guarantee the entry exists.
+“Install and update” is a Linux-type menu entry and consumes no installed-OS attempts. When macOS pauses, an available installer can be selected without a countdown. Refresh verifies `EFI/installer/<version>-<manifest-sha256>/{Image,initramfs.img,piano.dtb,cmdline,.installer-manifest.json}` before switching the menu. A matching EFI boot confirms the generation and retires verified, unreferenced siblings under the writer and menu locks. Unresolved ESP paths defer cleanup. Without either record, only older releases qualify and the active manifest must match independent GitHub release metadata. Direct Fastboot boot cannot confirm. OS update is separate. A host bundle alone does not guarantee the entry exists.
 
 For tablet updates, even on resume, a separate check requires the peak allocation across successive writes plus 32 MiB. It counts temporary files alongside destinations until rename, conditional boot rotation, retained firmware and transaction rewrites. Keep recovery copies. This margin applies once to the peak, independently of fixed floors and host workspace sizing.
 
@@ -138,7 +138,7 @@ The 1 GiB iSC has three volumes (xART, Hardware and iSCPreboot) and four slots. 
 | `EFI/DARWIN/firmware/` | Read-only collection of 17 files from `super`, `modem_a` and `bluetooth_a`. `current/COMPLETE` records observed lengths and SHA-256 digests. Keep a valid `previous/`. Touch, WN8030, FS19xx and Wi-Fi can match original pins or the current inventory. Legacy ESP paths still require pins. |
 | `EFI/UniXNU/` | `UniXNU.efi`, `unixnu.toml` and `piano-sensors.pack`. The pack combines `persist`, SoC attributes and ROM data. OS3.0.303.0.WPYCNXM supplies 66 ODM/vendor reference records. The complete pack loaded on OS4.0.6.0.XPYCN held 318 entries. |
 | `EFI/DARWIN/scan/` | `root-inventory.json`, `apple.trustcache`, `disk.json`, `recipe.toml` |
-| `EFI/DARWIN/setup/` | `state.json` records local installation, `update/target.json` binds a staged update and `pending-installer.json` marks an installer awaiting confirmation. |
+| `EFI/DARWIN/setup/` | `state.json` records local installation, `update/target.json` binds a staged update, `pending-installer.json` marks an installer awaiting confirmation and `confirmed-installer.json` tracks cleanup retries. |
 | `EFI/piano-installer/backup/` | Tablet recovery files. Host legacy `install-state.json` and upgrade `update-backup/` are separate. Keep independent backups. |
 
 Stop until Virtual A/B merge completion is confirmed. Never edit `super` by hand. Check the [LP metadata rules](../pins/README.en.md) before proceeding.

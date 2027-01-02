@@ -2,6 +2,7 @@
 """Offline local assembly, stock-preserving gates and interrupted writes on synthetic storage."""
 from contextlib import nullcontext, redirect_stdout
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -838,6 +839,230 @@ class Tablet(unittest.TestCase):
             self.assertFalse((esp / tablet.CLEANUP).exists())
             self.app.confirm_environment()
             self.assertEqual(run.call_count, 3)
+
+    def generations(self, *, large=False):
+        self.esp = self.root / 'esp'
+        self.menu = self.esp / tablet.main.MENU
+        self.menu.parent.mkdir(parents=True)
+        (self.esp / tablet.DIR).mkdir(parents=True)
+        (self.esp / tablet.BOOT).touch()
+        self.menu.write_text(publisher.generate_unixnu_toml(('android', 'macos'), default='android'))
+        self.folders = []
+        for version in ('2.4.7', '2.4.8', '2.4.9'):
+            ramdisk = os.urandom(22 * tablet.MIB) if large and version != '2.4.9' else None
+            image, doc, parts = publisher.release(version, initrd=ramdisk)
+            raw = json.dumps(doc).encode()
+            directory = f'EFI/installer/{version}-{sha(raw)}'
+            folder = self.esp / directory
+            folder.mkdir(parents=True)
+            for name, data in parts.items():
+                (folder / name).write_bytes(data)
+            (folder / publisher.MARKER).write_bytes(raw)
+            self.folders.append(folder)
+        self.menu.write_text(publisher.set_installer(self.menu.read_text(), directory))
+        self.record = json.dumps(dict(version=version, pin=sha(raw), serial=SERIAL))
+        entry = self.environment_release(version)[0]
+        entry['assets'][1]['digest'] = 'sha256:' + sha(image)
+        entry['assets'][2]['digest'] = 'sha256:' + sha(raw)
+        self.fetch = self.enterContext(patch.object(tablet, 'release_bytes', return_value=json.dumps(entry).encode()))
+        self.enterContext(patch.object(tablet, 'SELF_IMAGE', publisher.SCRIPT))
+        self.enterContext(patch.object(tablet, 'REPO', self.root))
+        (self.root / 'VERSION').write_text(version)
+        meta = dict(version=version, kernel_sha256=sha(parts['Image']), dtb_sha256=sha(parts['piano.dtb']))
+        for name, data in [('/run/installer-efi', b''), ('/proc/cmdline', parts['cmdline']),
+                           ('/sys/firmware/devicetree/base/chosen/piano,installed-os', bytes(4)),
+                           ('/etc/piano-installer.json', json.dumps(meta).encode()),
+                           ('/proc/meminfo', b'MemAvailable: 4194304 kB')]:
+            path = self.shell.path(name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        self.shell.path('/sys/firmware/efi').mkdir()
+
+        def helper(command, **kwargs):
+            def device(path):
+                return self.shell.path(str(path)) if str(path).startswith(('/sys/', '/etc/', '/proc/', '/run/')) else path
+            with patch.dict(publisher.TOOL, Path=lambda name: device(Path(name))), redirect_stdout(io.StringIO()) as output:
+                code = publisher.MAIN(list(map(str, command[1:])))
+            result = subprocess.CompletedProcess(command, code, output.getvalue(), '')
+            if kwargs.get('check'):
+                result.check_returncode()
+            return result
+
+        self.run_helper = self.enterContext(patch('subprocess.run', side_effect=helper))
+        self.enterContext(patch.object(os, 'sync'))
+        self.app.existing = 'macos'
+        self.app.esp = Mock(side_effect=lambda write=False: nullcontext(self.esp))
+        self.app.boot_inputs = Mock(return_value={})
+        self.app.ready_to_write = Mock()
+
+    def test_deferred_menu_keeps_confirmation_until_both_old_generations_are_removed(self):
+        self.generations()
+        pending, confirmed = self.esp / tablet.PENDING, self.esp / tablet.CLEANUP
+        pending.write_text(self.record)
+        valid = self.menu.read_text()
+        self.menu.write_text(valid + '\n[[driver]]\npath="/EFI/missing"\n')
+        with redirect_stdout(io.StringIO()) as report:
+            self.app.confirm_environment()
+        self.assertIn('deferred', report.getvalue())
+        self.assertFalse(pending.exists())
+        self.assertEqual(confirmed.read_text(), self.record)
+        self.assertTrue(all(p.is_dir() for p in self.folders))
+        self.menu.write_text(valid)
+        self.app.confirm_environment()
+        self.assertFalse(confirmed.exists())
+        self.assertEqual(list(self.folders[0].parent.iterdir()), self.folders[2:])
+        self.fetch.assert_not_called()
+
+    def test_lost_marker_requires_matching_efi_release_and_quiet_esp(self):
+        self.generations()
+        handoff = self.shell.path('/run/installer-efi')
+        handoff.unlink()
+        self.app.confirm_environment(recover=True)
+        self.app.esp.assert_not_called()
+        handoff.touch()
+        for name in (tablet.UPDATE_TXN, tablet.STATE):
+            (self.esp / name).touch()
+            self.app.confirm_environment(recover=True)
+            (self.esp / name).unlink()
+        for name in (tablet.PENDING, tablet.CLEANUP):
+            (self.esp / name).write_text(self.record.replace(SERIAL, 'other'))
+            self.assertRaisesRegex(ValueError, 'Different pending', self.app.confirm_environment, recover=True)
+            (self.esp / name).unlink()
+        cmd = self.shell.path('/proc/cmdline')
+        original = cmd.read_bytes()
+        cmd.write_bytes(original + b' changed')
+        self.assertRaisesRegex(ValueError, 'Running installer', self.app.confirm_environment, recover=True)
+        cmd.write_bytes(original)
+        self.run_helper.assert_not_called()
+        pin = json.loads(self.record)['pin']
+        self.fetch.return_value = self.fetch.return_value.replace(pin.encode(), b'0' * 64)
+        self.assertRaisesRegex(ValueError, 'digest differs', self.app.confirm_environment, recover=True)
+        self.app.ready_to_write.assert_not_called()
+        self.assertTrue(all(p.is_dir() for p in self.folders))
+
+    def test_recovery_checks_remount_and_skips_modified_or_unknown_siblings(self):
+        self.generations()
+        old, previous, active = self.folders
+        unknown = old.parent / 'personal'
+        unknown.mkdir()
+        (old / 'Image').write_bytes(b'modified')
+        self.app.ready_to_write.side_effect = lambda: (self.esp / tablet.CLEANUP).write_text(self.record)
+        self.assertRaisesRegex(ValueError, 'changed before confirmation', self.app.confirm_environment, recover=True)
+        self.assertFalse(self.app.apply)
+        self.assertTrue(previous.exists())
+        (self.esp / tablet.CLEANUP).unlink()
+        self.app.ready_to_write.reset_mock(side_effect=True)
+        retired = previous.rename(previous.with_name('.prune-' + previous.name))
+        (retired / 'Image').unlink()
+        self.app.confirm_environment(recover=True)
+        self.assertEqual(set(old.parent.iterdir()), {unknown, old, active})
+        self.assertEqual((old / 'Image').read_bytes(), b'modified')
+        self.app.ready_to_write.reset_mock()
+        self.fetch.reset_mock()
+        self.app.confirm_environment(recover=True)
+        self.app.ready_to_write.assert_not_called()
+        self.fetch.assert_not_called()
+
+    def test_invalid_linux_path_preserves_confirmed_record_and_all_files(self):
+        self.generations()
+        confirmed = self.esp / tablet.CLEANUP
+        confirmed.write_text(self.record)
+        self.menu.write_text(self.menu.read_text() + "\n[[entry]]\nid='other'\ntype='linux'\n"
+                             "volume='linux_rootfs'\npath='/boot/../../Image'\n")
+        def snapshot():
+            return {p: p.read_bytes() for p in self.esp.rglob('*') if p.is_file()}
+        before = snapshot()
+        with redirect_stdout(io.StringIO()) as report:
+            self.app.confirm_environment()
+        self.assertIn('deferred', report.getvalue())
+        self.assertEqual(confirmed.read_text(), self.record)
+        self.assertEqual(snapshot(), before)
+
+    def start_server(self):
+        self.app.connect = Mock()
+        self.app.read_esp = Mock(return_value={})
+        self.app.bootstrap = Mock(return_value='/tmp/test')
+        server = setup_server.Server(Mock(), installer=Mock(return_value=self.app))
+        server.network_command = Mock()
+        server.welcome = Mock(return_value={'screen': 'welcome'})
+        with patch.object(setup_server, 'WRITER', self.root / 'writer'), \
+                patch.object(setup_server, 'HOST', self.root / 'host'), patch('subprocess.Popen'), \
+                patch('socket.create_connection', side_effect=AssertionError('offline')) as connect:
+            server.start()
+        connect.assert_not_called()
+        self.app.bootstrap.assert_called_once_with()
+        self.assertEqual(server.screen, 'welcome')
+        return server
+
+    def test_confirmation_protocol_error_does_not_disable_touch(self):
+        self.generations()
+        with patch.object(self.app, 'confirm_environment', side_effect=http.client.IncompleteRead(b'{')):
+            self.start_server()
+        self.app.ready_to_write.assert_not_called()
+
+    def test_truncated_recovery_metadata_keeps_rollback_and_continues_update(self):
+        self.generations()
+        self.fetch.side_effect = http.client.IncompleteRead(b'{')
+        server = self.start_server()
+        self.fetch.assert_not_called()
+        server.mode = 'update-installer'
+        server.new_progress = server.show_progress = Mock()
+        server.make = Mock()
+        server.installer = server.make.return_value
+        server.installer.boot_unmarked = True
+        server.reserved = Mock(return_value=0)
+        server.transaction()
+        self.fetch.assert_called_once()
+        server.installer.run.assert_called_once_with(confirmed=True)
+        self.assertEqual(server.screen, 'done')
+        self.assertTrue(server.retry_cleanup)
+        self.app.ready_to_write.assert_not_called()
+        self.assertTrue(all(p.is_dir() for p in self.folders))
+
+    def test_lost_marker_offline_start_then_update_measures_freed_blocks(self):
+        self.generations(large=True)
+        app = self.app
+        app.mode = 'update'
+        app.table = tablet.new_table(factory(), app.args.layout, {})
+        app.check_memory = app.check_power = app.owner = Mock()
+        # Model a 278 MiB free ESP using actual allocated blocks on the fixture filesystem.
+        def allocated():
+            return sum(p.stat().st_blocks * 512 for p in self.esp.rglob('*') if p.is_file())
+        capacity = allocated() + 278 * tablet.MIB
+        readings = []
+        def usage(root):
+            self.assertEqual(root, self.esp)
+            readings.append(capacity - allocated())
+            return Mock(free=readings[-1])
+        self.enterContext(patch.object(shutil, 'disk_usage', side_effect=usage))
+        self.fetch.side_effect = tablet.ReleaseUnavailable('offline')
+        server = self.start_server()
+        self.fetch.assert_not_called()
+        self.run_helper.assert_not_called()
+        app.ready_to_write.assert_not_called()
+        self.assertTrue(server.retry_cleanup)
+        self.assertRaisesRegex(ValueError, 'Insufficient free ESP', app.prepare)
+        self.assertTrue(all(p.is_dir() for p in self.folders))
+        self.fetch.side_effect = None
+        server.mode = 'update'
+        server.make = Mock(return_value=Mock())
+        server.new_progress = Mock(return_value=None)
+        server.fail = Mock()
+        server.show_progress = Mock()
+        server.installer = server.make.return_value
+        server.installer.run.side_effect = lambda **kwargs: app.prepare()
+        # Stop immediately after the real gate, before unrelated system checks.
+        sentinel = RuntimeError('passed capacity gate')
+        with patch.object(tablet.identity, 'unpack', side_effect=sentinel):
+            (self.esp / tablet.identity.FILE).touch()
+            server.transaction()
+            server.fail.assert_called_once_with('check', sentinel)
+        self.assertFalse(server.retry_cleanup)
+        self.assertEqual(list(self.folders[0].parent.iterdir()), self.folders[2:])
+        self.fetch.assert_called_once_with(tablet.RELEASES_API + '/tags/v2.4.9', 4 * tablet.MIB)
+        self.assertEqual(readings, [278 * tablet.MIB, capacity - allocated()])
+        self.assertGreater(readings[-1], 320 * tablet.MIB)
+        self.assertEqual(app.esp.call_args_list[-1].args, ())
 
     def test_installer_mode_requires_the_external_helper(self):
         with patch.object(tablet, 'SELF_IMAGE', self.root / 'not-present'), patch('subprocess.run') as command:

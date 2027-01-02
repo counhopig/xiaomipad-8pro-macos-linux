@@ -2,6 +2,7 @@
 """Run a single local transaction from the LVGL JSON-lines interface, yielding permanently to a connected host."""
 import fcntl
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -228,6 +229,7 @@ class Server(tablet.Events):
         self.last_sent = 0.0
         self.esp_ready = False
         self.probe = None
+        self.retry_cleanup = False
         self.update_downloads = tablet.UpdateDownloads()
         self.stopping = False
         self.mark = mark or (lambda: subprocess.run([MARK]))
@@ -272,6 +274,14 @@ class Server(tablet.Events):
 
     # The tablet.
 
+    def confirm_environment(self, *, recover=False):
+        self.retry_cleanup = False
+        try:
+            self.retry_cleanup = self.probe.confirm_environment(recover=recover) is True
+        except (OSError, http.client.HTTPException, KeyError, ValueError, TypeError, RuntimeError,
+                subprocess.SubprocessError):
+            self.report('Installer generation unconfirmed. Keeping rollback files.')
+
     def start(self):
         probe = None
         try:
@@ -285,10 +295,7 @@ class Server(tablet.Events):
                 starting = self.touch is None or self.touch.poll() is not None
                 if starting:
                     # Missing touch calibration can require an unavailable Android snapshot.
-                    try:
-                        self.probe.confirm_environment()
-                    except (OSError, KeyError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError):
-                        self.report('Installer generation unconfirmed. Keeping rollback files.')
+                    self.confirm_environment()
                     node = self.probe.bootstrap()
                     self.touch = subprocess.Popen(['/bin/thp-touch', str(node)], stdin=subprocess.DEVNULL,
                                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -608,6 +615,9 @@ class Server(tablet.Events):
                     options['account'] = self.account
                 if self.target_release:
                     options['target_release'] = self.target_release
+                if self.retry_cleanup and self.mode in ('update', 'update-installer'):
+                    # Still under writer(), now with networking and before prepare measures free space.
+                    self.confirm_environment(recover=True)
                 self.installer = self.make(self.mode, **options)
                 self.installer.run(confirmed=True)
         except InterruptedError:   # the download ended for change_network, and the disk is read-only again

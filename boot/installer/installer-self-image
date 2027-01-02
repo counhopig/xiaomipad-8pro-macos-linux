@@ -3,15 +3,17 @@
 """Publish or verify an installer generation on a mounted piano ESP.
 
   installer-self-image ESP --manifest-sha256 PIN --from installer.img --manifest FILE
-  installer-self-image ESP --manifest-sha256 PIN [--check-running | --confirm]
+  installer-self-image ESP --manifest-sha256 PIN [--check-running | --confirm | --check-obsolete | --recover]
 
 PIN must come from independently authenticated release metadata. FILE uses the
 format 1 release manifest with board "piano", version and files mapping each of
 installer.img, Image (uncompressed), initramfs.img, piano.dtb and cmdline (with
 one final LF) to {size, sha256}. Its full SHA-256 identifies the generation.
 
-Without --from, verify the selected generation. Only --confirm, run after a
-successful UniXNU boot into this installer, can retire older generations.
+Without --from, verify the selected generation. --confirm retires verified siblings after a
+successful UniXNU boot. With lost records, --check-obsolete probes read-only
+(exit 4 if none), then --recover retires only older releases. Exit 3 defers
+cleanup when ESP references cannot be resolved.
 """
 import argparse
 from contextlib import ExitStack, contextmanager, suppress
@@ -29,6 +31,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from boot.menu import (  # noqa: E402
     INSTALLER_FILES, installer_directory, installer_paths, lock_menu, menu_document, set_installer,
 )
+
+from boot.menu.config import LINUX_ROOTFS_NAME  # noqa: E402
+from tools.project_identity import version_parts  # noqa: E402
 
 PAGE = 4096  # tools/boot-hook.py write_v2_boot
 MAX_IMAGE = 0x6000000  # boards/piano/board.toml boot.stage0.boot_bytes
@@ -259,7 +264,21 @@ def menu_paths(value, scope=()):
         if not (key == "dtb" and value == "firmware"):
             yield value
     elif isinstance(value, dict):
+        # AddEntry selects Entry->Volume for exactly these Linux file operands.
+        # Still inspect custom arguments, nested tables and all other volumes.
+        linux = (scope == ("entry",) and value.get("type") == "linux"
+                 and value.get("volume") == LINUX_ROOTFS_NAME)
+        if linux:
+            require("path" in value, "missing Linux kernel path")
         for field, item in value.items():
+            if linux and field in INSTALLER_FILES:
+                require(isinstance(item, str) and item.isascii() and item.isprintable()
+                        and item.startswith(("/", "\\")), "invalid Linux volume path")
+                parts = item.replace("\\", "/").split("/")[1:]
+                require(all(part not in ("", ".", "..") and part == part.strip()
+                            and not any(c in part for c in ':*?"<>|') for part in parts),
+                        "unsafe Linux volume path")
+                continue
             yield from menu_paths(item, (*scope, field))
     elif isinstance(value, list):
         for item in value:
@@ -314,50 +333,68 @@ def referenced_directories(esp, paths, pins):
     return handles.keys()
 
 
-def prune(esp, root, active, text):
-    doc = menu_document(text)
+def prune(esp, root, active, text, *, recovery=False, probe=False):
     with ExitStack() as pins:
         try:
-            protected = referenced_directories(esp, menu_paths(doc), pins)
-        except (ValueError, OSError):
-            # No deletion until every reference is accounted for.
-            return
-        remove_obsolete(root, active, json.dumps(doc, ensure_ascii=False).casefold(), protected)
+            protected = referenced_directories(esp, menu_paths(menu_document(text)), pins)
+        except (ValueError, OSError) as error:
+            print(f"Installer cleanup deferred ({error}), reclaimed 0 bytes")
+            return 3
+        if probe:
+            return 0 if remove_obsolete(root, active, protected, recovery, probe) else 4
+        before = os.fstatvfs(root)
+        remove_obsolete(root, active, protected, recovery, probe)
+        os.fsync(root)
+        after = os.fstatvfs(root)
+        print(f"Installer cleanup reclaimed {max(0, after.f_bavail - before.f_bavail) * after.f_frsize} bytes")
+        return 0
 
 
-def remove_obsolete(root, active, menu, protected):
+def release_order(name):
+    core, stage, number = version_parts(name.removeprefix(".prune-").rsplit("-", 1)[0])
+    return (*map(int, core.split(".")), ("dev", "alpha", "beta", "rc", None).index(stage), number)
+
+
+def remove_obsolete(root, active, protected, recovery, probe):
     for name in os.listdir(root):
-        pin = name.rsplit("-", 1)[-1]
-        if name == active or not SHA256.fullmatch(pin) or name.casefold() in menu:
+        if name == active:
             continue
+        pin = name.rsplit("-", 1)[-1]
         with ExitStack() as stack:
             try:
+                require(SHA256.fullmatch(pin), "unknown name")
+                if recovery:
+                    require(release_order(name) < release_order(active), "not an older release")
                 folder = stack.enter_context(directory(name, root))
                 info = os.fstat(folder)
-                if (info.st_dev, info.st_ino) in protected:
-                    continue
+                require(info.st_dev == os.fstat(root).st_dev, "different filesystem")
+                require((info.st_dev, info.st_ino) not in protected, "menu reference")
                 entries = set(os.listdir(folder))
                 if name.startswith(".prune-"):
                     # Only resume our own retired generation. Authenticate every
                     # remaining file before unlinking any of them, marker last.
-                    if not entries <= {*NAMES, MARKER}:
-                        continue
-                    if entries:
-                        generation, files = manifest(read_file(folder, MARKER), pin)
-                        require(name == ".prune-" + generation, "wrong retired generation")
-                        for part in entries - {MARKER}:
-                            verify(part, read_file(folder, part, files[part]["size"]), files)
+                    require(entries <= {*NAMES, MARKER}, "unknown retired files")
+                    require(MARKER in entries, "missing retirement manifest")
+                    generation, files = manifest(read_file(folder, MARKER), pin)
+                    require(name == ".prune-" + generation, "wrong retired generation")
+                    for part in entries - {MARKER}:
+                        verify(part, read_file(folder, part, files[part]["size"]), files)
                 else:
-                    if entries != {*NAMES, MARKER}:
-                        continue
+                    require(entries == {*NAMES, MARKER}, "unexpected contents")
                     readback(folder, name, pin)
-            except (OSError, ValueError):
-                # Unowned, modified or incomplete generations must survive cleanup.
+                    try:
+                        os.stat(".prune-" + name, dir_fd=root, follow_symlinks=False)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise ValueError("retirement already exists")
+            except (OSError, ValueError) as error:
+                print(f"Skipping installer sibling {name!r} ({error})")
                 continue
+            if probe:
+                return True
             if not name.startswith(".prune-"):
                 retired = ".prune-" + name
-                if retired in os.listdir(root):
-                    continue
                 os.rename(name, retired, src_dir_fd=root, dst_dir_fd=root)
                 os.fsync(root)
                 name = retired
@@ -366,7 +403,20 @@ def remove_obsolete(root, active, menu, protected):
                     os.unlink(part, dir_fd=folder)
             os.fsync(folder)
         os.rmdir(name, dir_fd=root)
-    os.fsync(root)
+    return False
+
+
+def check_records(efi, recovery):
+    paths = ["DARWIN/setup/pending-installer.json", "DARWIN/setup/state.json", "DARWIN/UPDATE.TXN"]
+    if recovery:
+        paths.append("DARWIN/setup/confirmed-installer.json")
+    for path in paths:
+        try:
+            with directory(Path(path).parent, efi) as parent:
+                os.stat(Path(path).name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        raise ValueError(f"installer confirmation still pending ({path})")
 
 
 def main(argv=None):
@@ -376,6 +426,8 @@ def main(argv=None):
     action.add_argument("--from", dest="image", type=Path)
     action.add_argument("--check-running", action="store_true")
     action.add_argument("--confirm", action="store_true")
+    action.add_argument("--check-obsolete", action="store_true")
+    action.add_argument("--recover", action="store_true")
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--manifest-sha256", required=True, dest="pin")
     args = parser.parse_args(argv)
@@ -402,17 +454,16 @@ def main(argv=None):
             with directory("installer", efi) as root:
                 with directory(name, root) as folder:
                     files = readback(folder, name, args.pin)
-                if args.check_running or args.confirm:
+                recovery = args.check_obsolete or args.recover
+                if recovery:
+                    require(Path("/run/installer-efi").is_file() and Path("/sys/firmware/efi").is_dir(),
+                            "missing EFI installer handoff")
+                if args.check_running or args.confirm or recovery:
                     running(files)
                     require(read_file(menu, MENU) == before, "unixnu.toml changed before confirmation")
-                if args.confirm:
-                    try:
-                        with directory("DARWIN/setup", efi) as setup:
-                            os.stat("pending-installer.json", dir_fd=setup, follow_symlinks=False)
-                    except FileNotFoundError:
-                        prune(esp, root, name, text)
-                    else:
-                        raise ValueError("installer confirmation still pending")
+                if args.confirm or recovery:
+                    check_records(efi, recovery)
+                    return prune(esp, root, name, text, recovery=recovery, probe=args.check_obsolete)
     return 0
 
 

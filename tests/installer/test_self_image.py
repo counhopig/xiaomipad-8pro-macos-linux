@@ -98,7 +98,7 @@ class SelfImage(unittest.TestCase):
         self.assertEqual(MAIN(self.install), 0)
         return self.generation
 
-    def launch(self, *, installed_os=b"\0\0\0\4", cmdline=None, kernel=None, dtb=None):
+    def launch(self, *, action="--confirm", installed_os=b"\0\0\0\4", cmdline=None, kernel=None, dtb=None):
         meta = {"kernel_sha256": kernel or sha(self.parts["Image"]), "dtb_sha256": dtb or sha(self.parts["piano.dtb"])}
         data = {
             "/sys/firmware/devicetree/base/chosen/piano,installed-os": installed_os,
@@ -106,7 +106,7 @@ class SelfImage(unittest.TestCase):
             "/proc/cmdline": cmdline or self.parts["cmdline"],
         }
         with patch.object(Path, "read_bytes", lambda path: data[str(path)]):
-            return MAIN(self.args + ["--confirm"])
+            return MAIN(self.args + [action])
 
     def test_fastboot_install_verify_and_republish(self):
         self.prepare()
@@ -487,6 +487,61 @@ class SelfImage(unittest.TestCase):
                 self.assertFalse(obsolete.exists())
                 self.assertEqual({name: (keep / name).read_bytes() for name in NAMES}, original)
 
+    def test_recovery_only_retires_older_unreferenced_releases_with_no_records(self):
+        newer = self.publish("2.4.10")
+        keep = self.publish("2.4.7")
+        old = self.publish("2.4.8")
+        active = self.publish("2.4.9")
+        self.menu.write_bytes(self.menu.read_bytes() + (
+            b"[[entry]]\nid = 'rescue'\npath = '/EFI/INSTAL~1/1~1.0-2/Image'\n"))
+        setup = self.efi / "DARWIN/setup"
+        setup.mkdir()
+        with patch.object(Path, "is_file", return_value=False), self.assertRaisesRegex(ValueError, "handoff"):
+            self.launch(action="--recover")
+        with self.fat_aliases(keep), patch.object(Path, "is_file", return_value=True), \
+                patch.object(Path, "is_dir", return_value=True):
+            self.assertEqual(self.launch(action="--check-obsolete"), 0)
+            for path in (setup / "confirmed-installer.json", setup / "pending-installer.json",
+                         setup / "state.json", setup.parent / "UPDATE.TXN"):
+                path.touch()
+                with self.assertRaisesRegex(ValueError, "pending"):
+                    self.launch(action="--recover")
+                path.unlink()
+            self.assertEqual(set(self.generations.iterdir()), {newer, keep, old, active})
+            self.assertEqual(self.launch(action="--recover"), 0)
+            self.assertEqual(self.launch(action="--check-obsolete"), 4)
+        self.assertEqual(set(self.generations.iterdir()), {newer, keep, active})
+
+    def test_linux_volume_excludes_only_its_own_file_operands(self):
+        self.before = generate_unixnu_toml(("android", "linux", "macos"), default="android")
+        (self.menu.parent / "Ext4Dxe.efi").touch()
+        self.menu.write_text(self.before)
+        old = self.publish("2.4.7")
+        active = self.publish("2.4.9")
+        original = self.menu.read_text()
+        linux = "\n[[entry]]\nid='extra'\ntype='linux'\nvolume='linux_rootfs'\n"
+        for operand in ("", "path=''", "path=42", "path='relative/Image'", "path='/../../oops'",
+                        "path='/'", "path='/boot/*'", "path='/boot//Image'", "path='/boot/./Image'", "path='/boot/'",
+                        r"path='\boot\..\Image'", "path='/boot/Image'\ninitrd=42",
+                        "path='/boot/Image'\ndtb='relative'", "path='/boot/Image'\nargs_file=''"):
+            with self.subTest(operand=operand):
+                self.menu.write_text(original + linux + operand + "\n")
+                self.assertEqual(self.launch(), 3)
+                self.assertEqual(set(self.generations.iterdir()), {old, active})
+        for replacement in ('', 'volume = "macos_esp"', 'volume = "unknown"',
+                            'volume = "linux_rootfs"\nargs = "initrd=/EFI/missing"'):
+            self.menu.write_text(original.replace('volume = "linux_rootfs"', replacement))
+            self.assertEqual(self.launch(), 3)
+            self.assertTrue(old.is_dir())
+        self.menu.write_text(original)
+        with patch.dict(TOOL, referenced_directories=unittest.mock.Mock(side_effect=OSError("I/O failure"))), \
+                patch("builtins.print") as report:
+            self.assertEqual(self.launch(), 3)
+            self.assertIn("I/O failure", report.call_args.args[0])
+            self.assertIn("reclaimed 0 bytes", report.call_args.args[0])
+        self.assertEqual(self.launch(), 0)
+        self.assertEqual(set(self.generations.iterdir()), {active})
+
     def test_dotted_missing_or_unsafe_path_vetoes_entire_prune(self):
         old = self.publish("1.0")
         unused = self.publish("1.1")
@@ -494,6 +549,7 @@ class SelfImage(unittest.TestCase):
         before = self.menu.read_bytes()
         (self.efi / "linked").symlink_to(self.generations)
         (self.efi / "link.bin").symlink_to(self.efi / "DARWIN/BOOT.BIN")
+        # Success would discard confirmed-installer.json despite doing no cleanup.
         for path in ("/EFI/./INSTAL~1/MISSING/Image", "/EFI/./INSTAL~1/MISSING",
                      "/EFI/./UNKNOWN/rollback/Image", "missing/../file", "/EFI/DARWIN/missing",
                      "/EFI/linked/1~1.0-2/Image", "/EFI/link.bin", "/../EFI/DARWIN/BOOT.BIN",
@@ -502,7 +558,7 @@ class SelfImage(unittest.TestCase):
                 rescue = f"[[entry]]\nid='custom'\npath='/EFI/./INSTAL~1/1~1.0-2/Image'\ndtb='{path}'\n"
                 self.menu.write_bytes(before + rescue.encode())
                 with self.fat_aliases(old):
-                    self.assertEqual(self.launch(), 0)
+                    self.assertEqual(self.launch(), 3)
                 self.assertEqual(set(self.generations.iterdir()), {old, unused, active})
                 self.assertTrue(all((folder / name).is_file() for folder in (old, unused) for name in NAMES))
 
@@ -516,14 +572,14 @@ class SelfImage(unittest.TestCase):
             ref = f'[[entry]]\nid = "custom"\nargs = "initrd=/EFI/installer/{alias}/initramfs.img"\n'
             self.menu.write_bytes(original + ref.encode())
             with self.subTest(alias=alias):
-                self.assertEqual(self.launch(), 0)
+                self.assertEqual(self.launch(), 3)
                 self.assertTrue((old / "Image").is_file() and active.is_dir())
 
     def test_acpi_missing_bare_filename_blocks_all_pruning(self):
         generations = {self.publish(v) for v in ("1.0", "1.1", "2.0")}
         (self.esp / "MISSING.aml").write_bytes(b"wrong directory")
         self.menu.write_bytes(self.menu.read_bytes() + b'[acpi]\nadd = ["MISSING.aml"]\n')
-        self.assertEqual(self.launch(), 0)
+        self.assertEqual(self.launch(), 3)
         self.assertEqual(set(self.generations.iterdir()), generations)
 
     def test_acpi_spaced_filename_is_one_path(self):
@@ -543,7 +599,7 @@ class SelfImage(unittest.TestCase):
             b"[acpi]\nadd = [\n  'DSDT.aml', '.././INSTAL~1/1~1.0-2/Image',\n"
             b'  "SSDT\\u0020USB.aml", # last table\n]\n'))
         with self.fat_aliases(keep):
-            self.assertEqual(self.launch(), 0)
+            self.assertEqual(self.launch(), 3)
             self.assertEqual(set(self.generations.iterdir()), {keep, unused, active})
             (self.menu.parent / "SSDT USB.aml").write_bytes(b"last")
             self.assertEqual(self.launch(), 0)
@@ -561,7 +617,7 @@ class SelfImage(unittest.TestCase):
         (self.menu.parent / "Board Kit").mkdir()
         for name in ("USB Driver.efi", "USB Overlay.dtbo", "Linux Image", "RAM Disk", "board.dtb"):
             (self.menu.parent / name).touch()
-        self.assertEqual(self.launch(), 0)
+        self.assertEqual(self.launch(), 3)
         self.assertEqual(set(self.generations.iterdir()), {old, active})
         (self.menu.parent / "boot options").touch()
         self.assertEqual(self.launch(), 0)
@@ -580,10 +636,10 @@ class SelfImage(unittest.TestCase):
         contents = self.menu.parent / "Config.kext/Contents"
         contents.mkdir(parents=True)
         (self.menu.parent / "USB Driver").touch()
-        self.assertEqual(self.launch(), 0)
+        self.assertEqual(self.launch(), 3)
         self.assertEqual(set(self.generations.iterdir()), {old, active})
         (bundle / "USB Driver").touch()
-        self.assertEqual(self.launch(), 0)
+        self.assertEqual(self.launch(), 3)
         self.assertEqual(set(self.generations.iterdir()), {old, active})
         (contents / "Info.plist").touch()
         self.assertEqual(self.launch(), 0)

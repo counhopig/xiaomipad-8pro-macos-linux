@@ -5,6 +5,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
 import errno
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -1132,61 +1133,105 @@ class TabletInstaller(main.Installer):
             self.publish_environment(root, *target)
 
     def running_generation(self, root):
-        """Compare the authenticated pending release, active menu and this EFI boot before enabling writes."""
-        pending = root / PENDING
-        if not pending.exists():
-            pending = root / CLEANUP
-        if not pending.is_file() or (root / UPDATE_TXN).exists() or (root / STATE).exists():
+        """Bind the boot to the menu and record. A missing record still needs an independent release pin."""
+        def present(path):
+            # Only ENOENT proves absence. Path.exists can also mask I/O errors.
+            try:
+                (root / path).lstat()
+            except FileNotFoundError:
+                return False
+            return True
+
+        if present(UPDATE_TXN) or present(STATE):
             return None
-        need(pending.stat().st_size <= 4096, 'Invalid pending generation')
-        record = json.loads(pending.read_bytes())
-        pin, version = record['pin'], record['version']
-        need(record['serial'] == self.args.serial and re.fullmatch('[0-9a-f]{64}', pin)
-             and version == (REPO / 'VERSION').read_text().strip(), 'Different pending generation')
+        marker = next((path for path in (PENDING, CLEANUP) if present(path)), None)
+        version = (REPO / 'VERSION').read_text().strip()
         directory = main.menu_config.installer_directory((root / main.MENU).read_text())
+        if marker:
+            pending = root / marker
+            need(not pending.is_symlink() and pending.is_file() and pending.stat().st_size <= 4096, 'Invalid pending generation')
+            record = json.loads(pending.read_bytes())
+            pin = record['pin']
+            need(record['serial'] == self.args.serial and re.fullmatch('[0-9a-f]{64}', pin)
+                 and record['version'] == version, 'Different pending generation')
+        else:
+            if not directory:
+                return None
+            active = root / directory
+            if not any(p != active and p.is_dir() for p in active.parent.iterdir()):
+                return None
+            # Candidate only. Never authorize a write from the directory suffix.
+            pin = directory.rsplit('-', 1)[-1]
         need(directory == f'EFI/installer/{version}-{pin}', 'Active installer differs')
         manifest = root / directory / '.installer-manifest.json'
         need(manifest.stat().st_size <= MIB, 'Oversized installer manifest')
-        files = release_files(manifest.read_bytes(), pin, version)
+        raw = manifest.read_bytes()
+        files = release_files(raw, pin, version)
         meta = json.loads(self.path('/etc/piano-installer.json').read_bytes())
         cmdline = self.path('/proc/cmdline').read_bytes()
         need(meta['version'] == version and meta['kernel_sha256'] == files['Image']['sha256']
              and meta['dtb_sha256'] == files['piano.dtb']['sha256']
              and files['cmdline'] == dict(size=len(cmdline), sha256=hashlib.sha256(cmdline).hexdigest())
-             and b'piano.installer=1' in cmdline.split()
-             and b'piano.initrd_sha256=' + files['initramfs.img']['sha256'].encode() in cmdline.split(),
+             and [w for w in cmdline.split() if w.startswith(b'piano.installer=')] == [b'piano.installer=1']
+             and [w for w in cmdline.split() if w.startswith(b'piano.initrd_sha256=')]
+             == [b'piano.initrd_sha256=' + files['initramfs.img']['sha256'].encode()],
              'Running installer differs')
-        return pin
+        return marker, pin, version, raw
 
-    def confirm_environment(self):
+    def confirm_environment(self, *, recover=False):
+        """Under the setup writer lock. Return True when recovery should wait for an update."""
         if not (self.installed_layout() and self.path('/run/installer-efi').is_file()
                 and self.path('/sys/firmware/efi').is_dir()
                 and len(self.path('/sys/firmware/devicetree/base/chosen/piano,installed-os').read_bytes()) == 4):
             return
         require_helper()
         with self.esp() as root:
-            pin = self.running_generation(root)
-        if not pin:
-            return
+            generation = self.running_generation(root)
+            if not generation:
+                return
+            marker, pin, version, raw = generation
+            if not marker:
+                if not recover:
+                    return True
+                probe = subprocess.run([SELF_IMAGE, root, '--manifest-sha256', pin, '--check-obsolete'],
+                                       timeout=SELF_IMAGE_TIMEOUT, capture_output=True, text=True)
+                if probe.returncode:
+                    print(probe.stdout or probe.stderr or 'No eligible installer siblings.')
+                    return
+        if not marker:
+            # Fetch exact-tag metadata only during an update, with the ESP unmounted.
+            try:
+                release = latest_release(version=version, manifest=raw)
+            except (OSError, http.client.HTTPException):
+                print('Installer cleanup deferred until release metadata is available.')
+                return True
+            if not release or release['manifest_sha256'] != pin:
+                print('Installer cleanup deferred. No matching installer release.')
+                return
         self.current = self.boot_inputs()
         self.apply = True
         try:
             self.ready_to_write()
             with self.esp(True) as root:
-                need(self.running_generation(root) == pin, 'Installer changed before confirmation')
+                need(self.running_generation(root) == generation, 'Installer changed before confirmation')
                 helper = [SELF_IMAGE, root, '--manifest-sha256', pin]
-                if (root / PENDING).exists():
+                if marker == PENDING:
                     subprocess.run([*helper, '--check-running'], check=True, timeout=SELF_IMAGE_TIMEOUT)
                     # Commit before deleting any rollback bytes. A subsequent EFI
                     # boot can revalidate this same record and resume cleanup.
                     os.replace(root / PENDING, root / CLEANUP)
                 os.sync()
                 try:
-                    subprocess.run([*helper, '--confirm'], check=True, timeout=SELF_IMAGE_TIMEOUT)
-                    (root / CLEANUP).unlink()
+                    action = '--confirm' if marker else '--recover'
+                    result = subprocess.run([*helper, action], check=True, timeout=SELF_IMAGE_TIMEOUT,
+                                            capture_output=True, text=True)
+                    print(result.stdout, end='')
+                    if marker:
+                        (root / CLEANUP).unlink()
                     os.sync()
-                except (OSError, subprocess.SubprocessError):
-                    print('Installer confirmed. Cleanup deferred to the next matching EFI boot.')
+                except (OSError, subprocess.SubprocessError) as error:
+                    print(getattr(error, 'stdout', None) or getattr(error, 'stderr', None)
+                          or 'Installer cleanup deferred to the next matching EFI boot.')
         finally:
             self.apply = False
 

@@ -113,7 +113,7 @@ python3 tools/install update-installer --serial "$SERIAL" \
 
 返回 Fastboot 后重新核对设备、代次和空间，单独授权后加 `--execute`，只在 `macos_esp` 发布原始组件。重启后从 EFI 再进该项确认。Android v4 可从已验证的 `bootconfig` 恢复序列号，身份重复或状态冲突即停。安装器 Wi-Fi 下载与[实验性 SSH OTA](WIFI-OTA-DESIGN.md)分开，后者 `write_provider=unsupported`、`trial=NULL`。
 
-**安装环境。** 菜单切换到已校验的 `EFI/installer/<version>-<manifest-sha256>/{Image,initramfs.img,piano.dtb,cmdline,.installer-manifest.json}`。这四个启动部件来自镜像。下一次匹配的 EFI 启动才核验待确认记录、确认并清理旧代，期间即使未安装系统也可能写 ESP。直接 Fastboot 启动不能确认。该 Linux 类型入口不消耗已装系统尝试次数。macOS 暂停且入口可用时可停在该项等待选择，不承诺自动恢复。单有主机安装包不能保证此入口存在。
+**安装环境。** 菜单切换到已校验的 `EFI/installer/<version>-<manifest-sha256>/{Image,initramfs.img,piano.dtb,cmdline,.installer-manifest.json}`。这四个启动部件来自镜像。从匹配的 EFI 入口启动后，安装器核验待确认记录并确认当前版本。若无法安全解析菜单中的任一 ESP 路径，安装器会保留 `confirmed-installer.json`，下次匹配启动时重试。若两种记录都已丢失，必须取得 GitHub 对应版本的发布摘要并核验运行中的安装器，才会清理旧版本。启动确认只使用本地记录。记录丢失时，仅在用户发起系统或安装环境更新后、检查可用空间前联网核验发布摘要。菜单引用、内容已改或无法识别的目录都会保留。即使未安装系统也可能写 ESP。直接 Fastboot 启动不能确认。该 Linux 类型入口不消耗已装系统尝试次数。macOS 暂停且入口可用时可停在该项等待选择，不承诺自动恢复。单有主机安装包不能保证此入口存在。
 
 已有 ESP 的预检下限为更新安装器 128 MiB、重装 256 MiB、普通更新 320 MiB、恢复已暂存更新 4 MiB。发布新安装环境时可用空间还须严格大于四个部件总大小加 4 MiB。暂存实际文件和回退副本另有容量检查。
 
