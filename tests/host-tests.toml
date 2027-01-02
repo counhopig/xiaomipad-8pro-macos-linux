@@ -3243,3 +3243,11 @@ run = "python3 tests/test_wifi_update.py"
 name = "installer-fingerprint"
 paths = ["tests/installer/test_fp_extract.py", "tools/installer/fp_extract.py", "tools/installer/stock_device.py", "tools/installer/snapshot_diag.py", "tools/installer-build", "boards/piano/board.toml", "userland/fingerprint/assemble-mdt.py"]
 run = "python3 tests/installer/test_fp_extract.py"
+
+[[test]]
+name = "tablet-fingerprint-data"
+paths = ["tests/installer/test_fp_owner.py", "tests/build/test_fp_data.py", "tests/installer/test_fp_extract.py",
+         "tools/installer/owner_inputs.py", "tools/installer/fp_extract.py", "tools/installer/stock_device.py",
+         "tools/installer/tablet.py", "tools/build-support/tablet.py", "tools/build-support/desktop.py"]
+run = """python3 -m unittest discover -s tests/installer -p test_fp_owner.py
+python3 -m unittest discover -s tests/build -p test_fp_data.py"""

@@ -1089,6 +1089,7 @@ class StockBoot(unittest.TestCase):
         self.app.events = Mock()
         self.app.run(confirmed=True)
         self.app.events.installer_deferred.assert_called_once()
+        self.assertIs(self.assemble.call_args.kwargs['fingerprint'], tablet.owner_inputs.fingerprint)
         self.check_esp(deferred=True)
         self.assertEqual(self.boot.read_bytes(), self.fw.hooked_android_boot)
         self.assertFalse((self.esp / tablet.STATE).exists())
