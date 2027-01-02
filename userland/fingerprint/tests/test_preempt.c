@@ -61,6 +61,13 @@ static uint64_t now_ms(void) { return now_ns() / 1000000; }
 static bool keep_going(void *ctx) { return !atomic_load(&((Task *)ctx)->cancelled); }
 static void enter(void) { assert(atomic_fetch_add(&commands, 1) == 0); }
 static void leave(void) { assert(atomic_fetch_sub(&commands, 1) == 1); }
+// Model the short IRQ and cleanup intervals without two coalescible sleep
+// timers consuming the dispatcher's 45 ms budget on a VM. Keep the command
+// active for the full interval and measure the actual handoff independently.
+static void mock_delay(unsigned ms) {
+    uint64_t end = now_ns() + ms * UINT64_C(1000000);
+    while (now_ns() < end) {}
+}
 static void wait_for_resume(void) {
     atomic_store(&blocked, true);
     while (!atomic_load(&resume)) usleep(100);
@@ -75,7 +82,7 @@ static int32_t mock_call(void *ctx, uint32_t selector, const void *in, size_t si
     if (stall) wait_for_resume();
     else {
         atomic_store(&blocked, true);
-        usleep(ms * 1000);
+        mock_delay(ms);
     }
     leave();
     return 0;
@@ -185,7 +192,7 @@ static FpCode mock_verify(Task *task) {
         sensor_call(NULL, PianoFpIrqWait, &wait, sizeof(wait), NULL, 0);
     }
     enter();
-    usleep(1000); // Synchronous cancel cleanup before ownership can pass.
+    mock_delay(1); // Synchronous cancel cleanup before ownership can pass.
     leave();
     return FP_CANCELLED;
 }
@@ -212,6 +219,7 @@ static void *run(void *arg) {
     return NULL;
 }
 static void concurrent(FpAction action, bool stuck) {
+    removed = 0;
     stall = stuck;
     pause_enroll = action == FP_ENROLL;
     blocked = resume = false;
@@ -230,6 +238,9 @@ static void concurrent(FpAction action, bool stuck) {
         assert(!handoff && result == FP_TIMEOUT && elapsed >= 40 && elapsed < 150);
         assert(request(FP_LIST) == FP_BUSY);
     } else {
+        if (result != FP_SUCCESS || handoff < start || removed != 5)
+            fprintf(stderr, "delete result=%u handoff=%llu start=%llu removed=%u elapsed=%.3f ms\n",
+                    result, (unsigned long long)handoff, (unsigned long long)start, removed, elapsed);
         assert(result == FP_SUCCESS && handoff >= start && removed == 5);
         elapsed = (handoff - start) / 1e6;
         assert(elapsed <= 50);

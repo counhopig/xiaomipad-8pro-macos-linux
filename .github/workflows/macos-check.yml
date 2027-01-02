@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+name: macos-check
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-check-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  macos-check:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Run Darwin host and userland tests
+        run: |
+          test "$(uname -sm)" = "Darwin arm64"
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import tempfile
+          import tomllib
+
+          # Use the same commands and isolated output directories as tools/pr-check.
+          with open("tests/host-tests.toml", "rb") as manifest:
+              tests = {test["name"]: test for test in tomllib.load(manifest)["test"]}
+
+          for name in (
+              "menubar-darwin-contracts", "menubar-popover", "menubar-localization",
+              "menubar-changelog", "menubar-version", "menubar-fingerprint",
+              "menubar-display-refresh", "menubar-diagnostics", "menubar-format",
+              "hardware-diag", "piano-fingerprint-userland", "gunyah-p9-wire",
+              "boot-mailbox-inventory", "boot-mailbox-fastboot",
+          ):
+              test = tests[name]
+              if test.get("needs"):
+                  raise SystemExit(f"{name} requires external inputs")
+              print(f"::group::{name}", flush=True)
+              with tempfile.TemporaryDirectory() as out:
+                  subprocess.run(["bash", "-e", "-o", "pipefail", "-c", test["run"]],
+                                 env=dict(os.environ, OUT=out), check=True)
+              print("::endgroup::", flush=True)
+          PY
+      - name: Check documentation
+        run: python3 tools/check-docs.py

@@ -19,7 +19,8 @@ class AssembleTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        # macOS TMPDIR can start with the /var symlink. Keep fixture links intact.
+        self.root = Path(temp.name).resolve()
         self.source = self.root / 'test.mdt'
         self.output = self.root / 'result.mdt'
         self.output.write_bytes(b'old')
