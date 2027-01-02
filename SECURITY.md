@@ -30,7 +30,7 @@
 - 持久 NativeUfs 仅写核实过的 macos APFS 存储。System 只读，RAM 启动时 Data 也可能可写。主机更新还可能写 ESP、boot_a 与 A 槽 GPT 属性。
 - 主机 `tools/install install` 新装和重装只预览。RAM 安装器有独立写盘权限。机主在平板最终确认页长按 2 秒即开始写入，新装清除 Android 用户数据，重装清除 macOS 数据。先在设备外保存个人文件和独立可恢复的原厂备份。跨构建并排替换及已有系统换钩子的 UEFI 试启动交给主机。详见[安装与恢复](docs/INSTALL.md)。
 - 主机取得镜像后，平板全新安装通过内置六文件校验即跳过 GitHub 和菜单安装器，仍需联网获取 Apple 恢复文件和解密材料。未内置时须从 GitHub 下载，内置包损坏即停，续装或升级可能需要 GitHub。PianoStatus 从 `main` 直接读取双语更新日志用于提示版本和展示说明，不执行安装。
-- 新装默认设置和每次启动（含仅升级 ESP 后）都会关闭 macOS 自动检查、下载和安装，包括系统数据与关键安全更新。可按 [FAQ](docs/FAQ.md#怎么检查和安装更新) 检查设置或用 `/var/db/piano-allow-macos-updates` 退出后续强制设置，旧值不会自动恢复。App Store 安装独立处理，不支持手动 macOS OTA。
+- 新装和仅升级 ESP 后启动时，piano 在 `/Library/Preferences/com.apple.SoftwareUpdate.plist` 中关闭自动下载、macOS 升级、系统数据与关键安全更新及后台安全改进，并通过 `/Library/Managed Preferences/com.apple.SoftwareUpdate.plist` 设置 CFPreferences 强制策略，同时请求关闭检查。macOS 27.3（`26C62`）强制启用 `autoCheckForUpdates`，因此 `softwareupdate --schedule` 仍可能显示检查已开启。如需[退出](docs/FAQ.md#怎么检查和安装更新)，运行 `sudo touch /var/db/piano-allow-macos-updates` 并重启，即可移除 piano 策略并停止重设默认值。App Store 安装独立处理，不支持手动 macOS OTA。
 - [实验性 Wi-Fi OTA](docs/WIFI-OTA-DESIGN.md) 仅支持只读 SSH 诊断（`write_provider=unsupported`、`can_stage=false`、`trial=NULL`），不能暂存更新、写入 ESP 或启动 NEXT。
 - [安装器校时](docs/ARCHITECTURE.md#ram-安装器)只读 PMIC RTC，修改 RAM 系统时间。仅在低于 `CLOCK_FLOOR` 或上次未确认时，首次 HTTPS HEAD 暂缓证书时间检查。两次请求均验证 CA 链、主机名和日期范围并拒绝重定向。设时后须通过全新默认 TLS 握手和 60 秒误差检查。失败时不标记网络就绪，保留 `/run/installer/clock-unconfirmed` 并在条件允许时按单调时钟补偿回滚。此例外不适用于下载。
 - `EFI/DARWIN/firmware/current/COMPLETE` 记录 17 项机主文件的长度与 SHA-256，供后续一致性检查。可写 ESP 上的清单无法证明来源。仅使用本机原厂分区的文件，后续 OTA 仍受路径、结构和长度限制。保密 `/run/installer-setup.log`。可选 Goodix 采集由机主在本机另行只读提取原厂 ROM 与 `persist` 中的文件，仅用于新建 Data。`/private/var/piano` 与下级 `fingerprint` 目录（`0711`）和四个文件（`0600`）均属 root，不进入 ESP、Project 或公开产物。

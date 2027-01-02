@@ -92,7 +92,17 @@ def overlay(path, volume, recipe, settings, originals):
             if dest.is_absolute() or '..' in dest.parts or not dest.parts:
                 raise ValueError('expected a relative destination within the volume')
             items.append((dest, item))
-    seeds = list(seed.files(settings, originals)) if volume == 'Data' else []
+    seeds = []
+    if volume == 'Data':
+        updates = set()
+        for dest, item in items:
+            if str(dest) in (seed.SOFTWARE_UPDATE, seed.MANAGED_UPDATE, seed.ALLOW_UPDATES):
+                if str(dest) in updates:
+                    raise ValueError(f'duplicate update destination: {dest}')
+                updates.add(str(dest))
+        if seed.ALLOW_UPDATES in updates:
+            originals = {**originals, seed.ALLOW_UPDATES: b''}
+        seeds = list(seed.files(settings, originals, updates))
     paths = [dest for dest, _ in items] + [PurePosixPath(row[0]) for row in seeds]
     parents = {parent for dest in paths for parent in dest.parents if parent.parts}
     with tarfile.open(path, 'x') as tar:
@@ -126,6 +136,10 @@ def overlay(path, volume, recipe, settings, originals):
                     raise ValueError(f'Firmware changed after recipe verification: {dest}')
                 entry.size = len(data)
                 tar.addfile(entry, io.BytesIO(data))
+            elif volume == 'Data' and str(dest) in (seed.SOFTWARE_UPDATE, seed.MANAGED_UPDATE):
+                data = seed.update_preferences(str(dest), originals, src.read_bytes())
+                entry.size = len(data)
+                tar.addfile(entry, io.BytesIO(data))
             elif volume == 'Data' and str(dest) == seed.DISABLED:
                 data = seed.launchd_overrides(src.read_bytes())
                 entry.size = len(data)
@@ -152,7 +166,8 @@ def overlay(path, volume, recipe, settings, originals):
 def original_settings(tools, os_image, tmp):
     archive = tmp / 'originals.tar'
     empty(archive, 16 << 20)
-    sources = ' '.join(map(q, (seed.USERS, seed.STAFF, seed.ADMIN, seed.LOGIN, seed.DISABLED, seed.SOFTWARE_UPDATE)))
+    sources = ' '.join(map(q, (seed.USERS, seed.STAFF, seed.ADMIN, seed.LOGIN, seed.DISABLED, seed.SOFTWARE_UPDATE,
+                               seed.MANAGED_UPDATE, seed.ALLOW_UPDATES)))
     script = f'''cd System/Library/Templates/Data
 set --
 for path in {sources} {q(seed.TEMPLATE)}/*/{q(seed.GLOBAL)}; do

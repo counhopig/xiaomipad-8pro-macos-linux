@@ -187,7 +187,7 @@ python3 tools/piano-doctor.py --output "$OUT" --work-dir "$UPDATE_WORK" --collec
 
 ### Phase 6 · 冷启动与可选恢复
 
-核实 macOS 桌面、触控、Wi-Fi 和蓝牙。新 Data 无自定义配方默认 admin/admin 自动登录，平板自定义账户也默认自动登录。首次登录改密，另行关闭自动登录。启动更新保留账户。另选 Android，重复 Phase 1 的 ADB 检查。 分开记录蓝牙 H4 注册、配对和音频串流。此前实测仅覆盖注册。即使保留账户，新装和仅升级 ESP 后启动时仍会关闭 [macOS 自动更新](FAQ.md#怎么检查和安装更新)，包括关键安全更新。检查和退出方法见 FAQ。
+核实 macOS 桌面、触控、Wi-Fi 和蓝牙。新 Data 无自定义配方默认 admin/admin 自动登录，平板自定义账户也默认自动登录。首次登录改密，另行关闭自动登录。启动更新保留账户。另选 Android，重复 Phase 1 的 ADB 检查。 分开记录蓝牙 H4 注册、配对和音频串流。此前实测仅覆盖注册。新装和仅升级 ESP 后启动时，piano 在 `/Library/Preferences/com.apple.SoftwareUpdate.plist` 中关闭自动下载、macOS 升级、系统数据与关键安全更新及后台安全改进，并通过 `/Library/Managed Preferences/com.apple.SoftwareUpdate.plist` 设置 CFPreferences 强制策略，同时请求关闭检查。macOS 27.3（`26C62`）强制启用 `autoCheckForUpdates`，因此 `softwareupdate --schedule` 仍可能显示检查已开启。如需[退出](FAQ.md#怎么检查和安装更新)，运行 `sudo touch /var/db/piano-allow-macos-updates` 并重启，即可移除 piano 策略并停止重设默认值。
 
 恢复前复查机外原厂备份、版本匹配、OTA 完全合并及 Android A 启动。每次模式变化重新确认设备、序列号和槽位。回到已解锁的引导加载程序 Fastboot，复查成功、可启动和重试数后只读预览。
 

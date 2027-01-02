@@ -93,7 +93,7 @@ fastboot -s "$SERIAL" boot installer.img
 
 ### 选择升级路径
 
-PianoStatus 从 main 的双语更新日志提示版本，有对应入口时可选择重启。安装器另查发布资产。禁止使用 Apple 系统更新或降级。新装默认设置和每次启动（含仅升级 ESP 后）都会关闭 macOS 自动检查、下载和安装，包括系统数据与关键安全更新。可按 [FAQ](FAQ.md#怎么检查和安装更新) 检查设置或用 `/var/db/piano-allow-macos-updates` 退出后续强制设置，旧值不会自动恢复。
+PianoStatus 从 main 的双语更新日志提示版本，有对应入口时可选择重启。安装器另查发布资产。禁止使用 Apple 系统更新或降级。新装和仅升级 ESP 后启动时，piano 在 `/Library/Preferences/com.apple.SoftwareUpdate.plist` 中关闭自动下载、macOS 升级、系统数据与关键安全更新及后台安全改进，并通过 `/Library/Managed Preferences/com.apple.SoftwareUpdate.plist` 设置 CFPreferences 强制策略，同时请求关闭检查。macOS 27.3（`26C62`）强制启用 `autoCheckForUpdates`，因此 `softwareupdate --schedule` 仍可能显示检查已开启。如需[退出](FAQ.md#怎么检查和安装更新)，运行 `sudo touch /var/db/piano-allow-macos-updates` 并重启，即可移除 piano 策略并停止重设默认值。
 
 | 当前情况 | 路径 |
 |---|---|

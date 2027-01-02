@@ -102,7 +102,7 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 
 平板更新仅支持同一 macOS 构建。机主数据和引导须匹配，ESP 扫描须与实时 APFS 的 System、Preboot UUID 及事务检查点一致。缺扫描、损坏或变更引导、跨构建保 Data 均交主机。主机按 System UUID 和根代码决定是否在不重叠空间旁装 System/Preboot。Stage 0 或 UEFI 需重建时，另试启、验证 ACK 后才写 `boot_a` 并完整回读。独立检查 ESP 固件代、传感器修复和 LUN4 槽位标记。
 
-一次性目标（`0x50`）、阶段（`0x4b`）、试启动 ACK（`0x45`）和 Fastboot（`0x48`）分开处理。PianoStatus 取消重启后重开面板检查「下次启动」，必要时点「取消」。PianoStatus 直接读 main 的双语更新日志，仅显示版本和说明。安装器另查发布资产。即使保留账户，新装和仅升级 ESP 后启动时仍会关闭 [macOS 自动更新](FAQ.md#怎么检查和安装更新)，包括关键安全更新。检查和退出方法见 FAQ。
+一次性目标（`0x50`）、阶段（`0x4b`）、试启动 ACK（`0x45`）和 Fastboot（`0x48`）分开处理。PianoStatus 取消重启后重开面板检查「下次启动」，必要时点「取消」。PianoStatus 直接读 main 的双语更新日志，仅显示版本和说明。安装器另查发布资产。新装和仅升级 ESP 后启动时，piano 在 `/Library/Preferences/com.apple.SoftwareUpdate.plist` 中关闭自动下载、macOS 升级、系统数据与关键安全更新及后台安全改进，并通过 `/Library/Managed Preferences/com.apple.SoftwareUpdate.plist` 设置 CFPreferences 强制策略，同时请求关闭检查。macOS 27.3（`26C62`）强制启用 `autoCheckForUpdates`，因此 `softwareupdate --schedule` 仍可能显示检查已开启。如需[退出](FAQ.md#怎么检查和安装更新)，运行 `sudo touch /var/db/piano-allow-macos-updates` 并重启，即可移除 piano 策略并停止重设默认值。
 
 [Wi-Fi OTA 设计](WIFI-OTA-DESIGN.md)仅供只读诊断，不授权写入待更新包或试启动。
 

@@ -93,7 +93,7 @@ Your installed apps, files, accounts and settings live on the APFS `Data` volume
 
 ### Choosing an update route
 
-PianoStatus reads both changelogs on main and can offer a restart when the target exists. The installer checks release assets independently. Avoid Apple Software Update and never downgrade. Fresh installs and each boot, even after ESP-only upgrades, disable automatic macOS checks, downloads and installation, including system data and critical security updates. [Inspect settings or opt out](FAQ.en.md#how-do-i-check-for-and-install-updates) with `/var/db/piano-allow-macos-updates`. This skips future enforcement without restoring old values.
+PianoStatus reads both changelogs on main and can offer a restart when the target exists. The installer checks release assets independently. Avoid Apple Software Update and never downgrade. On fresh installs and at boot after ESP-only upgrades, piano disables automatic downloads, macOS upgrades, system data and critical security updates, and Background Security Improvements in `/Library/Preferences/com.apple.SoftwareUpdate.plist`. CFPreferences forces these settings and requests checks off via `/Library/Managed Preferences/com.apple.SoftwareUpdate.plist`. macOS 27.3 (`26C62`) force-enrolls `autoCheckForUpdates`, so `softwareupdate --schedule` may still report checks on. To [opt out](FAQ.en.md#how-do-i-check-for-and-install-updates), run `sudo touch /var/db/piano-allow-macos-updates` and reboot to remove piano’s policy and stop reapplying defaults.
 
 | Situation | Route |
 |---|---|

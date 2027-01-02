@@ -48,7 +48,7 @@
 
 主机下载后，内置六文件校验通过的[平板全新安装](docs/INSTALL.md#在平板上安装)即使联网也跳过 GitHub 和菜单安装器，仍需联网获取 Apple 恢复文件和解密材料。保留已核验镜像，用于 `fastboot boot installer.img` 或稍后在主机执行 `update-installer`。续装和升级可能需要 GitHub。
 
-**保留数据的前提**　macOS 构建号不变、系统与启动钩子匹配且未强制替换 `System` 时，升级主要更新 ESP 启动文件，LUN0 布局不变。PianoStatus 仅提醒新版本。即使保留账户，新装和仅升级 ESP 后启动时仍会关闭 [macOS 自动更新](docs/FAQ.md#怎么检查和安装更新)，包括关键安全更新。检查和退出方法见 FAQ。
+**保留数据的前提**　macOS 构建号不变、系统与启动钩子匹配且未强制替换 `System` 时，升级主要更新 ESP 启动文件，LUN0 布局不变。PianoStatus 仅提醒新版本。新装和仅升级 ESP 后启动时，piano 在 `/Library/Preferences/com.apple.SoftwareUpdate.plist` 中关闭自动下载、macOS 升级、系统数据与关键安全更新及后台安全改进，并通过 `/Library/Managed Preferences/com.apple.SoftwareUpdate.plist` 设置 CFPreferences 强制策略，同时请求关闭检查。macOS 27.3（`26C62`）强制启用 `autoCheckForUpdates`，因此 `softwareupdate --schedule` 仍可能显示检查已开启。如需[退出](docs/FAQ.md#怎么检查和安装更新)，运行 `sudo touch /var/db/piano-allow-macos-updates` 并重启，即可移除 piano 策略并停止重设默认值。
 
 [实验性 Wi-Fi OTA](docs/WIFI-OTA-DESIGN.md) 仅支持只读 SSH 诊断（`write_provider=unsupported`、`can_stage=false`、`trial=NULL`），不能暂存更新、写入 ESP 或启动 NEXT。
 

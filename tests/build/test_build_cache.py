@@ -1084,6 +1084,24 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertNotEqual(key0, key1)
         self.assertNotEqual(key0, vol_mod['disk_cache_key'](id0, 'd' * 64, 204800, tools))
 
+    def test_data_overlay_software_update_policy(self):
+        with patch.object(sys, 'path', [str(REPO / 'image'), *sys.path]):
+            import build_volumes
+        managed = 'Library/Managed Preferences/'
+        pages = managed + 'com.apple.SetupAssistant.managed.plist'
+        archive = self.root / 'overlay.tar'
+        build_volumes.overlay(archive, 'Data', {}, {}, {pages: b'keep'})
+        keys = {'AutomaticDownload', 'AutomaticallyInstallMacOSUpdates', 'ConfigDataInstall',
+                'CriticalUpdateInstall', 'SplatEnabled'}
+        with tarfile.open(archive) as tar:
+            self.assertNotIn(pages, tar.getnames())
+            for directory, expected in [('Library/Preferences/', keys), (managed, keys | {'AutomaticCheckEnabled'})]:
+                entry = tar.getmember(directory + 'com.apple.SoftwareUpdate.plist')
+                self.assertEqual((entry.mode, entry.uid, entry.gid), (0o644, 0, 0))
+                values = plistlib.loads(tar.extractfile(entry).read())
+                self.assertEqual(set(values), expected)
+                self.assertTrue(all(value is False for value in values.values()))
+
     def test_disabled_jobs_invalidates_data_and_disk_but_not_root_identity(self):
         repo = cloned_repo(self.root, ['image', 'tools'])
         desktop = runpy.run_path(str(repo / 'tools/build-support/desktop.py'))

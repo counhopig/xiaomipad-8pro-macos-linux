@@ -10,6 +10,10 @@ import tomllib
 import uuid
 
 SOFTWARE_UPDATE = 'Library/Preferences/com.apple.SoftwareUpdate.plist'
+MANAGED_UPDATE = 'Library/Managed Preferences/com.apple.SoftwareUpdate.plist'
+UPDATE_KEYS = ('AutomaticDownload', 'AutomaticallyInstallMacOSUpdates', 'ConfigDataInstall',
+               'CriticalUpdateInstall', 'SplatEnabled')
+ALLOW_UPDATES = 'private/var/db/piano-allow-macos-updates'
 LOGIN = 'Library/Preferences/com.apple.loginwindow.plist'
 DISABLED_DIR = 'private/var/db/com.apple.xpc.launchd'
 DISABLED = DISABLED_DIR + '/disabled.plist'
@@ -92,7 +96,20 @@ def launchd_overrides(previous, jobs=DESKTOP_DISABLED):
     return plistlib.dumps(disabled, fmt=plistlib.FMT_BINARY)
 
 
-def files(settings, originals):
+def update_preferences(path, originals, recipe=None):
+    """Overlay a recipe on the template before applying ordinary update defaults."""
+    disable = path == SOFTWARE_UPDATE and ALLOW_UPDATES not in originals
+    if not disable and path not in originals:
+        return recipe
+    values = plistlib.loads(originals[path]) if path in originals else {}
+    if recipe is not None:
+        values.update(plistlib.loads(recipe))
+    if disable:
+        values.update(dict.fromkeys(UPDATE_KEYS, False))
+    return plistlib.dumps(values, fmt=plistlib.FMT_BINARY)
+
+
+def files(settings, originals, recipe_paths=()):
     """Yield (path, bytes, mode, uid, gid) for an optional local desktop account."""
     def updated(path, additions, mode=0o644, uid=0, gid=0):
         values = plistlib.loads(originals[path]) if path in originals else {}
@@ -116,9 +133,14 @@ def files(settings, originals):
         yield updated('Library/Preferences/com.apple.keyboardtype.plist',
                       {'keyboardtype': dict(board['desktop']['keyboard_types'])})
     # macOS updates need Apple's personalised boot, which this hardware cannot take. Keep in sync with project-links.sh.
-    yield updated(SOFTWARE_UPDATE, {
-        'AutomaticCheckEnabled': False, 'AutomaticDownload': False, 'AutomaticallyInstallMacOSUpdates': False,
-        'ConfigDataInstall': False, 'CriticalUpdateInstall': False})
+    if ALLOW_UPDATES not in originals:
+        if SOFTWARE_UPDATE not in recipe_paths:
+            yield SOFTWARE_UPDATE, update_preferences(SOFTWARE_UPDATE, originals), 0o644, 0, 0
+        # 26C62 removes AutomaticCheckEnabled from ordinary preferences. Exact XML identifies our policy at opt-out.
+        if MANAGED_UPDATE not in originals and MANAGED_UPDATE not in recipe_paths:
+            entries = ''.join(f'<key>{key}</key><false/>' for key in ('AutomaticCheckEnabled', *UPDATE_KEYS))
+            policy = f'<plist version="1.0"><dict><!-- piano -->{entries}</dict></plist>\n'
+            yield MANAGED_UPDATE, policy.encode(), 0o644, 0, 0
     name = settings.get('user')
     if not name:
         if settings.get('auto_login') or settings.get('accessibility_keyboard'):
