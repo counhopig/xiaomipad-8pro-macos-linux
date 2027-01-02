@@ -794,6 +794,12 @@ static int fillProbe(uint32_t token, uint8_t *out, uint32_t n) {
     auto *lock = loadRuntimeLock();
     if (!lock || sm8750_qrtr_charger_pd(&pd) != pdUp) return 0;
     IOLockLock(lock);
+    if (!out) {
+        auto &r = runtime.probeReply;
+        if (r.id == token && !r.size) r.busy = true;
+        IOLockUnlock(lock);
+        return 0;
+    }
     const bool valid = runtime.lifecycle.acceptsCallbacks() && runtime.up && !runtime.count &&
                        !runtime.sleepHandover && !runtime.pumpBusy && (!active() || runtime.running) &&
                        runtime.probeReply.fill(runtime.epoch,pd,token,out,n,uptimeMs());
@@ -807,7 +813,10 @@ static void serviceProbe(bool exclusive) {
     auto &r = runtime.probeReply;
     IOLockLock(lock);
     bool changed = usbProbe.resume(r);
-    changed |= usbProbe.collect(r,uptimeMs());
+    const auto now = uptimeMs();
+    // Retire replies from a previous contract before collecting, even when exclusive.
+    changed |= usbProbe.observe(r,session.contract,now);
+    changed |= usbProbe.collect(r,now);
     const bool idle = runtime.up && runtime.epoch == session.epoch && !runtime.count &&
                       (!active() || runtime.running) && !runtime.sleepHandover && !runtime.pumpBusy;
     IOLockUnlock(lock);

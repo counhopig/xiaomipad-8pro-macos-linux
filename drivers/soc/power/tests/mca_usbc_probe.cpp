@@ -131,6 +131,28 @@ int main() {
         if (f == Link::Timeout) assert(strstr(bad.text,"timeout/0/0"));
         if (f == Link::Send) assert(strstr(bad.text,"send/fffffffb/0"));
     }
+    // A permanently occupied reliable queue costs exactly three offers
+    // per slot. No worker spin and no reuse of a rejected serial.
+    Link denied;
+    unsigned attempts = 0;
+    for (unsigned slot = 0; slot < 8; ++slot) {
+        for (unsigned attempt = 0; attempt < 3; ++attempt) {
+            assert(denied.probe.poll(denied.in,denied.now,[&](const uint8_t *p, unsigned) {
+                assert(pbat_le32(p+16) == (0xc0000000u | ++attempts));
+                if (!slot) assert(pbat_le32(p+12) == 0x2100c);
+                return -1;
+            }) == (attempt == 2));
+            denied.now += 99;
+            if (attempt != 2) denied.blocked();
+            ++denied.now;
+        }
+    }
+    denied.blocked();
+    denied.probe.publish(&denied,snprintf);
+    assert(attempts == 24 && denied.probe.complete());
+    assert(strstr(denied.text,"rounds=2 class=unknown r1.2100c=send/ffffffff/0/0,0,0"));
+    assert(strstr(denied.text,"r2.21011=send/ffffffff/0/0,0,0"));
+
     // A pending diagnostic cannot hold up a telemetry train. Its next
     // slot must wait while the telemetry reply is outstanding.
     Link busy;

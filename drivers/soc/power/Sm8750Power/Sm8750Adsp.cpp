@@ -1056,8 +1056,8 @@ void pumpSends() {
         IOLockLock(gClientLock);
         const auto job = c.idle.take(c.count);
         IOLockUnlock(gClientLock);
-        if (job.fill && gGlink.rx.head && *gGlink.rx.head == *gGlink.rx.tail)
-            job.attempt(&gGlink,c.glink,gClientLock,c.count);
+        const bool drained = gGlink.rx.head && *gGlink.rx.head == *gGlink.rx.tail;
+        job.attempt(&gGlink,drained ? c.glink : nullptr,gClientLock,c.count);
     }
 }
 
