@@ -112,7 +112,7 @@ UniXNU 从 Android v4 bootconfig 恢复身份时，`lfdt_records()` 按 Linux �
 
 ### 启动守卫与回退
 
-「安装与更新」是 Linux 类型菜单项，不占已装系统尝试次数。macOS 暂停且该项可用时可停在该项，等待选择。更新安装环境时先验证 `EFI/installer/<version>-<manifest-sha256>/{Image,initramfs.img,piano.dtb,cmdline,.installer-manifest.json}` 再切换菜单。保留上一代，重启后从匹配 EFI 入口再次进入才确认并清理。直接 Fastboot 启动不能确认。系统更新另行选择，主机包本身不保证创建该入口。
+「安装与更新」是 Linux 类型菜单项，不占已装系统尝试次数。macOS 暂停且该项可用时可停在该项，等待选择。更新安装环境时先验证 `EFI/installer/<version>-<manifest-sha256>/{Image,initramfs.img,piano.dtb,cmdline,.installer-manifest.json}` 再切换菜单。从匹配的 EFI 入口启动后，安装器确认当前版本，并在持有写锁和菜单锁时清理通过校验且未被引用的其他版本。ESP 路径无法解析时延后清理。两种记录都缺失时，仅清理较旧版本，且当前清单必须通过 GitHub 发布元数据的独立校验。直接 Fastboot 启动不能确认。系统更新另行选择，主机包本身不保证创建该入口。
 
 平板升级（含续作）另按顺序写入的分配峰值加 32 MiB 检查。峰值计入重命名前临时文件与旧文件共存、按条件轮换启动文件、保留固件和重写事务记录。保留恢复副本。余量仅对峰值加一次，固定门槛与主机工作区另算。
 
@@ -138,7 +138,7 @@ UniXNU 从 Android v4 bootconfig 恢复身份时，`lfdt_records()` 按 Linux �
 | `EFI/DARWIN/firmware/` | 只读采集 `super`、`modem_a` 和 `bluetooth_a` 的 17 项。`current/COMPLETE` 记录本代实收长度与 SHA-256，保留有效的 `previous/`。触控、WN8030、FS19xx 和 Wi-Fi 可核对原始固定值或当前清单，旧路径仍要求固定值。 |
 | `EFI/UniXNU/` | `UniXNU.efi`、`unixnu.toml`、`piano-sensors.pack`。传感器包结合 `persist`、SoC 属性与 ROM。OS3.0.303.0.WPYCNXM 提供 66 条 ODM/vendor 参考记录，OS4.0.6.0.XPYCN 样机加载的完整包有 318 项。 |
 | `EFI/DARWIN/scan/` | `root-inventory.json`、`apple.trustcache`、`disk.json`、`recipe.toml` |
-| `EFI/DARWIN/setup/` | `state.json` 记录本机安装，`update/target.json` 绑定暂存更新，`pending-installer.json` 标记待确认安装器。 |
+| `EFI/DARWIN/setup/` | `state.json` 记录本机安装，`update/target.json` 绑定暂存更新，`pending-installer.json` 标记待确认安装器，`confirmed-installer.json` 记录待重试的清理。 |
 | `EFI/piano-installer/backup/` | 本机恢复文件。主机另存旧安装 `install-state.json` 与升级 `update-backup/`，均不替代独立备份。 |
 
 未确认 Virtual A/B 合并完成时必须停止。切勿手改 `super`。继续前请核对 [LP 元数据规则](../pins/README.md)。
