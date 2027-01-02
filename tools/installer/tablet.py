@@ -1002,7 +1002,8 @@ class TabletInstaller(main.Installer):
         try:
             result = assembly['assemble'](self.path(self.device(MACOS_NAME)), self.args.layout, account,
                                           self.work / 'downloads', self.events.transferred,
-                                          out=self.work / 'result', sums=self.sums, prebuilt_source=self.prebuilt_source)
+                                          out=self.work / 'result', sums=self.sums, prebuilt_source=self.prebuilt_source,
+                                          fingerprint=owner_inputs.fingerprint)
         finally:
             if self._scratch.owned():
                 os.unlink(account.name, dir_fd=self._scratch.fd)

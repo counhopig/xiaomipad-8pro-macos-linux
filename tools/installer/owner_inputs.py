@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Resolve owner data to a private tmpfs. Reading a generation never repairs or publishes it."""
+from contextlib import ExitStack, contextmanager
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -16,6 +18,7 @@ sys.path[:0] = [str(HERE.parents[1]), str(HERE.parents[1] / 'build-support'),
                 str(HERE.parents[2] / 'boot/installer/thp-touch')]
 import calibration
 import firmware_cache
+import fp_extract as fp
 import sensors
 import stock_device
 import stock_schema as stock
@@ -26,6 +29,64 @@ FIRMWARE = OWNER / 'piano-firmware'
 RAM = Path('/lib/firmware')
 ESP_CACHE = Path('EFI/DARWIN/firmware')
 PACK = Path(sensors.PACK)
+
+
+def fingerprint_assets(root):
+    """Snapshot only Slice 3A's flat layout. Nested legacy packs stay with the manual installer."""
+    with fp.directory(Path(root)) as fd:
+        names = {fp.VERSION, fp.TA, *(name for name, _ in fp.MODELS.values())}
+        fp.check(set(fp.entries(fd)) == names)
+        info = {n: os.stat(n, dir_fd=fd, follow_symlinks=False) for n in names}
+        fp.check(all(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 for s in info.values()))
+        assets = {fp.VERSION: fp.read(fd, fp.VERSION, 4)}
+        for name, _ in fp.MODELS.values():
+            size = info[name].st_size
+            fp.check(4096 <= size <= 0x124800)  # fp_extract.models
+            assets[name] = fp.read(fd, name, size)
+        # piano_gfpia.read_models requires word alignment only for ASP.
+        fp.check(len(assets['cap-s-2.bin']) % 4 == 0 and assets['cap-s-2.bin'] != assets['mistouch.bin'])
+        assets[fp.TA] = fp.assemble(fd)  # require complete segments, not just ELF headers
+        fp.check(set(fp.entries(fd)) == names)
+        for name, before in info.items():
+            after = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            fp.check(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns)
+        return assets
+
+
+@contextmanager
+def fingerprint():
+    """Keep both the optional stock extraction and the Data-only archive in private RAM."""
+    if os.environ.get('PIANO_PUBLIC_PREBUILT') == '1':
+        yield None
+        return
+    with ExitStack() as stack:
+        try:
+            tmp = stack.enter_context(tempfile.TemporaryDirectory(dir=OWNER))
+            archive = Path(tmp) / 'data.tar'
+            root = OWNER / 'fingerprint'
+            try:
+                root.lstat()
+            except FileNotFoundError:
+                root = Path(tmp) / 'assets'
+                # The supervisor installs signal handlers, even when setup runs on a worker thread.
+                # Match sensors_for: stock_device.run_worker has a 60 s deadline plus teardown.
+                result = subprocess.run([sys.executable, '-IBS', stock_device.HERE, 'collect-fingerprint', root],
+                                        check=True, capture_output=True, timeout=75)
+                fp.check(json.loads(result.stdout)['status'] == 'ok')
+            assets = fingerprint_assets(root)
+            with tarfile.open(archive, 'x') as tar:
+                os.chmod(archive, 0o600)
+                directory = tarfile.TarInfo('private/var/piano/fingerprint')
+                directory.type, directory.mode = tarfile.DIRTYPE, 0o700
+                tar.addfile(directory)
+                for name, data in assets.items():
+                    entry = tarfile.TarInfo(directory.name + '/' + name)
+                    entry.mode, entry.size = 0o600, len(data)
+                    tar.addfile(entry, io.BytesIO(data))
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            print('Warning: Goodix fingerprint assets unavailable or invalid. Continuing without Touch ID.', file=sys.stderr)
+            archive = None
+        yield archive
 
 
 def verify(root):

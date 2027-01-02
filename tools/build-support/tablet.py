@@ -624,7 +624,7 @@ def check_scan(esp, logical):
     return installed
 
 
-def make_system(disk, size, grown, logical, layout, recipe, downloads, progress, out, stats, *, model=None,
+def make_system(disk, size, grown, logical, layout, recipe, downloads, progress, out, stats, *, model=None, fingerprint=None,
                 prebuilt_source=None, sums=SUMS, apple_mirror=None, module=MODULE, programs=PROGRAMS):
     """Download into DOWNLOADS (the scratch filesystem) and make the system disk of SIZE bytes on the block device DISK (GROWN:
     build_volumes.system's), then the files that go with it on the ESP and in boot_a for a tablet whose system disk has LOGICAL
@@ -682,6 +682,10 @@ def make_system(disk, size, grown, logical, layout, recipe, downloads, progress,
     recipe_data = tomllib.loads(profile.read_text())
     recipe_data['base'] = profile.parent
     layout_record = build_volumes.system(tools, Path(disk), size, images.get, recipe_data, False, tmp=work, grown=grown)
+    # Only fresh installs and reinstalls own Data. Updates preserve it, including legacy assets.
+    if fingerprint:
+        container = (Path(disk), layout_record['main']['offset'], grown)
+        desktop['install_fingerprint'](tools, container, fingerprint, work)
     steps.add(stage)
     anchor = work / 'disk.json'
     anchor.write_text(json.dumps(layout_record, indent=2) + '\n')

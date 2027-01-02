@@ -146,6 +146,27 @@ def display_override(work):
     return source, f'Library/Displays/Contents/Resources/Overrides/DisplayVendorID-{vendor:x}/DisplayProductID-{product:x}'
 
 
+def install_fingerprint(tools, container, fingerprint, work):
+    """Apply the RAM archive directly to new Data, outside the recipe, Project and boot inputs."""
+    import apfs_vm
+    import build_volumes
+
+    script = """test ! -L private
+test ! -L private/var
+umask 077
+mkdir private/var/piano
+/usr/bin/tar -xpf "$assets"
+/usr/bin/tar -df "$assets"
+# Manual provisioning reuses both parents. Allow traversal to bin without listing assets.
+chmod 711 private/var/piano/fingerprint private/var/piano
+"""
+    if os.environ.get('PIANO_PUBLIC_PREBUILT') != '1':
+        with fingerprint() as archive:
+            if archive:
+                apfs_vm.volume_job(tools, 'Data-fingerprint', container, build_volumes.VOLUME['Data'], script,
+                                   work / 'Data-fingerprint.log', inputs={'assets': (archive, 'file')})
+
+
 def desktop_recipe(output, recipe, work, development=False, firmware_root=None, fingerprint_helpers=None):
     # build_volumes consumes this recipe under the desktop work directory.
     if firmware_root is not None:

@@ -259,7 +259,13 @@ class Distribution(Temporary):
         second = self.root / 'other'
         second.mkdir()
         os.utime(self.output / 'stage0.bin', (12345, 12345))
-        self.write(second)
+        # Even a staged Data tree under the output must leave public archives byte-identical.
+        with tempfile.TemporaryDirectory(dir=self.output) as data:
+            assets = Path(data) / 'private/var/piano/fingerprint'
+            assets.mkdir(parents=True)
+            for name in ('cap-s-2.bin', 'mistouch.bin', 'fingerprint_version', 'gfpia.mdt'):
+                (assets / name).write_bytes(b'private fixture ' + name.encode())
+            self.write(second)
         self.assertEqual(set(P['LIMITS']), {p.name for p in second.iterdir()})
         for file in second.iterdir():
             self.assertEqual(file.read_bytes(), (self.dist / file.name).read_bytes())
