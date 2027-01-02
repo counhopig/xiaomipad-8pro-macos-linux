@@ -9,13 +9,19 @@ export LC_ALL=C
 umask 022
 die() { echo "alpine-vm: $*" >&2; exit 1; }
 usage() {
-    die 'use --busybox FILE --ssh-pubkey FILE --out NEW_DIR [--size-mib N] [--docker [--docker-ssh-pubkey FILE]]
+    die 'use --busybox FILE --ssh-pubkey FILE --out NEW_DIR [--size-mib N] [--strict-blk-serial] [--docker [--docker-ssh-pubkey FILE]]
     --rootfs-dir DIR or --minirootfs FILE --sha256 HEX --apk-cache FILE --apk-sha256 HEX'
 }
 tree= tarball= digest= cache= lock= bb= key= out= size=2048
-docker= docker_key=
+docker= docker_key= strict=
 packages=()
 while (($#)); do
+    if [[ $1 == --strict-blk-serial ]]; then
+        [[ -z $strict ]] || usage
+        strict=yes
+        shift
+        continue
+    fi
     if [[ $1 == --docker ]]; then
         [[ -z $docker ]] || usage
         docker=yes
@@ -25,7 +31,7 @@ while (($#)); do
         shift
         continue
     fi
-    [[ -n ${2:-} && $2 != --docker ]] || usage
+    [[ -n ${2:-} && $2 != --docker && $2 != --strict-blk-serial ]] || usage
     case $1 in
         --rootfs-dir) tree=$2 ;;
         --minirootfs) tarball=$2 ;;
@@ -88,12 +94,21 @@ mkdir -p "$ram"/{dev,proc,sys,newroot,bin} "$r"
 install -m755 "$bb" "$ram/bin/busybox"
 install -m755 "$(dirname "$0")/init-switchroot" "$ram/init"
 # Opt in when building the matching root and initramfs for the chosen marker.
+if [[ ! $strict ]]; then
+    sed -i '/^# BEGIN STRICT$/,/^# END STRICT$/d' "$ram/init"
+fi
 extra=()
 case ${PIANO_SEED_RO:-0} in
     0)
-        # Keep the original single-disk init byte for byte.
-        sed -i '/^# BEGIN SEED$/,/^else # SINGLE DISK$/d; /^fi # END SEED$/d' "$ram/init" ;;
-    1) extra=(stat ls) ;;
+        if [[ $strict ]]; then
+            echo root >"$ram/piano,strict-blk-serial"
+        else
+            # Keep the original single-disk init byte for byte.
+            sed -i '/^# BEGIN SEED$/,/^else # SINGLE DISK$/d; /^fi # END SEED$/d' "$ram/init"
+        fi ;;
+    1)
+        extra=(stat ls)
+        if [[ $strict ]]; then echo root+seed >"$ram/piano,strict-blk-serial"; fi ;;
     *) die 'invalid PIANO_SEED_RO' ;;
 esac
 case ${PIANO_SHARE_RO:-0} in

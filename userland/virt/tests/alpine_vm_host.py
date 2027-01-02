@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 
 guest = Path(__file__).resolve().parents[1] / "guest"
 init = (guest / "init-switchroot").read_text()
+legacy_init = re.sub(r"(?ms)^# BEGIN STRICT\n.*?^# END STRICT\n", "", init)
 parser = init.split("mount -t devtmpfs")[0] + 'read_utc && echo "$utc"'
 for value in (b"1704067200", b"1900000000", b"4102444800"):
     for suffix in (b"", b"\0"):
@@ -33,7 +34,9 @@ with TemporaryDirectory() as tmp:
         Path("tools", tool).symlink_to(shutil.which(tool))
     Path("tools/busybox").write_text('#!/bin/sh\necho "$$ $*" >>trace\n')
     Path("tools/busybox").chmod(0o755)
-    script = init.replace("/bin:/sbin:/usr/bin:/usr/sbin", "$PWD/tools")
+    strict = Path("piano,strict-blk-serial")
+    script = init.replace("/" + strict.name, str(strict.resolve()))
+    script = script.replace("/bin:/sbin:/usr/bin:/usr/sbin", "$PWD/tools")
     script = script.replace("/bin/busybox switch_root", "busybox switch_root")
     script = script.replace("-b ", "-f ").replace("[ -c ", "[ -e ")
     script = script.replace("0:0:755", f"{os.getuid()}:{os.getgid()}:755")
@@ -45,8 +48,17 @@ with TemporaryDirectory() as tmp:
 echo "$$" >trace
 record() { echo "$*" >>trace; [ "$*" != "$error" ]; }
 mount() { record mount "$@"; }
+tr() {
+    if [ "$error" = "read marker" ] && [ -n "$strict" ]; then return 1; fi
+    command tr "$@"
+}
 date() { record date "$@" || return 1; echo "$rtc"; }
-sleep() { record sleep "$@"; attempts=$((attempts + 1)); [ "$attempts" -le 10 ] || exit 43; }
+sleep() {
+    record sleep "$@"
+    attempts=$((attempts + 1))
+    [ "$attempts" -le 10 ] || exit 43
+    if [ "$attempts" = 2 ] && [ -d pending ]; then /bin/mv pending sys/block/vdb; fi
+}
 sync() { record sync; }
 poweroff() { record poweroff "$@"; exit 42; }
 """
@@ -84,7 +96,7 @@ poweroff() { record poweroff "$@"; exit 42; }
         else:
             assert result.returncode == 0, log
             expected = early + ["date +%s" if warning or not clock.exists() else set_time]
-            assert calls == expected + handoff + [pid + " switch_root /newroot /sbin/init"], calls
+            assert calls == expected + ["sleep 1"] * waits + handoff + [pid + " switch_root /newroot /sbin/init"], calls
         return calls
 
     boot()
@@ -247,6 +259,66 @@ poweroff() { record poweroff "$@"; exit 42; }
         mounts.write_text(table.replace(flag + ",", "x" + flag + ","))
         assert legacy[1] not in boot("project flags")
     marker.unlink()
+    # The strict archive declares the required disks even without a chosen property.
+    mounts.write_text(table)
+    for value in (b"", b"root", b"root@", b"root\0", b"root\n\n", b"root+seed\nx", b"seed\n"):
+        strict.write_bytes(value)
+        before_mount("strict serial marker")
+    strict.unlink()
+    strict.symlink_to("missing")
+    before_mount("strict serial marker")
+    strict.unlink()
+    strict.mkdir()
+    before_mount("strict serial marker")
+    strict.rmdir()
+    strict.write_bytes(b"root+seed\n")
+    # Simulate a failed marker read even when tests run as root.
+    assert boot("strict serial marker", error="read marker")[:-2] == early + [set_time]
+    boot()
+    Path("sys/block/vdb").rename("pending")
+    boot(waits=2)
+    for serial, mode, reason in (("piano-gh-linux", "0", "duplicate root"),
+                                 ("piano-gh-seed", "1", "duplicate seed"),
+                                 ("other", "0", "unknown serial /dev/vdc"),
+                                 ("piano-gh-linux\n\n", "0", "unknown serial /dev/vdc"),
+                                 ("piano-gh-linux\0", "0", "unknown serial /dev/vdc")):
+        device("vdc", serial, mode)
+        before_mount(reason)
+    shutil.rmtree("sys/block/vdc")
+    Path("dev/vdc").unlink()
+    ro.write_text("0")
+    before_mount("seed mode /dev/vda")
+    ro.write_text("1")
+    device("vdb", "piano-gh-linux\n", "1")
+    before_mount("root mode /dev/vdb")
+    device("vdb", "piano-gh-linux\n", "0")
+    for old, new, reason in (("vdb ", "vda ", "writable root"), ("vda ", "vdb ", "project source")):
+        mounts.write_text(table.replace(old, new))
+        assert legacy[1] not in boot(reason)
+    mounts.write_text(table.splitlines()[0] + "\n")
+    strict.write_bytes(b"root\n")
+    before_mount("unexpected seed")
+    Path("sys/block/vda").rename("saved")
+    disk.unlink()
+    strict.write_bytes(b"root+seed\n")
+    assert boot("wait for required disk serials", waits=10)[:-2] == early + [set_time] + ["sleep 1"] * 10
+    strict.write_bytes(b"root\n")
+    handoff = [handoff[0], *legacy[1:]]
+    boot()
+    # Valid sysfs metadata alone must not authorize a mount.
+    root_node = Path("dev/vdb")
+    root_node.unlink()
+    assert boot("wait for required disk serials", waits=10)[:-2] == early + [set_time] + ["sleep 1"] * 10
+    root_node.touch()
+    # With the seed saved away, vd* stays unmatched until the second sleep.
+    Path("sys/block/vdb").rename("pending")
+    assert not list(Path("sys/block").glob("vd*"))
+    boot(waits=2)
+    Path("sys/block/vdb/serial").unlink()
+    assert handoff[0] not in boot("wait for required disk serials", waits=10)
+    Path("saved").rename("sys/block/vda")
+    disk.touch()
+    strict.unlink()
     handoff = legacy
     mounts.write_text(writable)
     ro.write_text("0")
@@ -303,6 +375,7 @@ with TemporaryDirectory() as tmp:
         assert result.returncode and message in result.stderr, result.stderr
         assert not Path("out").exists()
 
+    reject(["--strict-blk-serial"] * 2, b"use --busybox")
     reject(tree, b"--ssh-pubkey")
     reject(tree + key, b"--ssh-pubkey")
     Path("pub").write_bytes(b"-----BEGIN OPENSSH PRIVATE KEY-----\n")
@@ -452,6 +525,7 @@ echo "$*" >"$RECORD/apk"
     assert archive.startswith(b"070701")
     names = check_output(["cpio", "-it"], input=archive).decode().splitlines()
     assert {"init", "bin/busybox", "bin/sh", "dev", "proc", "sys", "newroot"} <= set(names)
+    assert "piano,strict-blk-serial" not in names
     single = check_output(["cpio", "-i", "--to-stdout", "init"], input=archive)
     # Original single-disk PID 1 at d9695e72.
     assert hashlib.sha256(single).hexdigest() == "f0c9d6fe0ec248e15dcf5b66f7fb6596d651c2109e25dc93164289970db8935c"
@@ -484,7 +558,7 @@ echo "$*" >"$RECORD/apk"
     build()
     archive = gzip.decompress(ram.read_bytes())
     share_init = check_output(["cpio", "-i", "--to-stdout", "init"], input=archive)
-    assert share_init == re.sub(r"(?ms)^# BEGIN SEED.*?^else # SINGLE DISK\n|^fi # END SEED\n", "", init).encode()
+    assert share_init == re.sub(r"(?ms)^# BEGIN SEED.*?^else # SINGLE DISK\n|^fi # END SEED\n", "", legacy_init).encode()
     assert {"bin/stat", "bin/ls"} <= set(check_output(["cpio", "-it"], input=archive).decode().splitlines())
     assert "Type: directory" in inspect("stat /mnt/share") and not inspect("stat /mnt/project")
     del env["PIANO_SHARE_RO"]
@@ -506,12 +580,22 @@ echo "$*" >"$RECORD/apk"
     env["PIANO_SHARE_RO"] = "1"
     build()
     archive = gzip.decompress(ram.read_bytes())
-    assert check_output(["cpio", "-i", "--to-stdout", "init"], input=archive) == init.encode()
+    assert check_output(["cpio", "-i", "--to-stdout", "init"], input=archive) == legacy_init.encode()
     del env["PIANO_SHARE_RO"]
     assert {"bin/stat", "bin/ls"} <= set(check_output(["cpio", "-it"], input=archive).decode().splitlines())
     for path in ("/mnt", "/mnt/project", "/mnt/share"):
         info = inspect("stat " + path).split()
         assert "directory" in info and "0755" in info and info[info.index("User:") + 1] == "0"
+    cmd.append("--strict-blk-serial")
+    for setting, layout in (("1", b"root+seed\n"), ("0", b"root\n")):
+        env["PIANO_SEED_RO"] = setting
+        build()
+        archive = gzip.decompress(ram.read_bytes())
+        assert check_output(["cpio", "-i", "--to-stdout", strict.name], input=archive) == layout
+        packed = check_output(["cpio", "-i", "--to-stdout", "init"], input=archive)
+        assert packed == re.sub(r"(?ms)^# BEGIN SHARE\n.*?^# END SHARE\n", "", init).encode()
+        run(["sh", "-n"], input=packed, check=True)
+    cmd.pop()
     del env["PIANO_SEED_RO"]
     build()
     features = inspect("stats").split("Filesystem features:")[1].splitlines()[0]
