@@ -15,7 +15,7 @@ static constexpr uid_t root = 0;
 static void permissions() {
     FpRequest req{};
     req.version = FP_VERSION;
-    for (unsigned action = FP_PING; action <= FP_SUMMARY; ++action) {
+    for (unsigned action = FP_PING; action <= FP_BIO_UNLOCK; ++action) {
         req.action = action;
         bool privileged = action == FP_SUDO_CHECK || action == FP_SUDO_VERIFY || action == FP_LOCK_VERIFY;
         req.uid = privileged ? owner : 0;
@@ -66,6 +66,10 @@ static void peer_policy() {
         assert(!fp_peer_policy_allows(act, false, false, true));
     }
 
+    assert(fp_peer_policy_allows(FP_BIO_UNLOCK, true, false, true));
+    assert(fp_peer_policy_allows(FP_BIO_UNLOCK, true, true, true));
+    assert(!fp_peer_policy_allows(FP_BIO_UNLOCK, true, false, false));
+    assert(!fp_peer_policy_allows(FP_BIO_UNLOCK, false, true, true));
     assert(fp_peer_policy_allows(FP_LOCK_VERIFY, true, false, true));
     assert(!fp_peer_policy_allows(FP_LOCK_VERIFY, true, false, false));
     for (FpAction act : {FP_PING, FP_STATUS, FP_INIT, FP_PROBE_IRQ, FP_LIST, FP_CANCEL,

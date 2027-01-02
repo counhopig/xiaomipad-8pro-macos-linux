@@ -540,6 +540,7 @@ GfResult gf_verify(GfEngine *e, unsigned timeout, uint64_t challenge, GfContinue
     put32(auth + 0x78, UINT32_MAX);
     e->active = true;
     r = command(e, PianoFpIdentify, auth, sizeof(auth));
+    for (size_t i = 0; i < sizeof(auth); ++i) ((volatile uint8_t *)auth)[i] = 0;
     if (r == GF_OK) r = capture(e, false, challenge, timeout, go, progress, ctx, id);
     // Avoid retaining a hardware authentication token in daemon memory.
     volatile uint8_t *p = e->irq_payload + 0x2ac;

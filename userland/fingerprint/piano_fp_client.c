@@ -37,6 +37,22 @@ static int32_t call(void *ctx, uint32_t selector, const void *in, size_t in_size
     }
     return r == KERN_SUCCESS && size != out_size ? kIOReturnBadMessageID : r;
 }
+
+void piano_fp_wipe_bio_request(PianoFpBioRequest *request) {
+    volatile uint8_t *bytes = (volatile uint8_t *)request;
+    for (size_t i = 0; i < sizeof(*request); ++i) bytes[i] = 0;
+}
+
+kern_return_t piano_fp_arm_bio_unlock(PianoFpClient *client, PianoFpBioRequest *request) {
+    _Static_assert(sizeof(PianoFpBioRequest) == 16 && offsetof(PianoFpBioRequest, challenge) == 0 &&
+                   offsetof(PianoFpBioRequest, fid) == 8 && offsetof(PianoFpBioRequest, uid) == 12,
+                   "selector 10 request layout");
+    // No output structure. The receipt is single-use, including on refusal.
+    kern_return_t result = call(client, PianoFpArmBioUnlock, request, sizeof(*request), NULL, 0);
+    piano_fp_wipe_bio_request(request);
+    return result;
+}
+
 static GfAssetResult read_asset(void *ctx, const char *relative, uint32_t limit, uint8_t **out, uint32_t *bytes) {
     (void)ctx;
     char path[PIANO_FP_PATH_BYTES];

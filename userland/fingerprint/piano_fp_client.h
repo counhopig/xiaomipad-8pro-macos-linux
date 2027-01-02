@@ -9,5 +9,8 @@ typedef struct { io_connect_t connection; } PianoFpClient;
 
 kern_return_t piano_fp_open(PianoFpClient *);
 void piano_fp_close(PianoFpClient *);
+void piano_fp_wipe_bio_request(PianoFpBioRequest *);
+// Consumes and wipes the request even on transport failure.
+kern_return_t piano_fp_arm_bio_unlock(PianoFpClient *, PianoFpBioRequest *);
 GfTransport piano_fp_transport(PianoFpClient *);
 #endif

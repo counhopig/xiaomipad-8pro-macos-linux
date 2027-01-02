@@ -16,7 +16,7 @@ static const struct { const char *name; FpAction action; int operands; uint32_t 
     {"list", FP_LIST, 0, 0}, {"delete", FP_DELETE, 1, 0}, {"delete-all", FP_DELETE_ALL, 0, 0},
     {"rename", FP_RENAME, 2, 0}, {"cancel", FP_CANCEL, 0, 0},
     {"sudo-on", FP_SUDO_SET, 0, 1}, {"sudo-off", FP_SUDO_SET, 0, 0},
-    {"lock-off", FP_LOCK_SET, 0, 0},
+    {"bio-unlock", FP_BIO_UNLOCK, 0, 0}, {"lock-off", FP_LOCK_SET, 0, 0},
 };
 static void event(const FpReply *reply, void *frames) {
     if (frames) { fwrite(reply, sizeof(*reply), 1, stdout); fflush(stdout); return; }
@@ -116,7 +116,7 @@ int main(int argc, char **argv) {
         break;
     }
     if (!req.action) {
-        fprintf(stderr, "usage: piano-fp-cli {doctor|summary|daemon-ping|status|init|probe-irq|enroll [name]|verify|list|delete fid|delete-all|rename fid name|cancel|sudo-on|sudo-off|lock-off}\n");
+        fprintf(stderr, "usage: piano-fp-cli {doctor|summary|daemon-ping|status|init|probe-irq|enroll [name]|verify|bio-unlock|list|delete fid|delete-all|rename fid name|cancel|sudo-on|sudo-off|lock-off}\n");
         return 2;
     }
     if ((req.action == FP_DELETE || req.action == FP_RENAME) && !parse_id(argv[2], &req.fid)) {

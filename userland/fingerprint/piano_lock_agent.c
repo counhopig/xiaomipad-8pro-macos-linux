@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <membership.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <syslog.h>
 #include <uuid/uuid.h>
@@ -191,7 +192,19 @@ static void power_callback(void *refcon, io_service_t service, natural_t msg_typ
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    // One-shot invocation only. Keep the resident heartbeat independent of capture.
+    if (argc > 1) {
+        if (argc != 2 || strcmp(argv[1], "--bio-unlock")) return FP_INVALID;
+        int on_console = 0, locked = 0;
+        if (!configured_owner() || !session_state(&on_console, &locked) || !on_console || !locked)
+            return FP_DENIED;
+        FpRequest request = {.version = FP_VERSION, .action = FP_BIO_UNLOCK};
+        FpReply reply;
+        FpCode code = fp_exchange(&request, NULL, NULL, &reply);
+        if (reply.message[0]) fprintf(code == FP_SUCCESS ? stdout : stderr, "%s\n", reply.message);
+        return code;
+    }
     if (!configured_owner()) return 0;
     openlog("piano-lock-agent", LOG_PID, LOG_AUTH);
     load_sac_lock();
