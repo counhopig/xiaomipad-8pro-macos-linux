@@ -1090,13 +1090,159 @@ constexpr uint32_t kFirstUnlockMessage = 0xe3ffd00f;       // "Sending First Unl
 
 constexpr uint32_t kBioUnlockTokenFlag = 0x10, kBioUnlockSlState = 7;
 
-class DeviceLock {
-    // Volatile only. GF_MAX_FINGERS is 10, and Goodix group zero
-    // is shared. Never infer ownership from a caller or a metadata file.
+// Fixed little-endian arm64 record. Only ownership survives reboot, never a
+// password grant, session, authenticator pin or keybag state.
+constexpr char kBindingVariable[] = "sm8750-keystore-fp-bindings";
+constexpr uint32_t kMaxBindings = 10;  // GF_MAX_FINGERS in piano_gfpia.h
+struct BindingRecord {
+    struct Entry { uint32_t uid, fid; };
+    uint32_t version, count;
+    Entry entries[kMaxBindings];
+    uint8_t mac[SHA256_DIGEST_LENGTH];
+
+    bool valid() const
+    {
+        if (version != 1 || count > kMaxBindings) return false;
+        for (uint32_t i = 0; i < kMaxBindings; ++i) {
+            const auto &e = entries[i];
+            if (i >= count) {
+                if (e.uid || e.fid) return false;
+                continue;
+            }
+            if (e.uid < kMinUserUid || !e.fid) return false;
+            for (uint32_t j = 0; j < i; ++j)
+                if (entries[j].fid == e.fid) return false;
+        }
+        return true;
+    }
+};
+static_assert(sizeof(BindingRecord) == 120);
+
+// DeviceLock::fBioLock serializes callers across the entire read or replacement.
+// The kernel task uses only the completion lock, never DeviceLock.
+class BindingStore {
+    InstallationSecret *fSecret = nullptr;
+    thread_call_t fCall = nullptr;
+    IOLock *fLock = nullptr;
+    BindingRecord *fRecord = nullptr;
+    bool fWrite = false, fDone = false, fOk = false;
+
+    static void run(thread_call_param_t owner, thread_call_param_t)
+    {
+        auto *self = static_cast<BindingStore *>(owner);
+        IOLockLock(self->fLock);
+        auto &record = *self->fRecord;
+        const bool write = self->fWrite;
+        IOLockUnlock(self->fLock);
+        auto *options = IORegistryEntry::fromPath("/options", gIODTPlane);
+        bool ok = false;
+        if (options && write && !record.count) {
+            options->removeProperty(kBindingVariable);
+            auto *remaining = options->copyProperty(kBindingVariable);
+            ok = !remaining;
+            if (remaining) remaining->release();
+        } else if (options && write) {
+            auto *data = OSData::withBytes(&record, sizeof(record));
+            ok = data && options->setProperty(kBindingVariable, data);
+            if (data) data->release();
+        } else if (options) {
+            auto *object = options->copyProperty(kBindingVariable);
+            auto *data = OSDynamicCast(OSData, object);
+            if (data && data->getLength() == sizeof(record) && data->getBytesNoCopy())
+                memcpy(&record, data->getBytesNoCopy(), sizeof(record));
+            if (object) object->release();
+            ok = true; // Missing or malformed records remain zeroed.
+        }
+        if (options) options->release();
+        IOLockLock(self->fLock);
+        self->fOk = ok;
+        self->fDone = true;
+        IOLockWakeup(self->fLock, &self->fDone, false);
+        IOLockUnlock(self->fLock);
+    }
+
+    bool transfer(BindingRecord &record, bool write)
+    {
+        IOLockLock(fLock);
+        fRecord = &record;
+        fWrite = write;
+        fDone = false;
+        IOLockUnlock(fLock);
+        thread_call_enter(fCall);
+        IOLockLock(fLock);
+        while (!fDone) IOLockSleep(fLock, &fDone, THREAD_UNINT);
+        fRecord = nullptr;
+        const bool ok = fOk;
+        IOLockUnlock(fLock);
+        return ok;
+    }
+
+public:
+    bool init(InstallationSecret &secret)
+    {
+        fSecret = &secret;
+        fLock = IOLockAlloc();
+        fCall = fLock ? thread_call_allocate(run, this) : nullptr;
+        return fCall != nullptr;
+    }
+
+    void destroy()
+    {
+        if (fCall) {
+            thread_call_cancel_wait(fCall);
+            thread_call_free(fCall);
+            fCall = nullptr;
+        }
+        if (fLock) IOLockFree(fLock);
+        fLock = nullptr;
+    }
+
     struct Binding {
         uint32_t uid, fid;
         uint64_t authenticator;
-    } fBindings[10] = {};
+    };
+
+    bool access(Binding (&bindings)[kMaxBindings], bool write, const Binding *omit = nullptr)
+    {
+        BindingRecord record{};
+        uint8_t key[kInstallationSecretBytes]{}, mac[SHA256_DIGEST_LENGTH]{};
+        bool ok = fSecret->copy(key);
+        if (write) {
+            record.version = 1;
+            for (const auto &b : bindings)
+                if (b.fid && &b != omit) record.entries[record.count++] = {b.uid, b.fid};
+        } else if (ok) {
+            ok = transfer(record, false);
+        }
+        if (ok) {
+            const ByteSpan chunks[] = {
+                {reinterpret_cast<const uint8_t *>(kBindingVariable), sizeof(kBindingVariable)},
+                {reinterpret_cast<const uint8_t *>(&record), sizeof(record) - sizeof(mac)}
+            };
+            hmacSha256(key, sizeof(key), chunks, 2, mac);
+            if (write) {
+                memcpy(record.mac, mac, sizeof(mac));
+                ok = transfer(record, true);
+            } else if (ctEqual(mac, record.mac, sizeof(mac)) && record.valid()) {
+                for (uint32_t i = 0; i < record.count; ++i)
+                    bindings[i] = {record.entries[i].uid, record.entries[i].fid, 0};
+            }
+        }
+        wipe(key, sizeof(key));
+        wipe(mac, sizeof(mac));
+        wipe(&record, sizeof(record));
+        return ok;
+    }
+};
+
+class DeviceLock {
+    using Binding = BindingStore::Binding;
+    // Only bio events touch the table. Take fBioLock before fLock and
+    // keep only fBioLock while waiting for the kernel task.
+    IOLock *fBioLock = nullptr;
+    Binding fBindings[kMaxBindings]{};
+    BindingStore fPersistence;
+    bool fLoaded = false;
     bool fNative = false;
     uint32_t fSessionUid = 0;
     uint64_t fSession = 0, fEnrollDeadline = 0, fBioDeadline = 0;
@@ -1116,7 +1262,7 @@ class DeviceLock {
 
     bool bioUnlockActive(uint64_t now) const { return fBioDeadline && now < fBioDeadline; }
 
-    bool applyBio(sm8750bio::Event &e, UserBagStore &store, uint64_t now)
+    bool applyBio(sm8750bio::Event &e, UserBagStore &store, uint64_t now, Binding *&pending)
     {
         using Action = sm8750bio::Action;
         Binding *slot = nullptr;
@@ -1129,10 +1275,7 @@ class DeviceLock {
         }
         if (e.action == Action::Remove) {
             if (!e.fid) return false;
-            if (slot && slot->fid == e.fid) {
-                wipe(slot, sizeof(*slot));
-                invalidateBio();
-            }
+            if (slot && slot->fid == e.fid) pending = slot;
             return true;
         }
         bool unlocked;
@@ -1149,7 +1292,10 @@ class DeviceLock {
             if (fLocked || now >= fEnrollDeadline || slot->fid)
                 return false;
             *slot = {e.uid, e.fid, 0};
+            // Consume the grant now, even if persistence fails. No other
+            // bio event can observe the staged slot until the write finishes.
             invalidateBio();
+            pending = slot;
             return true;
         }
         if (e.action != Action::Unlock || !fLocked || slot->uid != e.uid || slot->fid != e.fid ||
@@ -1222,23 +1368,40 @@ public:
     IOReturn armBioUnlock(sm8750bio::Event &event, UserBagStore &store)
     {
         if (!fNative) return kIOReturnNotPermitted;
+        IOLockLock(fBioLock);
+        if (!fLoaded) fLoaded = fPersistence.access(fBindings, false);
         IOLockLock(fLock);
         const auto now = mach_continuous_time();
         const bool expired = settle(now);
-        const bool ok = applyBio(event, store, now);
+        Binding *pending = nullptr;
+        bool ok = fLoaded && applyBio(event, store, now, pending);
+        const auto session = fSession;
         IOLockUnlock(fLock);
+        if (pending) {
+            const bool removing = event.action == sm8750bio::Action::Remove;
+            ok = fPersistence.access(fBindings, true, removing ? pending : nullptr);
+            if ((removing && ok) || (!removing && !ok)) wipe(pending, sizeof(*pending));
+            if (removing && ok) {
+                // A concurrent session transition already revoked the old grant.
+                IOLockLock(fLock);
+                if (session == fSession) invalidateBio();
+                IOLockUnlock(fLock);
+            }
+        }
+        IOLockUnlock(fBioLock);
         if (expired || (ok && event.action == sm8750bio::Action::Unlock))
             announce(kLockStateChangedMessage);
         return ok ? kIOReturnSuccess : kIOReturnNotPermitted;
     }
 
-    bool init(IOService *service)
+    bool init(IOService *service, InstallationSecret &secret)
     {
         fService = service;
         fNative = sm8750bio::native(PE_boot_args());
         fLock = IOLockAlloc();
         fExpiry = fLock ? thread_call_allocate(expire, this) : nullptr;
-        return fExpiry != nullptr;
+        if (fNative) fBioLock = IOLockAlloc();
+        return fExpiry && (!fNative || (fBioLock && fPersistence.init(secret)));
     }
 
     void destroy()
@@ -1252,6 +1415,12 @@ public:
             IOLockFree(fLock);
             fLock = nullptr;
         }
+        fPersistence.destroy();
+        if (fBioLock) IOLockFree(fBioLock);
+        fBioLock = nullptr;
+        fLoaded = fBeenUnlocked = false;
+        fLocked = true;
+        fDeadline = 0;
         wipe(fBindings, sizeof(fBindings));
         wipe(&fSessionUid, sizeof(fSessionUid));
         wipe(&fSession, sizeof(fSession));
@@ -4047,7 +4216,7 @@ public:
     {
         if (!IOService::init(dictionary))
             return false;
-        if (!fStore.init() || !fDevice.init(this) || !fGrace.init() || !fSecret.init()) {
+        if (!fStore.init() || !fSecret.init() || !fDevice.init(this, fSecret) || !fGrace.init()) {
             destroy();
             return false;
         }

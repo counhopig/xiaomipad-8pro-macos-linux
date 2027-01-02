@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <openssl/bn.h>
@@ -210,6 +211,9 @@ inline OSData gChosenChipId;
 inline bool gHasChosen = true;
 // NVRAM variables. They outlive a service instance, as the image keeps them across a restart.
 inline std::map<std::string, std::vector<uint8_t>> gNvram;
+inline unsigned gNvramReads = 0, gNvramWrites = 0;
+inline bool gFailNvramWrite = false;
+inline std::function<void()> gNvramHook;
 
 class IORegistryEntry : public OSObject {
     bool fOptions = false;
@@ -236,11 +240,20 @@ public:
         auto *data = dynamic_cast<OSData *>(value);
         if (!fOptions || !gInKernelTask || !data)
             return false;
+        if (gNvramHook) gNvramHook();
+        if (gFailNvramWrite) return false;
+        ++gNvramWrites;
         gNvram[key] = data->data;
         return true;
     }
+    void removeProperty(const char *key)
+    {
+        if (fOptions && gInKernelTask && !gFailNvramWrite) gNvram.erase(key);
+    }
     OSObject *copyProperty(const char *key) const
     {
+        if (gNvramHook) gNvramHook();
+        ++gNvramReads;
         auto it = gNvram.find(key);
         if (!fOptions || !gInKernelTask || it == gNvram.end())
             return nullptr;
