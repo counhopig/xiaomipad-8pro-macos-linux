@@ -43,7 +43,8 @@ sed -n '/^namespace {/,/^} \/\/ namespace/p; /^IOReturn PianoFingerprintUserClie
     "$fp/PianoFingerprintUserClient.cpp" > "$OUT/FingerprintClient.inc"
 sed -n '/^IOReturn Qtee::send(/,/^}/p' "$fp/PianoFingerprintQtee.cpp" > "$OUT/FingerprintSend.inc"
 sed -n '/^class Qtee {/,/^};/{ s/^private:/public:/; p; }' "$fp/PianoFingerprintQtee.h" > "$OUT/Qtee.inc"
-sed -n '/^bool Qtee::reserve(/,/^Qtee::Region \*Qtee::makeObject/{ /makeObject/!p; }
+sed -n '/^bool Qtee::reserve(/,/^void Qtee::releaseRemote(/{ /releaseRemote/!p; }
+        /^void Qtee::reap()/,/^}/p
         /^void Qtee::shutdown()/,/^}/p
         /^void Qtee::releasePreallocatedTaBuffer()/,/^}/p' "$fp/PianoFingerprintQtee.cpp" >> "$OUT/Qtee.inc"
 export CPLUS_INCLUDE_PATH="$OUT${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
