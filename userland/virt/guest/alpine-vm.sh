@@ -9,11 +9,11 @@ export LC_ALL=C
 umask 022
 die() { echo "alpine-vm: $*" >&2; exit 1; }
 usage() {
-    die 'use --busybox FILE --ssh-pubkey FILE --out NEW_DIR [--size-mib N] [--docker]
+    die 'use --busybox FILE --ssh-pubkey FILE --out NEW_DIR [--size-mib N] [--docker [--docker-ssh-pubkey FILE]]
     --rootfs-dir DIR or --minirootfs FILE --sha256 HEX --apk-cache FILE --apk-sha256 HEX'
 }
 tree= tarball= digest= cache= lock= bb= key= out= size=2048
-docker=
+docker= docker_key=
 packages=()
 while (($#)); do
     if [[ $1 == --docker ]]; then
@@ -34,12 +34,14 @@ while (($#)); do
         --apk-sha256) lock=$2 ;;
         --busybox) bb=$2 ;;
         --ssh-pubkey) key=$2 ;;
+        --docker-ssh-pubkey) [[ -z $docker_key ]] || usage; docker_key=$2 ;;
         --out) out=$2 ;;
         --size-mib) size=$2 ;;
         *) usage ;;
     esac
     shift 2
 done
+[[ ! $docker_key || $docker ]] || die '--docker-ssh-pubkey requires --docker'
 [[ -f $bb && -f $key && -n $out ]] || usage
 [[ $size =~ ^[1-9][0-9]{0,6}$ && $size -ge 32 ]] || die 'invalid size in MiB'
 if [[ $tree ]]; then
@@ -50,9 +52,15 @@ else
        $(sha256sum <"$cache") == "$lock  -" ]] || die 'snapshot digest mismatch'
 fi
 # Accept one OpenSSH Ed25519 public key. Discard comments and reject extra lines.
-public=$(python3 -B - "$key" <<'PY'
-import base64, pathlib, sys
-lines = pathlib.Path(sys.argv[1]).read_bytes().splitlines()
+read_public_key() {
+    python3 -B - "$1" "$2" <<'PY'
+import base64, pathlib, re, sys
+data = pathlib.Path(sys.argv[1]).read_bytes()
+if sys.argv[2] == 'docker-ssh' and (
+        b'"' in data or b"'" in data or not re.fullmatch(
+            rb"ssh-ed25519 [A-Za-z0-9+/]{68}(?: [ -~]*)?\n?", data)):
+    sys.exit('invalid Docker SSH public key')
+lines = data.splitlines()
 parts = lines[0].split() if len(lines) == 1 else []
 if len(parts) < 2 or parts[0] != b'ssh-ed25519':
     sys.exit('expected one Ed25519 public key')
@@ -61,7 +69,12 @@ if len(raw) != 51 or raw[:19] != b'\0\0\0\x0bssh-ed25519\0\0\0 ':
     sys.exit('invalid public key')
 print('ssh-ed25519', parts[1].decode('ascii'))
 PY
-)
+}
+public=$(read_public_key "$key" dev)
+if [[ $docker_key ]]; then
+    [[ -f $docker_key && -r $docker_key ]] || die 'need readable Docker SSH public key'
+    docker_public=$(read_public_key "$docker_key" docker-ssh)
+fi
 elf=$(readelf -hl "$bb")
 [[ $elf == *AArch64* && $elf != *INTERP* ]] || die 'need static arm64 BusyBox'
 mkdir -- "$out"
@@ -178,6 +191,30 @@ if [[ $docker ]]; then
         [[ -x etc/init.d/${service#*/} ]] || die "missing service $service"
         ln -sfn "/etc/init.d/${service#*/}" "etc/runlevels/$service"
     done
+    if [[ $docker_key ]]; then
+        # Docker socket access grants guest root. Use the package's group as primary.
+        [[ -f usr/bin/docker && -x usr/bin/docker ]] || die 'need /usr/bin/docker'
+        gid=$(awk -F: '$1 == "docker" {print $3}' etc/group)
+        [[ $gid =~ ^[1-9][0-9]*$ ]] || die 'need docker group'
+        grep -q '^docker-ssh:' etc/{passwd,shadow,group} && die 'docker-ssh already exists'
+        grep -q '^[^:]*:[^:]*:1001:' etc/passwd && die 'UID 1001 in use'
+        echo "docker-ssh:x:1001:$gid:Docker SSH:/home/docker-ssh:/bin/sh" >>etc/passwd
+        echo 'docker-ssh:*:::::::' >>etc/shadow
+        mkdir home/docker-ssh
+        mkdir -m700 home/docker-ssh/.ssh
+        printf 'restrict,command="/usr/bin/docker system dial-stdio" %s\n' "$docker_public" \
+            >home/docker-ssh/.ssh/authorized_keys
+        chmod 600 home/docker-ssh/.ssh/authorized_keys
+        chown -R "1001:$gid" home/docker-ssh
+        cat >>etc/ssh/sshd_config <<'CONFIG'
+AllowUsers docker-ssh
+Match User docker-ssh
+    ForceCommand /usr/bin/docker system dial-stdio
+    DisableForwarding yes
+    PermitTTY no
+    PermitUserRC no
+CONFIG
+    fi
     mkdir -p etc/{docker,sysctl.d} usr/local/bin
     printf '\nrc_cgroup_mode="unified"\n' >>etc/rc.conf
     cat >etc/sysctl.d/90-piano-docker.conf <<'CONFIG'

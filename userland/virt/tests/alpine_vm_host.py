@@ -315,6 +315,21 @@ with TemporaryDirectory() as tmp:
     # Probe the upper limit without allocating a multi-terabyte image.
     reject(tree + key + ["--size-mib", "9999999"], b"invalid public key")
     Path("pub").write_bytes(public + b" operator\n")
+    docker_key = ["--docker-ssh-pubkey", "docker.pub"]
+    reject(tree + key + docker_key, b"requires --docker")
+    opt_in = tree + key + docker_key + ["--docker"]
+    reject(opt_in, b"readable Docker SSH public key")
+    reject(opt_in + docker_key, b"--docker-ssh-pubkey")
+    for bad in (b"", b"-----BEGIN OPENSSH PRIVATE KEY-----\n", public + b"\n" + public,
+                public + b"\n\n", public + b"\r\n", b"restrict " + public,
+                b'command="sh" ' + public, public + b' "', public + b" '", public + b" \0",
+                public + b" \t", public + b" \x7f", public + b"=", public[:-1],
+                b"ssh-ed25519 " + base64.b64encode(bytes(51))):
+        Path("docker.pub").write_bytes(bad)
+        reject(opt_in, b"public key")
+    docker_public = b"ssh-ed25519 " + base64.b64encode(
+        struct.pack(">I11sI32s", 11, b"ssh-ed25519", 32, bytes(reversed(range(32)))))
+    Path("docker.pub").write_bytes(docker_public + b" mac@host\n")
     Path("bb").rename("absent")
     reject(tree + key, b"--busybox")
     Path("absent").rename("bb")
@@ -516,6 +531,12 @@ echo "$*" >"$RECORD/apk"
     for name in ("networking", "chronyd", "sshd"):
         assert "/etc/init.d/" + name in inspect("stat /etc/runlevels/default/" + name)
 
+    def check_no_docker_ssh():
+        assert "docker-ssh" not in inspect("cat /etc/passwd")
+        assert not inspect("stat /home/docker-ssh")
+        assert inspect("cat /etc/ssh/sshd_config") == config
+
+    check_no_docker_ssh()
     helper = "/usr/local/bin/piano-docker-check"
     daemon = "/etc/docker/daemon.json"
     sysctls = "/etc/sysctl.d/90-piano-docker.conf"
@@ -560,6 +581,7 @@ echo "$*" >"$RECORD/apk"
     docker_service.chmod(0o755)
     Path("root/etc/rc.conf").write_text('rc_cgroup_mode="hybrid"')
     run(build, check=True)
+    check_no_docker_ssh()
     assert json.loads(inspect("cat " + daemon)) == {
         "storage-driver": "overlay2", "exec-opts": ["native.cgroupdriver=cgroupfs"],
         "bip": "172.18.0.1/16", "hosts": ["unix:///var/run/docker.sock"]}
@@ -633,6 +655,34 @@ docker() { printf '%s\n' "$@" >docker.args; echo "$info_mock"; return "$docker_r
     for setting in ("ipv4/ip_forward", "bridge/bridge-nf-call-iptables", "bridge/bridge-nf-call-ip6tables"):
         reject_fixture("proc/sys/net/" + setting, "0", setting)
     assert inspect("cat " + ssh + "/authorized_keys").strip() == public.decode()
+    shutil.rmtree("out")
+
+    build += docker_key
+    reject_build(b"need /usr/bin/docker")
+    cli = Path("root/usr/bin/docker")
+    cli.parent.mkdir(parents=True, exist_ok=True)
+    cli.touch(mode=0o755)
+    reject_build(b"need docker group")
+    Path("root/etc/group").write_text("docker:x:101:\n")
+    run(build, check=True)
+    assert inspect("cat /etc/group").splitlines() == ["docker:x:101:", "dev:x:1000:"]
+    passwd = inspect("cat /etc/passwd").splitlines()
+    assert "dev:x:1000:1000:Developer:/home/dev:/bin/sh" in passwd
+    assert "docker-ssh:x:1001:101:Docker SSH:/home/docker-ssh:/bin/sh" in passwd
+    assert "docker-ssh:*:::::::" in inspect("cat /etc/shadow").splitlines()
+    assert inspect("cat " + ssh + "/authorized_keys").strip() == public.decode()
+    directory = "/home/docker-ssh/.ssh"
+    forced = "/usr/bin/docker system dial-stdio"
+    assert inspect("cat " + directory + "/authorized_keys") == (
+        f'restrict,command="{forced}" {docker_public.decode()}\n')
+    for path, mode in ((directory, "0700"), (directory + "/authorized_keys", "0600")):
+        info = inspect("stat " + path).split()
+        assert mode in info and info[info.index("User:") + 1] == "1001"
+        assert info[info.index("Group:") + 1] == "101"
+    assert inspect("cat /etc/ssh/sshd_config") == config + (
+        f"AllowUsers docker-ssh\nMatch User docker-ssh\n    ForceCommand {forced}\n"
+        "    DisableForwarding yes\n    PermitTTY no\n    PermitUserRC no\n")
+    assert json.loads(inspect("cat " + daemon))["hosts"] == ["unix:///var/run/docker.sock"]
     shutil.rmtree("out")
 
     # Capture offline APK arguments without executing arm64 binaries.

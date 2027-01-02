@@ -44,9 +44,17 @@ bash "$guest/alpine-vm.sh" --minirootfs alpine.tar.gz --sha256 "$ALPINE_SHA256" 
 
 `gh-nat` 在非特权用户态提供 IPv4 DHCP、UDP、DNS 和 TCP NAT，并自动传入 `--net-fd`。没有 `--net` 开关。每条 `--forward host_port:guest_port` 仅监听 `127.0.0.1` 上的 TCP 端口，参数中不写地址。最多 16 条，端口范围 1–65535，主机端口不可重复。不提供宿主机二层网桥或 virtio-fs 目录共享。
 
-在另一个 macOS 终端执行 `ssh -p 2222 dev@127.0.0.1`，接受主机密钥前与控制台显示的 Ed25519 指纹核对。SSH 只允许 `dev` 使用公钥，禁用密码和 root 登录。
+在另一个 macOS 终端执行 `ssh -p 2222 dev@127.0.0.1`，接受主机密钥前与控制台显示的 Ed25519 指纹核对。默认 SSH 只允许 `dev` 使用公钥，禁用密码和 root 登录。
 
 启用 `--docker` 后，OpenRC 启动 rootful Docker，使用 ext4 上的 `overlay2`、统一的 cgroup2（`cgroupfs`）和 `iptables-nft`。守护进程仅监听客体的 `/var/run/docker.sock`。`dev` 不获 Docker 权限。已有客体管理员权限时可运行 `piano-docker-check` 验证配置。
+
+如需从 macOS 访问 Docker，构建镜像时在 `--docker` 之外加上 `--docker-ssh-pubkey docker.pub`，提供单独的单行 Ed25519 公钥。私钥留在 Mac 上并加载到 SSH agent。按上例通过 `gh-nat --forward 2222:22` 启动 `gh-linux`，先核对主机指纹。
+
+仅启用此选项才会创建 `docker-ssh`。SSH 仅允许公钥认证，强制执行 `/usr/bin/docker system dial-stdio`，禁用 shell 会话、PTY 和转发。**持有此密钥等同于拥有客体 root 权限。** 该账号属于 `docker` 组，可通过 Unix 套接字控制客体。Docker 不开放 TCP 监听。在 macOS 上使用 Docker CLI 执行以下命令
+
+~~~sh
+DOCKER_HOST=ssh://docker-ssh@127.0.0.1:2222 docker version
+~~~
 
 要通过 macOS 回环接口访问 HTTP 服务，在 `--` 前再加一条 `--forward 8080:8080`。选用在 80 端口提供服务的可信 arm64 镜像，以客体管理员身份运行 `docker run -p 10.0.2.15:8080:80 IMAGE`，将服务发布到客体的 DHCP 地址。在 macOS 上访问 `127.0.0.1:8080`。
 
