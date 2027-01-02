@@ -79,14 +79,22 @@ inline constexpr AddrSpan kLow32Adopted[] = {
 
 // Defense-in-depth sub-4 GiB denylist partitioning the complement of kLow32Adopted.
 // Tags are redacted static identifiers (no raw addresses). skippable=true marks only
-// the three live-adopted legacy/unconfirmed gaps (ramoops, eva-lo, eva-hi) so
+// live-adopted unreserved/legacy/unconfirmed gaps (low-gap, qdss-gap, ramoops, eva-lo,
+// eva-hi; 1035 pages = 0x40b000 B across the 4 gaps below 0x89d80000) so
 // Qtee::reserve() keeps them strictly denied while holding-and-skipping past them
 // untouched without writing a byte. All permanent hardware/firmware/RT carveouts
 // have skippable=false and fail fast immediately.
 inline constexpr CarveoutSpan kLow32Carveouts[] = {
     {0x00000000ULL, 0x80000000ULL, "mmio", false},       // SoC MMIO (QUP, TLMM, SMMU, IMEM, APSS)
-    {0x80000000ULL, 0x82800000ULL, "gunyah-tz", false},  // gunyah/cpucp/RSRV0/xbl-dtlog/aop/smem/pdp/pvmfw/tz-stat
-    {0x82800000ULL, 0x84a00000ULL, "qdss", false},       // qdss
+    {0x80000000ULL, 0x81a40000ULL, "gunyah-tz", false},  // gunyah-hyp, cpucp, ungranted gap, RSRV0 (Reserv), xbl-dtlog
+    {0x81a40000ULL, 0x81c00000ULL, "low-gap", true},     // 448 p ABL-granted gap (xbl-dtlog..aop-image; ABL_Boot0 BsData)
+    {0x81c00000ULL, 0x81cf5000ULL, "gunyah-tz", false},  // aop-image/cmd-db/tme-uefi-merged (UEFI_Log), display-dump (aligned)
+    {0x81cf5000ULL, 0x81d00000ULL, "low-gap", true},     // 11 p ABL-granted gap (display-dump..smem)
+    {0x81d00000ULL, 0x82460000ULL, "gunyah-tz", false},  // smem, pdp-ns-shared, cpucp-scandump, adsp-mhi, soccp-sdi, pmic-minii-dump
+    {0x82460000ULL, 0x824a0000ULL, "low-gap", true},     // 64 p ABL-granted gap (pmic-minii-dump..pvmfw; ABL_Boot3 BsData)
+    {0x824a0000ULL, 0x82800000ULL, "gunyah-tz", false},  // pvmfw, ungranted gap, global-sync, tz-stat
+    {0x82800000ULL, 0x84800000ULL, "qdss", false},       // qdss (board.toml 32 MiB)
+    {0x84800000ULL, 0x84a00000ULL, "qdss-gap", true},    // 512 p ABL-granted gap (qdss..dsm-partition-1)
     {0x84a00000ULL, 0x89d80000ULL, "dsm", false},        // dsm-partition-1/2
     {0x9b000000ULL, 0x9ee00000ULL, "pil-subsys", false}, // q6-mpss-dtb/ipa/spss/spu/cam/video/cvp/cdsp/soccp/adsp-dtb
     {0xa3400000ULL, 0xa3500000ULL, "ramoops", true},     // legacy Sm8750ExtraRam ramoops guard (piano uses cvp@9cb00000)

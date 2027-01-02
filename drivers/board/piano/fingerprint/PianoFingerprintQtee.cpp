@@ -138,9 +138,9 @@ bool Qtee::reserve(Region &region, uint32_t size, bool low) {
     if (!size || size > PIANO_FP_IMAGE_MAX) { recordReason(ReserveReason::BadSize); return false; }
     // Both address classes require descriptor-owned pages validated by checkRegion.
     // Low32 additionally confirms XNU outside-memory adoption on every 4 KiB page.
-    // For the three live-adopted legacy/unconfirmed gaps (ramoops, eva-lo, eva-hi),
-    // keep them strictly denied and hold rejected descriptors untouched while retrying
-    // so an ascending allocator advances into a verified kLow32Adopted span.
+    // For the live-adopted unreserved/legacy/unconfirmed gaps (low-gap, qdss-gap,
+    // ramoops, eva-lo, eva-hi), keep them strictly denied and hold rejected descriptors
+    // untouched while retrying so an ascending allocator advances into kLow32Adopted.
     const uint64_t mask = low ? 0xfffff000ULL : 0xfffffffff000ULL;
     const uint32_t maxAttempts = low ? (kLow32SkipMax + 1u) : 1u;
     IOBufferMemoryDescriptor *skipped[kLow32SkipMax] = {};

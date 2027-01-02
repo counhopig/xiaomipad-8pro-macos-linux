@@ -23,6 +23,8 @@ uint64_t scriptedLowPa = 0xe3800000ULL;
 std::vector<uint64_t> scriptedLowQueue;
 size_t scriptedLowPos = 0;
 std::vector<AddrSpan> outsideSpans = {
+    {0x81a40000ULL, 0x81c00000ULL}, {0x81cf5000ULL, 0x81d00000ULL},
+    {0x82460000ULL, 0x824a0000ULL}, {0x84800000ULL, 0x84a00000ULL},
     {0x89d80000ULL, 0x9b000000ULL}, {0x9ee00000ULL, 0xa3500000ULL},
     {0xa6180000ULL, 0xa7601000ULL}, {0xa7602000ULL, 0xa7605000ULL},
     {0xa760d000ULL, 0xb8000000ULL}, {0xbd980000ULL, 0xd497f000ULL},
@@ -556,7 +558,11 @@ void testLow32Allocation() {
     outsideSpans = {{0x80000000ULL, 0x100000000ULL}};
     struct PermCase { uint64_t pa; const char *tag; };
     const PermCase permCases[] = {
-        {0x81d00000ULL, "gunyah-tz"}, {0x82800000ULL, "qdss"}, {0x84a00000ULL, "dsm"},
+        {0x80000000ULL, "gunyah-tz"}, {0x81200000ULL, "gunyah-tz"}, {0x81960000ULL, "gunyah-tz"},
+        {0x81a00000ULL, "gunyah-tz"}, {0x81c00000ULL, "gunyah-tz"}, {0x81cf4000ULL, "gunyah-tz"},
+        {0x81d00000ULL, "gunyah-tz"}, {0x81f00000ULL, "gunyah-tz"}, {0x823e0000ULL, "gunyah-tz"},
+        {0x824a0000ULL, "gunyah-tz"}, {0x82600000ULL, "gunyah-tz"}, {0x82700000ULL, "gunyah-tz"},
+        {0x82800000ULL, "qdss"}, {0x84a00000ULL, "dsm"},
         {0x9b000000ULL, "pil-subsys"}, {0x9cb00000ULL, "pil-subsys"},
         {0xa3500000ULL, "demura"}, {0xa7601000ULL, "uefi-rt"},
         {0xb8200000ULL, "xbl-slpi"}, {0xbd930000ULL, "xbl-slpi"},
@@ -588,10 +594,94 @@ void testLow32Allocation() {
         carved.releasePreallocatedTaBuffer();
     }
 
-    // Skippable live gaps (ramoops, eva-lo, eva-hi) stay strictly denied, are held untouched
-    // and released, and allow allocation to advance into verified kLow32Adopted memory.
+    // Skippable live gaps (low-gap, qdss-gap, ramoops, eva-lo, eva-hi) stay strictly denied,
+    // are held untouched and released, and advance allocation into kLow32Adopted memory.
     outsideSpans = savedSpans;
     const unsigned allocatedBeforeSkip = allocated, completedBeforeSkip = completed;
+
+    // Replay the exact ascending RC5-FP path across [0x81a40000, 0x81c00000) (3 runs) and
+    // [0x84800000, 0x84a00000) (4 runs) before landing in kLow32Adopted[0] (0x89d80000).
+    logs.clear();
+    scriptedLowQueue.clear();
+    for (uint64_t i = 0; i < 3; ++i) scriptedLowQueue.push_back(0x81a40000ULL + i * capacity);
+    for (uint64_t i = 0; i < 4; ++i) scriptedLowQueue.push_back(0x84800000ULL + i * capacity);
+    scriptedLowQueue.push_back(0x89d80000ULL);
+    scriptedLowPos = 0;
+    budget = 11;
+    expectDirtyReject = true;
+    Qtee skipGunyahAndQdss;
+    assert(skipGunyahAndQdss.preallocateTaBuffer(ta));
+    expectDirtyReject = false;
+    assert(skipGunyahAndQdss.payloadClass() == AddrClass::Low32 &&
+           skipGunyahAndQdss.stagedPayload_.pa == 0x89d80000ULL);
+    assert(skipGunyahAndQdss.payloadLowReason() == Reason::Ok && !skipGunyahAndQdss.payloadLowCarveoutTag());
+    assert(skipGunyahAndQdss.payloadLowSkipped() == 7 &&
+           std::string(skipGunyahAndQdss.payloadLowSkipTag()) == "low-gap");
+    assert(logs[0].find("lowReason=ok highReason=none lowSkip=7 lowSkipTag=low-gap") != std::string::npos);
+    assert(logs[0].find("81a40000") == std::string::npos && logs[0].find("84800000") == std::string::npos &&
+           logs[0].find("89d80000") == std::string::npos);
+    skipGunyahAndQdss.shutdown();
+    skipGunyahAndQdss.releasePreallocatedTaBuffer();
+    assert(released == allocated && completed == completedBeforeSkip + 11 && allocated == allocatedBeforeSkip + 11);
+
+    // Direct qdss-gap hit skips cleanly into kLow32Adopted[0] with lowSkipTag=qdss-gap.
+    logs.clear();
+    scriptedLowQueue = {0x84800000ULL, 0x89d80000ULL};
+    scriptedLowPos = 0;
+    budget = 5;
+    expectDirtyReject = true;
+    Qtee skipQdssGap;
+    assert(skipQdssGap.preallocateTaBuffer(ta));
+    expectDirtyReject = false;
+    assert(skipQdssGap.payloadClass() == AddrClass::Low32 && skipQdssGap.stagedPayload_.pa == 0x89d80000ULL);
+    assert(skipQdssGap.payloadLowSkipped() == 1 && std::string(skipQdssGap.payloadLowSkipTag()) == "qdss-gap");
+    assert(logs[0].find("lowReason=ok highReason=none lowSkip=1 lowSkipTag=qdss-gap") != std::string::npos);
+    skipQdssGap.shutdown();
+    skipQdssGap.releasePreallocatedTaBuffer();
+    assert(released == allocated && completed + 1 == allocated);
+
+    // low-gap followed by permanent gunyah-tz reservation fails fast and reports gunyah-tz.
+    outsideSpans = {{0x80000000ULL, 0x100000000ULL}};
+    logs.clear();
+    scriptedLowQueue = {0x81a40000ULL, 0x81c00000ULL, 0x89d80000ULL};
+    scriptedLowPos = 0;
+    budget = 6;
+    expectDirtyReject = true;
+    Qtee skipLowThenPerm;
+    assert(skipLowThenPerm.preallocateTaBuffer(ta));
+    expectDirtyReject = false;
+    assert(skipLowThenPerm.payloadClass() == AddrClass::High64);
+    assert(skipLowThenPerm.payloadLowReason() == Reason::SafeCarveout);
+    assert(std::string(skipLowThenPerm.payloadLowCarveoutTag()) == "gunyah-tz");
+    assert(skipLowThenPerm.payloadLowSkipped() == 1 && std::string(skipLowThenPerm.payloadLowSkipTag()) == "low-gap");
+    assert(logs[0].find("lowReason=safe-carveout:gunyah-tz highReason=ok lowSkip=1 lowSkipTag=low-gap") != std::string::npos);
+    skipLowThenPerm.shutdown();
+    skipLowThenPerm.releasePreallocatedTaBuffer();
+    assert(released == allocated && completed + 1 == allocated);
+
+    // Exhaust every skippable gap combined (3+4+2+8+10 = 27 runs) inside kLow32SkipMax (32).
+    outsideSpans = savedSpans;
+    logs.clear();
+    scriptedLowQueue.clear();
+    for (uint64_t i = 0; i < 3; ++i) scriptedLowQueue.push_back(0x81a40000ULL + i * capacity);
+    for (uint64_t i = 0; i < 4; ++i) scriptedLowQueue.push_back(0x84800000ULL + i * capacity);
+    for (uint64_t i = 0; i < 2; ++i) scriptedLowQueue.push_back(0xa3400000ULL + i * capacity);
+    for (uint64_t i = 0; i < 8; ++i) scriptedLowQueue.push_back(0xfc400000ULL + i * capacity);
+    for (uint64_t i = 0; i < 10; ++i) scriptedLowQueue.push_back(0xff300000ULL + i * capacity);
+    scriptedLowQueue.push_back(0x89d80000ULL);
+    scriptedLowPos = 0;
+    budget = 31;
+    expectDirtyReject = true;
+    Qtee skipAll;
+    assert(skipAll.preallocateTaBuffer(ta));
+    expectDirtyReject = false;
+    assert(skipAll.payloadClass() == AddrClass::Low32 && skipAll.stagedPayload_.pa == 0x89d80000ULL);
+    assert(skipAll.payloadLowSkipped() == 27 && std::string(skipAll.payloadLowSkipTag()) == "low-gap");
+    assert(logs[0].find("lowReason=ok highReason=none lowSkip=27 lowSkipTag=low-gap") != std::string::npos);
+    skipAll.shutdown();
+    skipAll.releasePreallocatedTaBuffer();
+    assert(released == allocated && completed + 1 == allocated);
+
     logs.clear();
     scriptedLowQueue = {0xa3400000ULL, 0xa347e000ULL, 0xa6180000ULL};
     scriptedLowPos = 0;
@@ -607,7 +697,7 @@ void testLow32Allocation() {
     assert(logs[0].find("a3400000") == std::string::npos && logs[0].find("a6180000") == std::string::npos);
     skipRamoops.shutdown();
     skipRamoops.releasePreallocatedTaBuffer();
-    assert(released == allocated && completed == completedBeforeSkip + 6 && allocated == allocatedBeforeSkip + 6);
+    assert(released == allocated && completed + 1 == allocated);
 
     // Exhaust both eva-lo (8 runs) and eva-hi (10 runs) before landing in 0xbd980000.
     logs.clear();
@@ -689,7 +779,7 @@ void testLow32Allocation() {
     for (uint64_t i = 0; i < Qtee::kLow32SkipMax + 1u; ++i)
         scriptedLowQueue.push_back(0xff300000ULL + i * 0x1000ULL);
     scriptedLowPos = 0;
-    budget = 30;
+    budget = Qtee::kLow32SkipMax + 8u;
     expectDirtyReject = true;
     Qtee skipCap;
     assert(skipCap.preallocateTaBuffer(ta));
@@ -713,6 +803,10 @@ void testLow32Allocation() {
     Qtee::formatReserveReason(Reason::SafeCarveout, "pil-subsys", rbuf, sizeof(rbuf));
     assert(std::string(rbuf) == "safe-carveout:pil-s");
     char rfull[48];
+    Qtee::formatReserveReason(Reason::SafeCarveout, "low-gap", rfull, sizeof(rfull));
+    assert(std::string(rfull) == "safe-carveout:low-gap");
+    Qtee::formatReserveReason(Reason::SafeCarveout, "qdss-gap", rfull, sizeof(rfull));
+    assert(std::string(rfull) == "safe-carveout:qdss-gap");
     Qtee::formatReserveReason(Reason::SafeCarveout, "ramoops", rfull, sizeof(rfull));
     assert(std::string(rfull) == "safe-carveout:ramoops");
     Qtee::formatReserveReason(Reason::SafeCarveout, nullptr, rfull, sizeof(rfull));

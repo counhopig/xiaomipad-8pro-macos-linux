@@ -38,7 +38,7 @@ public:
         int32_t lastRefusalStatus;
         const char *lastErrorClass, *lastMissingClass;
     };
-    static constexpr uint32_t kDiagLogLimit = 16u, kGpfsMissingOp = 0xcu, kLow32SkipMax = 24u;
+    static constexpr uint32_t kDiagLogLimit = 16u, kGpfsMissingOp = 0xcu, kLow32SkipMax = 32u;
     static constexpr int32_t kMissingError = 2;
     static constexpr AddrClass addrClassFor(uint64_t pa, uint32_t size) {
         if (!pa || !size) return AddrClass::Unallocated;
