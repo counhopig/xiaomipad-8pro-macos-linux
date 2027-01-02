@@ -4,6 +4,7 @@ import errno
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import signal
@@ -22,6 +23,7 @@ import lp_metadata as lp
 from pack_host import compile_checker
 import owner_inputs as owner
 import sensors
+import snapshot_diag as diag
 import stock_device as device
 import stock_schema as stock
 
@@ -36,7 +38,7 @@ def sha(data):
 
 
 def image(slot='a', minor=2, physical=256, fragment=False, attrs=1, group='default', target=0, wrong=False,
-          flags=1, cow_limit=None, placeholders=(), active=None):
+          flags=1, cow_limit=None, placeholders=(), active=None, cows=0, sectors=8):
     """Independent wire fixture, two slots with only the selected slot populated."""
     data = bytearray(SIZE)
     geom = bytearray(struct.pack('<II32sIII', 0x616c4467, 52, b'', PAGE, 2, PAGE))
@@ -55,6 +57,9 @@ def image(slot='a', minor=2, physical=256, fragment=False, attrs=1, group='defau
         groups += struct.pack('<36sIQ', b'cow', 0, cow_limit)
     for key, group_index in placeholders:
         parts += struct.pack('<36s4I', key.encode(), 0, len(extents) // 24, 0, group_index)
+    for i in range(cows):
+        parts += struct.pack('<36s4I', f'PRIVATE{i}-cow'.encode(), 0, len(extents) // 24, 1, 1)
+        extents += struct.pack('<QIQI', sectors, 0, 512 + 8 * i, 0)
     if active:
         key, group_index = active
         parts += struct.pack('<36s4I', key.encode(), 0, len(extents) // 24, 1, group_index)
@@ -161,6 +166,191 @@ class LogicalPartition(unittest.TestCase):
         for status in (1, 2, 3, 4):
             with self.assertRaises(ValueError):
                 device.check_merge(struct.pack('<BIB58x', 2, 0x56740ab0, status))
+
+
+class SnapshotDiag(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.super = self.root / 'super'
+        self.meta = self.root / 'metadata'
+        self.page = bytearray(PAGE)
+        self.page[1080:1084] = b'\x53\xef\x01\0'
+        self.meta.write_bytes(self.page)
+        self.lookup = Mock(return_value=self.meta)
+        self.command = self.enterContext(patch.object(device, 'command', return_value='ext4'))
+
+    def report(self, data):
+        self.super.write_bytes(data)
+        with self.super.open('rb', buffering=0) as stream:
+            return diag.report(stream, 'a', {}, self.root, self.lookup, device.command, device.mount)
+
+    def test_headers_and_redaction(self):
+        data = image(cow_limit=0, cows=17)
+        for i, version in enumerate((2, 3, 4, 3)):
+            struct.pack_into('<Q5H8xQ20xQQ', data, (512 + i * 8) * 512,
+                             0x436f77634f572121, version, 0, (38, 78, 38, 40)[i], 84, 20, 17, 33, 99)
+        data[544 * 512:544 * 512 + 8] = b'PRIVATE!'
+        with patch.object(os, 'pread', wraps=os.pread) as read:
+            report = self.report(data)
+        self.assertEqual([(c.args[1], c.args[2]) for c in read.call_args_list],
+                         [(78, (512 + i * 8) * 512) for i in range(16)])
+        self.assertIn('cow_total=17', report)
+        self.assertIn('cow=ok major=2 minor=0 header_size=38 footer_size=84 op_size=20 num_merge_ops=17', report)
+        self.assertIn('num_merge_ops=17 op_count=33 op_count_max=99', report)
+        self.assertIn('cow=unsupported', report)
+        self.assertIn('cow=truncated', report)
+        self.assertIn('cow=unknown_magic', report)
+        self.assertEqual(report.count('cow=zero'), 11)
+        self.assertNotIn('PRIVATE', report)
+        with patch.object(os, 'pread', return_value=b'PRIVATE'):
+            self.assertIn('cow=short_read', self.report(data))
+        for i in range(16):
+            struct.pack_into('<Q5H8xQ20xQQ', data, (512 + i * 8) * 512,
+                             0x436f77634f572121, 3, 0, 78, 65535, 65535, *([2**64 - 1] * 3))
+        report = self.report(data)
+        self.assertEqual(report.count('cow=ok'), 16)
+        self.assertLessEqual(len((report + '\n').encode('ascii')), 4096)
+
+    def test_untrusted_extents_never_read(self):
+        mismatch = image(cow_limit=0, cows=1)
+        mismatch[5 * PAGE + 12] ^= 1
+        with patch.object(os, 'pread') as read:
+            for data, expected in (
+                    (mismatch, 'lp=copy_mismatch'),
+                    (image(cow_limit=0, cows=1, sectors=0), 'lp=invalid_extent'),
+                    (image(cow_limit=0, cows=1, sectors=4096), 'lp=invalid_extent'),
+                    (image(cow_limit=0, cows=2, sectors=16), 'lp=extent_conflict'),
+                    (image(cow_limit=0, cows=1)[:-1], 'lp=invalid_metadata'),
+                    (image(active=('other-cow', 0)), 'cow_total=0'),
+                    (image(cow_limit=0, active=('other', 1)), 'cow_total=0')):
+                self.assertIn(expected, self.report(data))
+            read.assert_not_called()
+
+    def test_update_state_default_and_corruption(self):
+        ota = self.root / 'ota'
+        ota.mkdir()
+        for data in (b'', b'\x28\x01'):  # Empty or only using_snapuserd.
+            (ota / 'state').write_bytes(data)
+            self.assertIn('state=none snapshot_state=missing', diag.inspect_ota(self.root))
+        for data in (b'\x08\x80', b'\x42\x02x', b'\x0a\x00', b'\x08\x03\x00', b'\x08\x08', b'\x2f'):
+            with self.subTest(data=data):
+                (ota / 'state').write_bytes(data)
+                self.assertIn('state=parse_err snapshot_state=missing', diag.inspect_ota(self.root))
+
+    def test_ota(self):
+        ota = self.root / 'ota'
+        folder = ota / 'snapshots'
+        folder.mkdir(parents=True)
+        marker = ota / 'snapshot_state'
+        marker.write_bytes(b'PRIVATE')
+        state = ota / 'state'
+        state.write_bytes(b'\x08\x03\x12\x07PRIVATE')
+        (folder / 'PRIVATE').write_bytes(b'\x0a\x07PRIVATE\x10\x01')
+        (folder / 'malformed').write_bytes(b'\x10\x02\x12\x7f')
+        (folder / 'link').symlink_to(state)
+        (folder / 'directory').mkdir()
+        os.mkfifo(folder / 'pipe')
+        (folder / 'big').write_bytes(bytes(65537))
+        lines = diag.inspect_ota(self.root)
+        self.assertIn('state=merging snapshot_state=present', lines)
+        self.assertIn('snapshot_created=1', lines)
+        self.assertIn('snapshot_parse_err=1', lines)
+        self.assertIn('snapshot_rejected=3', lines)
+        self.assertIn('snapshot_oversize=1', lines)
+        self.assertNotIn('PRIVATE', str(lines))
+        state.write_bytes(b'merge-needs-reboot')
+        marker.unlink()
+        marker.symlink_to(state)
+        for i in range(20):
+            (folder / str(i)).write_bytes(b'\x10\x03')
+        lines = diag.inspect_ota(self.root)
+        self.assertIn('state=merge-needs-reboot snapshot_state=rejected', lines)
+        self.assertIn('snapshots=16', lines)
+        self.assertIn('snapshots_capped=1', lines)
+        with diag.opened(None, ota, True) as fd:
+            for name in ('..', '../metadata', '/etc/passwd'):
+                self.assertEqual(diag.inspect_file(fd, name), 'rejected')
+        folder.rename(ota / 'other')
+        folder.symlink_to(ota / 'other')
+        self.assertIn('snapshots=rejected', diag.inspect_ota(self.root))
+        ota.rename(self.root / 'other')
+        ota.symlink_to(self.root / 'other')
+        self.assertEqual(diag.inspect_ota(self.root), ['ota=rejected'])
+
+    def test_unknown_and_missing_metadata(self):
+        data = image(cow_limit=0, cows=1)
+        self.meta.write_bytes(b'XFSB'.ljust(PAGE, b'\0'))
+        self.assertIn('fs=unsupported', self.report(data))
+        self.meta.unlink()
+        self.assertIn('fs=unavailable', self.report(data))
+        self.command.assert_not_called()
+
+    def test_mount_policy_and_cleanup(self):
+        data = image(cow_limit=0, cows=1)
+        for offset, value, status in ((1024, b'\x10\x20\xf5\xf2', 'f2fs_unsupported'),
+                                      (1082, b'\0', 'dirty'), (1082, b'\3', 'dirty'), (1120, b'\4', 'dirty')):
+            page = self.page.copy()
+            page[offset:offset + len(value)] = value
+            self.meta.write_bytes(page)
+            self.assertIn('fs=' + status, self.report(data))
+        self.assertFalse(any(c.args[0] == 'mount' for c in self.command.call_args_list))
+        self.meta.write_bytes(self.page)
+        self.lookup.reset_mock()
+        with patch.object(diag, 'inspect_ota', side_effect=RuntimeError('PRIVATE')):
+            with self.assertRaises(RuntimeError):
+                self.report(data)
+        self.lookup.assert_called_once_with({}, 'metadata')
+        root = self.command.call_args.args[1]
+        self.assertEqual(self.command.call_args_list[-2:], [
+            call('mount', '-t', 'ext4', '-o', 'ro,noload,nodev,nosuid,noexec', self.meta, root),
+            call('umount', root)])
+        self.assertFalse(root.exists())
+        self.command.side_effect = ['ext4', OSError('PRIVATE')]
+        report = self.report(data)
+        self.assertIn('mount=err', report)
+        self.assertIn('cow=zero', report)
+        self.assertFalse(self.command.call_args.args[-1].exists())
+
+    def test_probe_only_and_original_failure(self):
+        self.super.write_bytes(image(cow_limit=0, cows=1))
+        (self.root / 'misc').write_bytes(bytes((32 << 10) + 64))
+        self.enterContext(patch.object(device, 'protected', side_effect=lambda cfg, label, **kw: self.root / label))
+        self.enterContext(patch.object(device, 'active_slot', return_value='a'))
+        for function in ('module', 'source', 'mapper', 'mount'):
+            self.enterContext(patch.object(device, function))
+        cfg = dict(model_names=['fixture'], cmdline_match=[], boot_disk='test')
+        for action, failure in (('stock-probe', None), ('stock-probe', RuntimeError('PRIVATE')),
+                                ('probe-stock', None), ('collect-touch', None), ('collect-stock', None)):
+            output = io.StringIO()
+            with patch.object(Path, 'read_bytes', side_effect=[json.dumps(cfg).encode(), b'fixture']), \
+                    patch.object(Path, 'read_text', side_effect=['', '639']), patch.object(sys, 'stdout', output), \
+                    patch.object(diag, 'report', wraps=diag.report, side_effect=failure) as report:
+                with patch.object(sys, 'argv', ['stock_device.py', action, str(self.root), 'test-']), \
+                        patch.object(os, 'umask'), self.assertRaises(SystemExit) as stopped:
+                    device.main()
+                self.assertEqual(stopped.exception.code, 1)
+                self.assertEqual(output.getvalue().splitlines()[-1], 'Unfinished LP snapshot')
+            probe = action in ('stock-probe', 'probe-stock')
+            self.assertEqual(report.call_count, int(probe))
+            self.assertNotIn('PRIVATE', output.getvalue())
+            if probe:
+                self.assertIn('snapshot_diag=err' if failure else 'cow=zero', output.getvalue())
+            else:
+                self.assertNotIn('snapshot_diag', output.getvalue())
+            worker_output = output.getvalue()
+
+            def failed_worker(action, tmp, prefix, report):
+                report.write(worker_output.encode())
+                return 1
+
+            with patch.object(device, 'run_worker', side_effect=failed_worker), \
+                    patch.object(device, 'RUN', self.root / 'sensors'), patch.object(os, 'umask'), \
+                    patch.object(sys, 'argv', ['stock_device.py', action]), \
+                    patch.object(sys, 'stdout', io.StringIO()) as parent, self.assertRaises(SystemExit) as stopped:
+                device.main()
+            self.assertEqual(stopped.exception.code, 1)
+            self.assertEqual(parent.getvalue(), worker_output + 'Stock read failed\n')
+        device.mapper.assert_not_called()
 
 
 class Stock(unittest.TestCase):

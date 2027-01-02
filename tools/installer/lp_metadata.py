@@ -77,6 +77,10 @@ class Partition:
 
 
 def parse_metadata(data, geometry, device_size, slot):
+    return _parse_metadata(data, geometry, device_size, slot, False)
+
+
+def _parse_metadata(data, geometry, device_size, slot, cow_only):
     maximum, slots, block = geometry
     require(slot in ('a', 'b') and 'ab'.index(slot) < slots, 'Invalid LP slot')
     require(len(data) >= 128, 'Truncated LP header')
@@ -111,6 +115,7 @@ def parse_metadata(data, geometry, device_size, slot):
         group = name(label)
         require(not flags and group not in limits and limit <= capacity, 'Invalid LP group')
         limits[group] = limit
+    cow_sectors = []
     spans = []
     assigned = set()
     result = {}
@@ -120,7 +125,7 @@ def parse_metadata(data, geometry, device_size, slot):
                 and group < len(groups) and index + count <= len(extents), 'Invalid LP partition or snapshot')
         group_name = name(groups[group][0])
         # Completed Virtual A/B updates can leave empty COW groups and placeholders.
-        if is_snapshot_name(key) or is_snapshot_name(group_name):
+        if not cow_only and (is_snapshot_name(key) or is_snapshot_name(group_name)):
             require(count == 0, 'Unfinished LP snapshot')
         if group_name.endswith(('_a', '_b')):
             require(key.removesuffix('-cow').endswith(group_name[-2:]), 'LP group slot mismatch')
@@ -134,6 +139,8 @@ def parse_metadata(data, geometry, device_size, slot):
             spans.append((physical, physical + sectors))
             rows.append((physical, sectors))
         result[key] = Partition(key, tuple(rows))
+        if cow_only and group_name == 'cow' and re.fullmatch('.+-cow', key) and rows:
+            cow_sectors.append(rows[0][0])
         used[group] += result[key].size
         require(not limits[group_name] or used[group] <= limits[group_name], 'LP group limit exceeded')
     spans.sort()
@@ -144,11 +151,20 @@ def parse_metadata(data, geometry, device_size, slot):
         key = root + '_' + slot
         require(key in result and result[key].size, 'No logical partition for selected slot')
         selected[root] = result[key]
-    return selected
+    return cow_sectors if cow_only else selected
 
 
 def read_super(stream, slot):
     """Read bounded metadata from a seekable raw block device or a synthetic image."""
+    return _read_super(stream, slot, False)
+
+
+def diagnostic_cow_sectors(stream, slot):
+    """Return only header locations, never installable mappings."""
+    return _read_super(stream, slot, True)
+
+
+def _read_super(stream, slot, cow_only):
     def read(offset, size):
         stream.seek(offset)
         data = stream.read(size)
@@ -162,7 +178,7 @@ def read_super(stream, slot):
     offset = HEADER + 'ab'.index(slot) * maximum
     primary = read(offset, maximum)
     backup = read(offset + slots * maximum, maximum)
-    devices = parse_metadata(primary, geometry, stream.seek(0, 2), slot)
+    devices = _parse_metadata(primary, geometry, stream.seek(0, 2), slot, cow_only)
     # Padding past the authenticated tables may differ between liblp writes.
     end = unpack_from('<I', primary, 8)[0] + unpack_from('<I', primary, 44)[0]
     require(primary[:end] == backup[:end], 'LP primary and backup disagree')

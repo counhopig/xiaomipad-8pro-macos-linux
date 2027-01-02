@@ -319,7 +319,16 @@ def collect(action, work, prefix):
                 if firmware:
                     stack.enter_context(mount(device, work / base, 'vfat'))
         stream = stack.enter_context(super_dev.open('rb', buffering=0))
-        parts = lp.read_super(stream, slot)
+        try:
+            parts = lp.read_super(stream, slot)
+        except ValueError as error:
+            if probe and str(error) == 'Unfinished LP snapshot':
+                try:
+                    import snapshot_diag
+                    print(snapshot_diag.report(stream, slot, cfg, work, protected, command, mount))
+                except Exception:
+                    print('snapshot_diag=err')
+            raise
         mapper()
         module('erofs')
         for base, part in parts.items():
@@ -427,7 +436,7 @@ def supervise(action):
                 item.replace(RUN / item.name)
 
 
-if __name__ == '__main__':
+def main():
     try:
         os.umask(0o077)
         if len(sys.argv) == 2:
@@ -439,3 +448,7 @@ if __name__ == '__main__':
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(str(error) if isinstance(error, ValueError) else 'Stock read unavailable')
         sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()
