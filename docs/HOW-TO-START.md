@@ -39,7 +39,7 @@ Apple 账户已可登录，但不支持「查找我的 Mac」、FileVault 或 iC
 ## 2. 宿主机与平板准备
 
 ### 2.1 宿主机（x86_64 Linux）
-即使用预构建组件，组装 macOS bundle 也需要以下主机条件。Mac 能运行 Fastboot 不代表支持 Apple Silicon 构建。需要 x86_64 Linux、可读写 KVM、Docker、Python 3.12+、file、adb 和 fastboot。建议 8 个 CPU，首次预留 75 GiB，已有磁盘镜像时 25 GiB，Docker 未缓存再加 8 GiB。
+以下要求适用于常规主机组装（含预构建组件）。另见[实验性 aarch64 Linux 离线组装](BUILD.md#apfs-系统卷)。Mac 能运行 Fastboot 不代表支持 Apple Silicon 构建。需要 x86_64 Linux、可读写 KVM、Docker、Python 3.12+、file、adb 和 fastboot。建议 8 个 CPU，首次预留 75 GiB，已有磁盘镜像时 25 GiB，Docker 未缓存再加 8 GiB。
 
 ### 2.2 外部输入文件（本地提供 Apple 和小米固件）
 主机在仓库外准备私有输入。选择 `--prebuilt` 时须另有 zstd/libzstd，仍需 Docker 和 KVM，跳过 SDK/KDK 检查。预编译模式使用全新空输出目录。
@@ -123,6 +123,8 @@ Apple 账户已可登录，但不支持「查找我的 Mac」、FileVault 或 iC
 在「系统设置 → 触控板 → 更多手势」中查看[手势设置](https://support.apple.com/guide/mac-help/mchlp1226/mac)。若已选三指轻扫，向上测试调度中心，向下测试 App Exposé。准备两个桌面或一个全屏窗口，再试左右切换。可暂时关闭调度中心手势，重复上滑，再恢复原设置对照。以屏幕上的实际动作为准。
 
 `hardware-diag --json` 中 `key` 为 `keyboard` 的条目提供 `metrics`，包括 `mtEndpointSeen`、`trackpadDriverSeen`、`mtRequested`、`mtHostAtLastTouch`、`mtFrameAttempts` 和 `mtFrameErrors`。未采样的数字字段会省略。画布计数仅在图形应用及其桌面报告中提供。
+
+启用原生多点触控后，驱动在单指轻点抬起后等待 80 ms。此时开始双指滚动会取消待发的点击，避免误点。实体按压没有这段延迟。
 
 对照测试可用启动参数 `piano-keyboard-mt=0`。此模式保留单指指针、双指滚轮和默认的三指滑动快捷键（`Control` 加方向键），不提供原生捏合。三指切换桌面也可能来自快捷键。
 

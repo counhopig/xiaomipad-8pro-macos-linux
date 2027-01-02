@@ -3,7 +3,7 @@
 
 [中文](GUNYAH.md)
 
-This recipe targets `96fa3913`. The [changelog](../CHANGELOG.en.md) reports a Stage 16 read-only share test on hardware at `f51fb109`. The full recipe below remains unverified on the tablet at this revision.
+This recipe targets `dev` (`20102d4f`). The [changelog](../CHANGELOG.en.md) reports a Stage 16 read-only share test on hardware at `f51fb109`. The full recipe below remains unverified on the tablet at this revision.
 
 The [packaged `piano-virt`](ARCHITECTURE.en.md#gunyah-guests) uses vmnet and offers a [read-only `--probe`](BUILD.en.md#inputs). For this guide, supply standalone `gh-nat` and `gh-linux` on piano running macOS. A non-root task can open the `Sm8750Gunyah` type-1 client. The driver checks the calling task, so `gh-linux` must have the `com.apple.security.hypervisor` entitlement.
 

@@ -17,7 +17,7 @@ Set `WORK` to the private off-device parent of the backup directory. Save person
 
 `OK-BACKUP-VERIFIED` from `python3 tools/piano-doctor.py --no-device --work-dir "$WORK"` checks the `gpt.bin` SHA-256 and triplet sizes and SHA-256 digests only. Compare `sha256sum "$WORK/backup/table.txt"` separately with the original `table_sha256`. Verify serial, disk GUID, parsed protected partition prefix and stock provenance of `android_source`. Stop on missing or mismatched evidence.
 
-Require fully merged OTA with no pending snapshots. Never edit `super` manually. Boot Android A independently and confirm authorization and serial with `adb devices` before these checks.
+Require fully merged OTA with no pending snapshots. On `Unfinished LP snapshot`, `stock-probe` / `probe-stock` prints bounded, read-only, redacted COW/OTA diagnostics (`snapshot_diag=ok/err/oversize`). Installation remains blocked even if diagnostics succeed. Never edit `super` manually. Boot Android A independently and confirm authorization and serial with `adb devices` before these checks.
 
 ```sh
 adb -s "$SERIAL" shell getprop ro.boot.slot_suffix

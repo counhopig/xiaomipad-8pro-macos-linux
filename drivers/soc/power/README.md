@@ -71,6 +71,13 @@ Host tests passed for #253 and #256. Both await a Xiaomi 67 W hardware retest.
   an unexpected idle ICL on `0x2008`. With no owner or pump, `floorSync`
   rereads, only lowers toward 100 mA, confirms and guards retries for 2 s.
   A retained value is never adopted as a verified vote.
+- On high-drop cables, PPS requests reserve 200 mV below the nominal
+  SC8541 ERRORHI threshold for voltage rebound when the load drops.
+  Confirmed high drop latches the conservative voltage ceiling for the
+  session independently of the cable current limit.
+- `FaultMs` (uptime in milliseconds) and `FaultIbusMa` (zero without ADC)
+  retain the last hardware fault snapshot across sessions. Check
+  `HwFaultLatched` for the live latch.
 - `FirstBusFault` records the initial fault before withdrawal. An eligible
   zero-current reading or a voltage dip during high-voltage settling can trigger one
   supervised 500 mA buck probe after verified rollback, 10 s of backoff and
@@ -81,6 +88,9 @@ Host tests passed for #253 and #256. Both await a Xiaomi 67 W hardware retest.
   changes. Preserve pending write identity, wait for dirty and busy
   state to clear, complete rollback and retire without restarting.
   Floor inspection alone does not hold sleep supervision.
+- `AdspMetadataSha256` identifies the ADSP metadata. `McaUsbCProbe`
+  reports two rounds of read-only GET requests to the USB-C tables.
+  Neither property authorizes any charging policy decision.
 - OS4 `grouped-list` indicates grouped PPS then fixed rows. Distinguish
   `invalid-list` and `rdo-mismatch`. Failed positional decoding revokes
   the mapped selection. Policy can still validate eligible unmapped

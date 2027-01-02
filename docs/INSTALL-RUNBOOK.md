@@ -8,7 +8,7 @@
 ## 范围与不变量
 
 - 仅对明确授权的设备、操作和数据范围执行。每次切换模式重新核对序列号，不得修改代码、绕开校验或自行切槽。
-- macOS bundle（含预构建组装）需要下列主机，Gunyah 客体镜像另用临时 arm64 Linux。
+- 常规 macOS bundle 组装（含预构建组件）需要下列主机。另见[实验性 aarch64 Linux 离线组装](BUILD.md#apfs-系统卷)。Gunyah 客体镜像另用临时 arm64 Linux。
 - x86_64 Linux · Python 3.12+ · Docker · KVM (rw) · file · adb · fastboot · 75 GiB (25 GiB cached disk) + 8 GiB (uncached Docker).
 - 先运行只读 `python3 tools/install preflight`，再完成[准备](INSTALL.md#准备)。`inspect` 会启动 RAM，直接使用 `--installer-image` 须独立核验摘要。禁止手刷 `installer.img`、`UniXNU.efi` 或项目镜像到 `boot_a`、`boot_b`，禁止向 UFS 裸写 `disk.img` 或临时镜像，禁止重放打印的稀疏操作。
 - 主机新装与重装只预览。本机新装仅从原厂布局开始，中断事务按原计划续作。仅机主可长按 2 秒确认所选界面事务，EFI 确认可另写 ESP。助手不得代操作。主机接管时仅看主机进度。
@@ -45,7 +45,7 @@ ADB 容量档位仅供估计。冲突或未知时按 Phase 2 实测。 实测样
 - 检出与发布标签和清单完整提交相符的干净源码。核对 `VERSION`、`git rev-parse HEAD` 和 Apple 构建号 26C62。输入无密钥，输入、空输出及工作目录位于仓外且互不嵌套。初始化时仅 `OUT` 须为空。`WORK` 应已有原厂备份，包括 `$WORK/backup/backup.json`。更新时另建空的 `UPDATE_WORK`。
 - 源码路线准备 KDK 26.5.2 (25F84)、`iPhoneOS26.5.sdk`、`MacOSX26.1.sdk` 及本机固件。`--prebuilt` 路线另需 zstd/libzstd、完整 17 项私有固件和同版六文件目录或 HTTPS URL。两者均需 Apple 恢复成员及 RAM 安装器依赖，离线清单见[构建指南](BUILD.md#输入)。
 - 核对[固件规则](BUILD.md#输入)。OS3 和 OS4 有参考记录。后续 OTA 仍须符合分区、路径、格式和大小限制。按设备 `androidboot.hwc` 核对无线板文件，勿按界面地区替换。Global 和 CSOT 缺真机验证。
-- OTA 未完全合并即停。禁止手改 `super` 或递归 `chmod`。见[安装器架构](ARCHITECTURE.md)。
+- OTA 未完全合并即停。遇到 `Unfinished LP snapshot` 时，`stock-probe` / `probe-stock` 会输出限长、只读且脱敏的 COW/OTA 诊断信息（`snapshot_diag=ok/err/oversize`）。即使诊断成功，安装仍会被拒绝。禁止手改 `super` 或递归 `chmod`。见[安装器架构](ARCHITECTURE.md)。
 - 下例为源码路线。预编译路线的 doctor 命令省略 `--inputs "$INPUTS"`，避免执行源码 SDK/KDK 检查。另用对应的构建预检与组装核验实际输入。
 - **执行命令**：
   ```sh

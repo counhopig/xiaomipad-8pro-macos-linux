@@ -30,7 +30,7 @@ Goodix 需[机主单独配置](../userland/fingerprint/README.md)代理、私有
 
 ## 需要自己编译吗
 
-有配套正式版时，机主可核验安装器镜像和清单，在平板联网组装。也可在 Linux 主机核验[六文件公开目录](BUILD.md#option-a-公开组件)后私下组装，或从源码构建。公开件不含 Apple 资产、专有固件或私钥。链接后的内核集合、`BOOT.BIN`、系统盘与完整安装包不得分发。 即使使用预构建组件，macOS bundle 也需 x86_64 Linux 和可读写 KVM。Mac Fastboot 支持不代表 Apple Silicon 可构建。
+有配套正式版时，机主可核验安装器镜像和清单，在平板联网组装。也可在 Linux 主机核验[六文件公开目录](BUILD.md#option-a-公开组件)后私下组装，或从源码构建。公开件不含 Apple 资产、专有固件或私钥。链接后的内核集合、`BOOT.BIN`、系统盘与完整安装包不得分发。常规主机组装（含预构建组件）需要 x86_64 Linux 和可读写 KVM。例外见[实验性 aarch64 Linux 离线组装](BUILD.md#apfs-系统卷)。Mac Fastboot 支持不代表 Apple Silicon 可构建。
 
 - 仓库不提供 Apple 专有的恢复镜像、SDK、KDK 镜像或系统二进制文件。请按 Apple 许可自行获取。仓库包含开源 XNU 补丁和 12 份 IONetworkingFamily 头文件（APSL-1.1），来源与许可见 [NOTICE](../NOTICE)。
 - 私有内核集合将 GPL-2.0-only 的 Linux 驱动与 APSL-2.0 的 XNU、Apple 自有内核扩展链接在一起。该组合不可再分发。具体文件见 [NOTICE](../NOTICE)。

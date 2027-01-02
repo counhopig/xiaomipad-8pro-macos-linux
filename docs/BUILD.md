@@ -31,7 +31,7 @@
 
 ### 机主在主机组装
 
-检出与发行清单完全一致的提交。主机仍须 x86_64 Linux、Python 3.12+、可用 Docker、可读写的 KVM、QEMU、静态 busybox、mtools、zstd/libzstd 及其他预检工具。跳过 SDK/KDK 检查，仍需本地处理 Apple 恢复成员，另行构建 RAM 安装器。`DIST` 指向可信六文件目录或 `https://github.com/counhopig/xiaomipad-8pro-macos-linux/releases/download/v<VERSION>`（把 `<VERSION>` 换成版本号）。其他 HTTPS 镜像须附可信校验文件摘要 `#sha256=<64 位小写十六进制>`。下载使用临时目录。拒绝明文 HTTP。只接受目录或 URL。
+检出与发行清单完全一致的提交。常规组装仍须 x86_64 Linux、Python 3.12+、可用 Docker、可读写的 KVM、QEMU、静态 busybox、mtools、zstd/libzstd 及其他预检工具。跳过 SDK/KDK 检查，仍需本地处理 Apple 恢复成员，另行构建 RAM 安装器。`DIST` 指向可信六文件目录或 `https://github.com/counhopig/xiaomipad-8pro-macos-linux/releases/download/v<VERSION>`（把 `<VERSION>` 换成版本号）。其他 HTTPS 镜像须附可信校验文件摘要 `#sha256=<64 位小写十六进制>`。下载使用临时目录。拒绝明文 HTTP。只接受目录或 URL。
 
 在仓外设置独立的 `PRIVATE_INPUTS`、空的 `HOST_OUT`、本地发行目录和完整的 17 项 `OWNER_FW`。容量检查另用目录。以下双启动示例用实测的扇区数与已确认的 Android GiB，升级必须与已装布局一致。勿同时传 `--development` 或 `--from-source`。
 
@@ -192,9 +192,20 @@ tools/build boot --inputs /path/to/inputs --output /path/to/build
 
 Linux 构建主机需要 x86_64 QEMU、可访问的 `/dev/kvm`、busybox-static、GNU tar、cpio、make、gcc-13、dpkg-deb，以及内核工具使用的 libelf 运行库。`desktop` 和 `volumes` 从固定 Ubuntu 快照取得辅助虚拟机的内核镜像、通用头文件及 amd64 generic 头文件，将三份包（约 31.5 MiB）解到输出目录，再编译 APFS 模块。构建主机可以继续使用自己的内核。离线构建时，将 `pins/image-tools.lock.toml` 中三项 `guest.debs` 的文件按原名放在 `--inputs` 目录。APFS 读写在一次性 Linux 辅助虚拟机内对本地镜像执行。
 
-仅在合成镜像测试中，可显式选用 `image/apfs_vm.py` 的 `Arm64Tools`（单盘）或 `Arm64VolumeTools`（多卷，最多三块盘，仅一块可写）运行 QEMU TCG ARM64 Linux 客体。调用方须始终提供可信的只读离线工具包，初始化时按 [ARM64 固定清单](../pins/arm64-apfs.lock.toml) 校验。常规主机构建仍用 x86_64 KVM，平板 Local 与安装器入口不变。
+在合成镜像测试中，可显式选用 `image/apfs_vm.py` 的 `Arm64Tools`（单盘）或 `Arm64VolumeTools`（多卷，最多三块盘，仅一块可写）运行 QEMU TCG ARM64 Linux 客体。调用方须始终提供可信的只读离线工具包，初始化时按 [ARM64 固定清单](../pins/arm64-apfs.lock.toml) 校验。常规主机构建仍用 x86_64 KVM，平板 Local 与安装器入口不变。
 
-实验性 [ARM64 组装器](../tools/build-support/arm64_bundle.py) 在 `/work/bundle` 生成私有 `android-macos` 包。调用方须隔离进程并提供可信只读输入。`assemble` 使用已校验的系统盘，`assemble_from_apple` 从七项固定的 Apple 成员生成系统盘。两者都需要匹配的发布产物和固件。原生 ARM64 执行仍待验证。
+实验性 [ARM64 组装器](../tools/build-support/arm64_bundle.py) 在 `/work/bundle` 生成私有 `android-macos` 包。调用方须隔离进程并提供可信只读输入。`assemble` 使用已校验的系统盘，`assemble_from_apple` 从七项固定的 Apple 成员生成系统盘。两者都需要匹配的发布产物和固件。
+
+在 `aarch64` Linux 上，非 root 用户可用 Python 3.12+ 和 Bubblewrap（`bwrap`）在隔离环境中实验性离线组装预构建包。原生执行仍待验证。
+
+```sh
+tools/build bundle --board piano --prebuilt "$DIST" --arm64-release "$RELEASE" \
+  --inputs "$INPUTS" --output "$OUT" --layout android-macos \
+  --disk-sectors "$SECTORS" --android-gib "$ANDROID_GIB" \
+  --sums-sha256 "$SUMS_SHA256" --manifest-sha256 "$MANIFEST_SHA256"
+```
+
+`DIST` 必须是本地目录，`RELEASE` 是干净的发行版 Git 检出目录，`OUT` 为新目录或空目录。两个容量参数均为正整数，分别指定目标 GPT 的精确扇区数（每扇区 4096 字节）和 Android userdata 的 GiB 数。两个摘要须从独立可信来源取得，依次对应 `PREBUILT-SHA256SUMS` 和 `installer-manifest.json`（各 64 位小写十六进制）。`INPUTS` 下须有 `kit/`、`apple/26C62/`、`installer.img`、`installer-manifest.json` 和 `piano-firmware/`，也可用 `--firmware-root` 另指定固件目录。
 
 常规主机组装和扫描使用 x86_64 Linux，见 [Apple Silicon 构建主机](#apple-silicon-构建主机)。平板安装器则在 arm64 RAM 环境用本机 APFS 工具直接组装。1 GiB iSC 容器有 xART、Hardware、iSCPreboot 三个卷和四个槽。`1988ee6a` 固定 `apfsprogs-volume-limit.patch`，使 `apfsck` 接受四槽，同时保留按容量计算的下限与 100 的上限。遇到旧工具报 `bad maximum volume number` 时先按当前锁重建。
 
