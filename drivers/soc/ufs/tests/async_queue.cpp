@@ -1159,6 +1159,114 @@ int main ()
     assert (engine.drainCompletions () == 1 && doneRec.called && doneRec.status == kUfsAsyncOk);
     assert (!liveRec.called);
   }
+  // Exercise noRecoveryRequeue across finishRecovery(ok, stopped) for takenBack true and false.
+  {
+    // 1) ok=true, stopped=true: taken-back and held-during-recovery noRecoveryRequeue slots
+    //    fail without prepareRequeue or doorbell re-ring; normal taken-back slot still requeues.
+    FakeMmio mmio;
+    FakePort port { mmio };
+    UfsSdbQueue<FakeMmio> queue { mmio };
+    UfsAsyncEngine<UfsSdbQueue<FakeMmio>, FakePort> engine (queue, port);
+    engine.reset (32);
+    queue.enableInterrupts ();
+
+    CompletionRecord r0 { 0 }, r2 { 2 }, r3 { 3 };
+    port.clockTick = 100;
+    assert (engine.submit (0, 0, 200, recordCb, &r0, true));
+    assert (engine.submitDirect (1, 1, 250, true));
+    assert (engine.submit (2, 2, 400, recordCb, &r2, false));
+    assert (engine.checkTimeouts (260) == 0 && engine.isRecovering ());
+    assert (engine.submit (3, 3, 900, recordCb, &r3, true));
+    assert (engine.submitDirect (4, 4, 950, true));
+
+    mmio.db = 0;
+    mmio.is = 0;
+    port.clockTick = 300;
+    assert (engine.finishRecovery (true, true) == 1);
+    assert (!engine.isRecovering () && !engine.isDown ());
+    assert (mmio.db == (1U << 2) && engine.requeued == 1 && engine.noRequeueFails == 4);
+    assert (port.prepared[0] == 0 && port.prepared[1] == 0 && port.prepared[2] == 1);
+    assert (port.prepared[3] == 0 && port.prepared[4] == 0);
+    assert (engine.drainCompletions () == 2);
+    assert (r0.called && r0.status == kUfsAsyncTimeout && !r0.live);
+    assert (port.directWakes[1].woken && port.directWakes[1].status == kUfsAsyncTimeout && !port.directWakes[1].live);
+    assert (r3.called && r3.status == kUfsAsyncFatal && !r3.live);
+    assert (port.directWakes[4].woken && port.directWakes[4].status == kUfsAsyncFatal && !port.directWakes[4].live);
+    assert (!r2.called);
+    port.ocs[2] = 0;
+    mmio.db = 0;
+    mmio.is |= kUfsIrqUtrcs;
+    assert (engine.handleInterrupt () == 1 && engine.drainCompletions () == 1);
+    assert (r2.called && r2.status == kUfsAsyncOk && !r2.live);
+    // Reset must clear noRequeueFails as well.
+    engine.reset (32);
+    assert (engine.noRequeueFails == 0);
+  }
+  {
+    // 2) ok=true, stopped=false: taken-back noRecoveryRequeue stays live=true; held-during-recovery stays live=false.
+    FakeMmio mmio;
+    FakePort port { mmio };
+    UfsSdbQueue<FakeMmio> queue { mmio };
+    UfsAsyncEngine<UfsSdbQueue<FakeMmio>, FakePort> engine (queue, port);
+    engine.reset (32);
+    queue.enableInterrupts ();
+
+    CompletionRecord r0 { 0 };
+    assert (engine.submit (0, 0, 1000, recordCb, &r0, true));
+    mmio.is |= 0x10000U;
+    assert (engine.handleInterrupt () == 0 && engine.isRecovering ());
+    assert (engine.submitDirect (1, 1, 1200, true));
+
+    mmio.db = 0;
+    mmio.is = 0;
+    assert (engine.finishRecovery (true, false) == 0);
+    assert (!engine.isRecovering () && !engine.isDown () && mmio.db == 0);
+    assert (engine.noRequeueFails == 2 && port.prepared[0] == 0 && port.prepared[1] == 0);
+    assert (engine.drainCompletions () == 1);
+    assert (r0.called && r0.status == kUfsAsyncFatal && r0.live);
+    assert (port.directWakes[1].woken && port.directWakes[1].status == kUfsAsyncFatal && !port.directWakes[1].live);
+  }
+  {
+    // 3) ok=false, stopped=true: transport goes down; taken-back uses cause with live=false, held uses fatal with live=false.
+    FakeMmio mmio;
+    FakePort port { mmio };
+    UfsSdbQueue<FakeMmio> queue { mmio };
+    UfsAsyncEngine<UfsSdbQueue<FakeMmio>, FakePort> engine (queue, port);
+    engine.reset (32);
+    queue.enableInterrupts ();
+
+    CompletionRecord r0 { 0 }, r1 { 1 };
+    port.clockTick = 100;
+    assert (engine.submit (0, 0, 150, recordCb, &r0, true));
+    assert (engine.checkTimeouts (200) == 0 && engine.isRecovering ());
+    assert (engine.submit (1, 1, 500, recordCb, &r1, true));
+
+    assert (engine.finishRecovery (false, true) == 0);
+    assert (engine.isDown () && !engine.isRecovering () && mmio.db == 1U);
+    assert (engine.noRequeueFails == 0);
+    assert (engine.drainCompletions () == 2);
+    assert (r0.called && r0.status == kUfsAsyncTimeout && !r0.live);
+    assert (r1.called && r1.status == kUfsAsyncFatal && !r1.live);
+  }
+  {
+    // 4) ok=false, stopped=false: transport goes down; taken-back stays live=true, held stays live=false.
+    FakeMmio mmio;
+    FakePort port { mmio };
+    UfsSdbQueue<FakeMmio> queue { mmio };
+    UfsAsyncEngine<UfsSdbQueue<FakeMmio>, FakePort> engine (queue, port);
+    engine.reset (32);
+    queue.enableInterrupts ();
+
+    port.clockTick = 100;
+    assert (engine.submitDirect (0, 0, 150, true));
+    assert (engine.checkTimeouts (200) == 0 && engine.isRecovering ());
+    assert (engine.submitDirect (1, 1, 500, true));
+
+    assert (engine.finishRecovery (false, false) == 0);
+    assert (engine.isDown () && !engine.isRecovering () && engine.noRequeueFails == 0);
+    assert (port.directWakes[0].woken && port.directWakes[0].status == kUfsAsyncTimeout && port.directWakes[0].live);
+    assert (port.directWakes[1].woken && port.directWakes[1].status == kUfsAsyncFatal && !port.directWakes[1].live);
+  }
   testCpuQosLifecycle ();
   std::printf ("ufs-async-queue: all tests passed\n");
   return 0;

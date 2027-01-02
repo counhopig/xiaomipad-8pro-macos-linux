@@ -1548,6 +1548,80 @@ __attribute__ ((noinline)) void testPureStateConcurrencyStress ()
                static_cast<unsigned long long> (c->nonHolderRelRejected.load ()));
 }
 
+__attribute__ ((noinline)) void testDeliveryNullOutputArgs ()
+{
+  using namespace ufs_rpmb;
+  const OwnerProof owner { 0x3201u, 1u, 0x7201u };
+  const DescriptorInfo desc = makeValidDesc (1024u, 8u);
+  const ValidatedReadRequest req { kReqAuthRead, 4u, 2u, 2u * kFrameBytes };
+
+  auto sm = std::make_unique<SessionManager> ();
+  sm->reset (true);
+  LeaseToken lease = {};
+  TxnTicket txn = {};
+  setupReadyToDeliver (*sm, owner, desc, req, lease, txn, 0x5200u);
+
+  std::vector<uint8_t> outBuf (2u * kFrameBytes, 0xA3u);
+  std::mutex mu;
+  bool copyCalled = false;
+
+  uint16_t gotBlocks = 77u;
+  assert (deliverNoopCopy (*sm, txn, nullptr, static_cast<uint32_t> (outBuf.size ()),
+                           2u, &gotBlocks, mu, &copyCalled) == SessionError::invalidRange);
+  assert (gotBlocks == 0u && !copyCalled && sm->txnState () == TxnState::Active);
+
+  assert (deliverNoopCopy (*sm, txn, nullptr, static_cast<uint32_t> (outBuf.size ()),
+                           2u, nullptr, mu, &copyCalled) == SessionError::invalidRange);
+  assert (!copyCalled && sm->txnState () == TxnState::Active);
+
+  assert (deliverNoopCopy (*sm, txn, outBuf.data (), static_cast<uint32_t> (outBuf.size ()),
+                           2u, nullptr, mu, &copyCalled) == SessionError::invalidRange);
+  assert (!copyCalled && sm->txnState () == TxnState::Active);
+  for (uint8_t b : outBuf) assert (b == 0xA3u);
+
+  assert (sm->abortRead (txn) == SessionError::ok);
+  assert (sm->release (lease, owner, true) == SessionError::ok);
+}
+
+__attribute__ ((noinline)) void testReleaseClearsBoundStage ()
+{
+  using namespace ufs_rpmb;
+  const OwnerProof owner { 0x3301u, 1u, 0x7301u };
+  const DescriptorInfo desc = makeValidDesc (1024u, 8u);
+  const ValidatedReadRequest req { kReqAuthRead, 4u, 2u, 2u * kFrameBytes };
+
+  auto sm = std::make_unique<SessionManager> ();
+  // Unarmed bound stage is cleared by holder release().
+  sm->reset (true);
+  ClaimTicket ct = {};
+  LeaseToken lease = {};
+  TxnTicket txn = {};
+  DescriptorInfo snap = {};
+  assert (sm->claimBegin (owner, true, ChannelState::Free, true, &ct) == SessionError::ok);
+  assert (sm->claimFinish (ct, desc, 0x5301u, true, &lease) == SessionError::ok);
+  assert (sm->beginRead (lease, owner, true, true, &txn, &snap) == SessionError::ok);
+  assert (sm->bindReadRange (txn, req, true) == SessionError::ok);
+  assert (sm->bindTxnStage (txn, 0u, LowerOp::securityProtocolOut, true) == SessionError::ok);
+  assert (sm->hasBoundStage () && !sm->hasSubmittedStage ());
+  assert (sm->release (lease, owner, true) == SessionError::ok);
+  assert (!sm->hasBoundStage () && !sm->isActive ());
+  assert (sm->abortRead (txn) == SessionError::ok);
+
+  // Formally submitted stage clears bound stage on release() while preserving wind-down token.
+  sm->reset (true);
+  assert (sm->claimBegin (owner, true, ChannelState::Free, true, &ct) == SessionError::ok);
+  assert (sm->claimFinish (ct, desc, 0x5302u, true, &lease) == SessionError::ok);
+  assert (sm->beginRead (lease, owner, true, true, &txn, &snap) == SessionError::ok);
+  assert (sm->bindReadRange (txn, req, true) == SessionError::ok);
+  assert (sm->bindTxnStage (txn, 1u, LowerOp::securityProtocolOut, true) == SessionError::ok);
+  StageSubmitToken tok = {};
+  assert (sm->armTxnSubmit (txn, 1u, LowerOp::securityProtocolOut, true, &tok) == SessionError::ok);
+  assert (sm->release (lease, owner, true) == SessionError::ok);
+  assert (!sm->hasBoundStage () && sm->hasSubmittedStage ());
+  assert (sm->completeTxnStage (txn, tok, true) == SessionError::staleLease);
+  assert (!sm->hasSubmittedStage () && sm->abortRead (txn) == SessionError::ok);
+}
+
 }  // namespace
 
 int main ()
@@ -1559,6 +1633,8 @@ int main ()
   testClaimAndSubmittedStageOwnership ();
   testPrematureDeliveryDuringInFlightStage ();
   testDeterministicRevokeAndDeliverySync ();
+  testDeliveryNullOutputArgs ();
+  testReleaseClearsBoundStage ();
   testSlotEscrowScrubbingAndQuarantine ();
   testPureStateConcurrencyStress ();
   std::printf ("ufs-rpmb-session (writes=%d): all pure-state tests passed\n", NATIVE_UFS_DATA_WRITES);

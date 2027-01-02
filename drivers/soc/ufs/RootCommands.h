@@ -477,7 +477,8 @@ static void hostSlotsInit (unsigned count, IOLock *lock)
 static inline ufs_rpmb::LowerGateState hostRpmbLowerGateSnapshot (void)
 {
   ufs_rpmb::LowerGateState snap = {};
-  if (gSlotLock) IOLockLock (gSlotLock);
+  if (!gSlotLock) return snap;
+  IOLockLock (gSlotLock);
   const bool usable = gHost.ready && !gHost.down && !hostAsyncDown () && !hostAsyncRecovering () && !gHostHeld;
   snap = gRpmbSession.lowerGateSnapshot ();
   if (!usable) {
@@ -485,7 +486,7 @@ static inline ufs_rpmb::LowerGateState hostRpmbLowerGateSnapshot (void)
     snap.stageBound = false;
     snap.boundRangeValid = false;
   }
-  if (gSlotLock) IOLockUnlock (gSlotLock);
+  IOLockUnlock (gSlotLock);
   return snap;
 }
 

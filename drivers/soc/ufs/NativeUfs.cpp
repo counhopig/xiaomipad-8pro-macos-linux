@@ -91,9 +91,11 @@ class NativeUfs : public IOService {
   // Restricted read-only RPMB session methods owned exclusively by NativeUfs (UfsRpmbSession.h).
   // Fail-closed in PR 2 until PR 3 connects a verified runtime owner binding and QTEE listener
   // exclusivity gate; never exported as raw C ABI or userspace interfaces.
+  __attribute__ ((visibility ("hidden")))
   IOReturn claimRpmbReadLease (const ufs_rpmb::OwnerProof &proof,
                                ufs_rpmb::DescriptorInfo *outDesc,
                                ufs_rpmb::LeaseToken *outLease);
+  __attribute__ ((visibility ("hidden")))
   IOReturn readRpmb (const ufs_rpmb::LeaseToken &lease,
                      const ufs_rpmb::OwnerProof &proof,
                      const uint8_t reqFrame[ufs_rpmb::kFrameBytes],
@@ -101,6 +103,7 @@ class NativeUfs : public IOService {
                      uint8_t *outFrames,
                      uint32_t outCapBytes,
                      uint16_t *outReceivedBlocks);
+  __attribute__ ((visibility ("hidden")))
   IOReturn releaseRpmbReadLease (const ufs_rpmb::LeaseToken &lease,
                                  const ufs_rpmb::OwnerProof &proof);
 public:
@@ -781,10 +784,14 @@ static bool hostRecoverRun (const char *reason)
   }
   // Always invalidate RPMB epoch, active lease, and cached descriptors across reset;
   // quarantined DMA slots remain permanently isolated (never recycled on reset).
+  // Fail closed (latch controllerDown_) if gSlotLock is absent or recovery failed.
   if (gSlotLock) {
     IOLockLock (gSlotLock);
-    gRpmbSession.onControllerReset (stopped);
+    if (ok) gRpmbSession.onControllerReset (stopped);
+    else gRpmbSession.onDriverStop ();
     IOLockUnlock (gSlotLock);
+  } else {
+    gRpmbSession.onDriverStop ();
   }
   const unsigned rung = gAsyncEngine.finishRecovery (ok, stopped);
   __atomic_fetch_add (ok ? &native_ufs_recoveries : &native_ufs_recover_failures, 1, __ATOMIC_RELAXED);
@@ -2031,7 +2038,7 @@ bool NativeUfs::start (IOService *provider)
   unsigned rpmbRo = 0;
   PE_parse_boot_argn ("native-ufs-rpmb-ro", &rpmbRo, sizeof (rpmbRo));
   gRpmbSession.reset (rpmbRo == 1u);
-  gRpmbEscrow.reset (kSlots, kDataMax);
+  gRpmbEscrow.reset (kSlots - 1, kDataMax);  // Exclude reserved recovery slot (kSlots - 1).
   const bool started = startRoot (provider);
   rootDecide (started ? 1 : -1);
   uint32_t faultTest = 0;
@@ -2078,16 +2085,25 @@ void NativeUfs::stop (IOService *provider)
 {
   // Reject new submissions and fault tests before masking IRQs or draining async workers.
   if (gIrqLock) gAsyncEngine.closeSubmissions ();
+  // Synchronize gHost under gHost.lock and gRpmbSession strictly under gSlotLock
+  // (RootCommands.h), avoiding double-lock when hostSlotsInit aliases them.
+  IOLock *const slotLock = gSlotLock;
   if (gHost.lock) {
     IOLockLock (gHost.lock);
-    gRpmbSession.onDriverStop ();
     gHost.down = true;
     gHost.ready = false;
+    if (slotLock == gHost.lock) gRpmbSession.onDriverStop ();
     IOLockUnlock (gHost.lock);
   } else {
-    gRpmbSession.onDriverStop ();
     gHost.down = true;
     gHost.ready = false;
+  }
+  if (slotLock && slotLock != gHost.lock) {
+    IOLockLock (slotLock);
+    gRpmbSession.onDriverStop ();
+    IOLockUnlock (slotLock);
+  } else if (!slotLock) {
+    gRpmbSession.onDriverStop ();
   }
   const char *why = nullptr;
   hostCpuQosQuiesce ();

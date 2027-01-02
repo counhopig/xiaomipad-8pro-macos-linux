@@ -1604,6 +1604,7 @@ class SessionManager {
       return SessionError::staleLease;
     }
     clearActiveLeaseLocked(RevokeReason::holderRelease);
+    clearStageLocked();
     if (txnState_ == TxnState::Delivering) deliveryRevoked_ = true;
     return SessionError::ok;
   }
@@ -1788,10 +1789,10 @@ class SessionManager {
 //   - When !ownsDelivery (unmatched/stale caller OR premature delivery while stageSubmitted_
 //     is still in flight), outFrames is NEVER touched and active/in-flight state is NEVER reset;
 //     only the caller-owned local output *outReceivedBlocks is zeroed so the caller observes 0.
-//   - For a matched transaction with no in-flight submitted stage, failure wipe +
-//     *outReceivedBlocks = 0 complete BEFORE completeAbortDeliver() releases delivery ownership;
-//     success *outReceivedBlocks = boundBlocks publishes BEFORE completeCommittedDeliver()
-//     releases delivery ownership.
+//   - For a matched transaction with no in-flight submitted stage, failure wipe and zeroing
+//     outReceivedBlocks complete BEFORE completeAbortDeliver() releases delivery ownership;
+//     on success, storing boundBlocks into outReceivedBlocks completes BEFORE
+//     completeCommittedDeliver() releases delivery ownership.
 template <class LockFn, class UnlockFn, class ReadyFn, class CopyFn>
 inline SessionError deliverSynchronized(SessionManager &session, const TxnTicket &ticket,
                                         uint8_t *outFrames, uint32_t outCapBytes,
@@ -1799,6 +1800,7 @@ inline SessionError deliverSynchronized(SessionManager &session, const TxnTicket
                                         LockFn &&lockFn, UnlockFn &&unlockFn,
                                         ReadyFn &&readyFn, CopyFn &&copyFn)
 {
+  if (outReceivedBlocks) *outReceivedBlocks = 0u;
   if (!outFrames || !outReceivedBlocks) return SessionError::invalidRange;
 
   uint16_t boundBlocks = 0u;
