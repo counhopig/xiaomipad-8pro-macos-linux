@@ -57,6 +57,8 @@ pen=drivers/board/piano/pen-charger
 python3 "$pen/compile.py" --header boards/piano/board.toml "$OUT/PianoPenChargerBoard.h"
 c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$pen" -I"$OUT" "$pen/tests/sc96231.cpp" -o "$OUT/t"
 "$OUT/t"
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$pen" "$pen/tests/arbiter.cpp" -o "$OUT/arbiter"
+"$OUT/arbiter"
 '''
 
 [[test]]
