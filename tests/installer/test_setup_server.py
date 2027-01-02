@@ -58,6 +58,21 @@ class Server(unittest.TestCase):
         self.assertEqual(self.sent[-1]['erase'], ['android_data'])
         self.assertEqual(self.sent[-1]['keep'], ['android_system'])
 
+    def test_deferred_installer_note_during_download(self):
+        self.confirm_screen()
+        for language, word in (('zh', '跳过'), ('en', 'skipped')):
+            self.action('lang', value=language)
+            self.server.progress = self.server.new_progress()
+            self.server.step('check')
+            self.assertEqual(self.sent[-1]['steps'][0]['id'], 'check')
+            self.server.installer_deferred()
+            self.server.step('download')
+            check = self.sent[-1]['steps'][0]
+            self.assertEqual(check['state'], 'done')
+            self.assertIn(word, check['id'])
+            self.assertIn('fastboot boot installer.img', check['id'])
+            self.assertEqual(self.server.active_step(), 'download')
+
     def test_wifi_back_after_interrupted_download_skips_confirmation(self):
         self.confirm_screen()
         server = self.server

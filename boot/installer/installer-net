@@ -26,6 +26,7 @@ import urllib.error
 import urllib.request
 
 sys.path.insert(0, '/opt/installer/src/tools/installer')
+PREBUILT = Path('/opt/installer/prebuilt')
 NET = Path('/sys/class/net')
 READY = Path('/run/installer/network-ready')
 CLOCK_UNCONFIRMED = READY.with_name('clock-unconfirmed')
@@ -253,7 +254,8 @@ def https_time(context, url):
 
 
 def initial_time(context):
-    for url in ('https://www.apple.com.cn/', 'https://github.com/'):
+    fallback = 'https://www.apple.com/' if PREBUILT.is_dir() else 'https://github.com/'
+    for url in ('https://www.apple.com.cn/', fallback):
         try:
             return https_time(context, url), url
         except urllib.error.HTTPError as error:

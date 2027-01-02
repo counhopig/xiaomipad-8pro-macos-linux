@@ -188,7 +188,7 @@ def _check(url, path, sha256):
         raise ValueError(f'{url}: SHA-256 {digest}, expected {sha256}')
 
 
-def download(url, destination, progress, check, limit=512 << 20):
+def download(url, destination, progress, check, limit=512 << 20, *, opener=None):
     """Resume only an exact HTTPS range. Always rehash the whole file before publication."""
     if not url.startswith('https://'):
         raise ValueError('release requires TLS')
@@ -196,11 +196,12 @@ def download(url, destination, progress, check, limit=512 << 20):
     offset = part.stat().st_size if part.is_file() else 0
     request = urllib.request.Request(url, headers={'Range': f'bytes={offset}-', 'Accept-Encoding': 'identity'})
     try:
-        response = urllib.request.urlopen(request, timeout=30)
+        # Commit 3500c371 sets a 30-second timeout for release downloads.
+        response = (opener or urllib.request.urlopen)(request, timeout=30)
     except urllib.error.HTTPError as exc:
         if offset and exc.code == 416:
             part.unlink()
-            return download(url, destination, progress, check, limit)
+            return download(url, destination, progress, check, limit, opener=opener)
         raise
     with response:
         if response.status == 200:
@@ -254,6 +255,10 @@ def embedded(module):
     pin = module['_read'](SUMS.parent, SUMS.name, module['LIMITS'][module['SUMS_NAME']])
     module['verify_index'](files, release_identity(), hashlib.sha256(pin).hexdigest())
     return pin
+
+
+def embedded_sums(sums):
+    return sums.parent == SUMS.with_name('prebuilt')
 
 
 def release_sums(work):

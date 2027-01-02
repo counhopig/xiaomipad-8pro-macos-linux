@@ -284,6 +284,17 @@ class Clock(unittest.TestCase):
                     self.clock.clock_settime.assert_not_called()
                     self.assertFalse(self.marker.exists())
 
+    def test_embedded_clock_fallback_avoids_github(self):
+        fallback = 'https://www.apple.com/'
+        self.net['PREBUILT'] = self.root
+        with patch(OPEN, side_effect=[TimeoutError(), self.reply(self.floor, url=fallback),
+                                      self.reply(self.floor, url=fallback)]) as url:
+            self.sync()
+        primary, provisional, strict = url.call_args_list
+        self.check_head(primary, True)
+        self.check_head(provisional, True, fallback)
+        self.check_head(strict, False, fallback)
+
     def test_fallback_confirms_on_same_host(self):
         fallback = 'https://github.com/'
         for failure in (TimeoutError(), ssl.SSLError(), self.reply(self.floor, code=403),
